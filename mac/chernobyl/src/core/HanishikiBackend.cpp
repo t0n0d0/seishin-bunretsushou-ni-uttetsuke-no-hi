@@ -778,7 +778,7 @@ void HanishikiBackend::startNaikakukai(const QString &configJson)
 
 void HanishikiBackend::setNaikakukaiOptions(const QString &json)
 {
-    // 받을 때 쓰는 옵션만 바꾼다 — 다음 폴링부터 쓴다. 감시 목록 · 주기는 다시 시작해야 바뀐다(예전 그대로).
+    // 받을 때 쓰는 옵션 · 감시마다의 저장 경로를 바꾼다 — 다음 폴링부터 쓴다. 감시 목록(더하기 · 빼기) · 주기는 다시 시작해야 바뀐다.
     const QJsonObject o = QJsonDocument::fromJson(json.toUtf8()).object();
     if (o.contains("options")) m_naikakukaiOptions = o["options"].toObject();
     const QJsonArray ws = o["watches"].toArray();
@@ -790,6 +790,9 @@ void HanishikiBackend::setNaikakukaiOptions(const QString &json)
             const QJsonObject n = nv.toObject();
             if (n["platform"] == w["platform"] && n["target"] == w["target"]) {
                 if (n.contains("options")) w["options"] = n["options"]; else w.remove("options");
+                // ★ 저장 경로도 — 합치기의 '저장 경로 바꾸기' 가 감시 경로를 모을 곳으로 바꾸면 도는 内閣会도 다음 폴링부터 그리로
+                //   받는다(옛 뿌리에 처음부터 다시 받지 않게 — 검토 2026-12-11)
+                if (!n["path"].toString().trimmed().isEmpty()) w["path"] = n["path"];
                 break;
             }
         }
@@ -24166,13 +24169,23 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         {"pixiv-path", "Pixiv 탭"}, {"fanbox-path", "Fanbox 탭"}, {"tumblr-path", "Tumblr 탭"},
         {"spinspin-path", "SpinSpin 탭"}, {"asked-path", "Asked 탭"}, {"naikakukai-path", "内閣会 기본 경로"},
         {"crawl-path", "経済産業省 탭"}, {"trad-path", "trad 탭"}};
+    // ★ 각 칸의 화면 기본값(index.html 의 value) — 저장된 값이 이것과 같으면 '정한 값' 이 아니다(옛 판은 손대지 않은 칸도 통째로
+    //   저장했다). 그런 칸을 '쓰는 곳' 으로 세면 기본 탭 넷이 ~/Downloads 를 모을 곳 후보 맨 앞에 올렸다(검토 2026-12-11)
+    static const QHash<QString, QString> tabDefaults = {
+        {"twitter-path", "~/Downloads"}, {"bsky-path", "~/Downloads"}, {"youtube-path", "~/Downloads/YouTube"},
+        {"niconico-path", "~/Downloads/Niconico"}, {"discord-path", "~/Downloads/Discord"}, {"instagram-path", "~/Downloads/Instagram"},
+        {"pixiv-path", "~/Downloads/Pixiv"}, {"fanbox-path", "~/Downloads/Fanbox"}, {"tumblr-path", "~/Downloads"},
+        {"spinspin-path", "~/Downloads"}, {"asked-path", "~/Downloads"}, {"naikakukai-path", "~/Downloads"},
+        {"crawl-path", "~/Downloads"}, {"trad-path", "~/Downloads"}};
     const QJsonObject form = m_config->formData();
     QSet<QString> seenKeys;
     for (const auto &kv : tabLabels) {
         seenKeys.insert(kv.first);
         // 크롤 · trad 는 플랫폼 폴더를 만들지 않는다 — 받은 곳 후보로만(모을 곳 후보로는 내지 않는다)
         const bool collector = kv.first != QLatin1String("crawl-path") && kv.first != QLatin1String("trad-path");
-        add(form.value(kv.first).toString(), kv.second, collector);
+        const QString v = form.value(kv.first).toString();
+        const bool isDefault = expand(v).compare(expand(tabDefaults.value(kv.first)), Qt::CaseInsensitive) == 0;
+        add(v, isDefault ? kv.second + QStringLiteral("(기본값)") : kv.second, collector && !isDefault);
     }
     for (auto it = form.constBegin(); it != form.constEnd(); ++it)
         if (it.key().endsWith(QLatin1String("-path")) && !seenKeys.contains(it.key()))
@@ -24197,22 +24210,41 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
     // 화면이 함께 보낸 곳 — 지금 목록 · 모을 곳 · 아직 저장되지 않은 탭 경로(칸에 막 친 값)
     for (const QJsonValue &v : QJsonDocument::fromJson(extraJson.toUtf8()).array()) {
         const QJsonObject o = v.toObject();
-        add(o.value("path").toString(), o.value("label").toString().left(80), o.value("tab").toBool());
+        // 화면이 기본값 그대로라고 한 탭 칸(default)은 '쓰는 곳' 으로 세지 않는다
+        add(o.value("path").toString(), o.value("label").toString().left(80), o.value("tab").toBool() && !o.value("default").toBool());
     }
     QThread *t = QThread::create([this, items]() {
-        QJsonArray roots, targets;
-        QList<Item> byUse = items;
-        std::stable_sort(byUse.begin(), byUse.end(), [](const Item &a, const Item &b) { return a.uses > b.uses; });
-        for (const Item &it : byUse) {
+        QJsonArray roots;
+        // 모을 곳 후보 — 진짜 정한 탭이 쓰는 저장 경로. 차례: 쓰는 탭 수 → 그 아래 <플랫폼>/ 에 실제로 받은 계정(폴더 · 파일) 수.
+        //   ★ 둘 다 같으면(또는 정한 탭이 없으면) 갈리지 않는다(ambiguous) — 화면이 모을 곳을 저절로 고르지 않는다(검토 2026-12-11)
+        struct Cand { QJsonObject o; int uses; int data; };
+        QList<Cand> cands;
+        static const QStringList platDirs = kConsPlatforms + QStringList{QStringLiteral("x"), QStringLiteral("bsky")};
+        for (const Item &it : items) {
             if (Common::appQuitting()) return;
             const bool present = Common::saveVolumePresent(it.path);
             const bool exists = present && QFileInfo(it.path).isDir();
             QJsonObject o{{"path", it.path}, {"label", it.labels.join(" · ")}, {"present", present}, {"exists", exists},
                           {"free", double(present ? Common::freeSpace(it.path) : 0)}};
             roots.append(o);
-            if (it.tab) targets.append(o);   // 모을 곳 후보 — 수집 탭이 쓰는 저장 경로(많이 쓰는 것부터)
+            if (!it.tab || !exists) continue;
+            int data = 0;   // <뿌리>/<플랫폼>/ 아래의 숨지 않은 항목 수(계정 폴더 · 유튜브 파일) — 끊긴 NAS 는 위에서 걸렀다
+            const QStringList tops = QDir(it.path).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+            for (const QString &top : tops)
+                if (platDirs.contains(top.toLower()))
+                    data += QDir(it.path + QLatin1Char('/') + top).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+            o["uses"] = it.uses;
+            o["data"] = data;
+            cands.append(Cand{o, it.uses, data});
         }
-        const QJsonObject res{{"roots", roots}, {"targets", targets}};
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
+            return a.uses != b.uses ? a.uses > b.uses : a.data > b.data;
+        });
+        QJsonArray targets;
+        for (const Cand &c : cands) targets.append(c.o);
+        const bool ambiguous = cands.isEmpty() || cands.first().uses == 0
+            || (cands.size() > 1 && cands.at(1).uses == cands.first().uses && cands.at(1).data == cands.first().data);
+        const QJsonObject res{{"roots", roots}, {"targets", targets}, {"ambiguous", ambiguous}};
         runJs(QStringLiteral("window.onConsolidateRoots && onConsolidateRoots(%1)")
                   .arg(Common::jsStringLiteral(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact)))));
     });

@@ -17,6 +17,9 @@
   6 마지막 합치기 되돌리기 — 받은 곳 나무가 처음과 같다
   7 수집이 돌고 있으면 합치기를 거절한다(바쁨 · 까닭)
   8 화면 JS 오류 없음
+  검토 2회차(2026-12-11) 회귀: 손대지 않은 탭(기본 ~/Downloads)은 모을 곳 후보로 세지 않음 · 후보가 갈리지 않으면 고르지 않음 ·
+  미리 보기에 内閣会 감시 경로 알림 · 저장 경로 바꾸기는 그 판의 받은 곳을 쓰던 탭(그 판의 플랫폼)과 内閣会 감시만(확인 창에 목록) ·
+  '같아서 건너뜀' 은 그 판이 센 것(미리 보기 숫자를 섞지 않음)
   검토(2026-12-11) 회귀: 플랫폼을 모두 끄면 미리 보기 · 시작이 잠김(모두가 아님) · 한 일 없는 다시 돌림은 '마지막 합치기' 를 바꾸지
   않음 · 'start' 로 끊긴 판을 바로 적음(done 없이 내려도 이어 하기) · 마지막 합치기를 몰라도 runId 없이 되돌리기
 모든 자료는 지어낸 것이다.
@@ -158,6 +161,10 @@ def main() -> int:
             check('합치기 탭이 열린다(정리하기 바로 다음 메뉴)', shown is True and p.eval(
                 "(function(){var n=[].map.call(document.querySelectorAll('.sidebar-nav .nav-item, .nav-item'),function(e){return e.textContent.trim()});"
                 "var i=n.findIndex(function(t){return t.indexOf('정리하기')>=0});return i>=0 && n[i+1].indexOf('합치기')>=0})()") is True, shown)
+            # ★ 격리 홈에도 ~/Downloads(받은 것이 있는) — 손대지 않은 탭 넷(Tumblr · SpinSpin · Asked · 内閣会)이 이 기본값을 든다.
+            #   예전엔 이것을 넷으로 세어 T(두 탭)를 누르고 모을 곳이 되었다(검토 2회차). 이제 기본값은 세지 않는다
+            dl = C.ISO / 'home' / 'Downloads'
+            mk(dl / 'twitter' / 'zed' / 'media' / 'z.jpg', b'DL')
             # 탭 저장 경로 — 디스코드 · 픽시브 탭이 모을 곳(T, 두 탭이 씀 → 모을 곳 후보 맨 앞), 트위터 탭 A, 블루스카이 탭 B, 内閣会 감시 C
             p.eval("document.getElementById('twitter-path').value=%s; document.getElementById('bsky-path').value=%s;"
                    "document.getElementById('discord-path').value=%s; document.getElementById('pixiv-path').value=%s;"
@@ -176,7 +183,23 @@ def main() -> int:
             got = {s[0]: s[1] for s in srcs}
             check('앱이 아는 곳 — 탭 경로 A · B · 内閣会 감시 C 는 켜서, 모을 곳(T)은 꺼서 목록에',
                   got.get(str(A)) is True and got.get(str(B)) is True and got.get(str(Cc)) is True and got.get(str(T)) is False, srcs)
-            check('모을 곳 = 가장 많은 탭이 쓰는 저장 경로(T)', tgt == str(T), tgt)
+            check('모을 곳 = 가장 많은 탭이 쓰는 저장 경로(T) — 기본값 그대로인 탭 넷의 ~/Downloads 는 세지 않는다(회귀 2-5)', tgt == str(T)
+                  and p.eval('_consTargets.length && _consTargets[0].path') == str(T)
+                  and not any(x == str(dl) for x in (p.eval('_consTargets.map(function(x){return x.path})') or [])), (tgt, p.eval('_consTargets')))
+            check('회귀 2-5 손대지 않은 탭은 진짜 정한 값이 아니다(기본값) · 바꾼 탭은 정한 값',
+                  p.eval("_consTabReal(document.getElementById('tumblr-path'))") is False
+                  and p.eval("_consTabReal(document.getElementById('twitter-path'))") is True
+                  and '기본값' in (lab_dl := ({s[0]: s[2] for s in srcs}.get(str(dl)) or '')), lab_dl)
+            # ~/Downloads 는 이 시험의 받은 곳이 아니다 — 끈다
+            p.eval("consolidateToggleSource(consConf.sources.findIndex(function(s){return s.path===%s}), false)" % json.dumps(str(dl)))
+            # 후보가 갈리지 않으면(ambiguous) 모을 곳을 저절로 고르지 않는다
+            p.eval("consConf.target=''; _consWantAdd=true; onConsolidateRoots(JSON.stringify({roots:[], ambiguous:true,"
+                   " targets:[{path:'/fake/one',label:'a',exists:true,uses:1,data:0},{path:'/fake/two',label:'b',exists:true,uses:1,data:0}]}))")
+            amb = p.eval('consConf.target')
+            p.eval('consolidateSetTarget(%s)' % json.dumps(str(T)))
+            check('회귀 2-5 후보가 갈리지 않으면 모을 곳을 고르지 않는다(알림)', amb == '' and '하나로 갈리지 않아' in log_text(p), (amb, log_text(p)[-120:]))
+            # 회귀 2-3 — 이 판의 플랫폼에서 Instagram 을 뺀다(저장 경로 바꾸기가 그 탭을 건드리면 안 된다)
+            p.eval("consolidateSetPlat('instagram', false)")
             lab = {s[0]: s[2] for s in srcs}
             check('받은 곳마다 어디서 왔는지(탭 · 内閣会)와 빈 공간', 'Twitter 탭' in (lab.get(str(A)) or '') and '内閣会 감시' in (lab.get(str(Cc)) or '')
                   and '남은 ' in (p.eval("document.querySelector('#cons-sources .cons-src-st').textContent") or ''), lab)
@@ -193,6 +216,9 @@ def main() -> int:
             plan_html = p.eval("document.getElementById('cons-plan').textContent") or ''
             check("플랫폼 폴더가 아닌 것은 그대로 둔다고 알림(Unknown)", 'Unknown' in plan_html and not p.eval("!!document.querySelector('#cons-plan .cons-warn')"), plan_html[:200])
             check('미리 보기가 통과하면 시작 단추가 풀림', p.eval("document.getElementById('cons-start-btn').disabled") is False)
+            notes = p.eval("[].map.call(document.querySelectorAll('#cons-plan .cons-note'),function(e){return e.textContent}).join(' / ')") or ''
+            check('회귀 2-4 받은 곳(C)이 아직 内閣会 감시 경로면 미리 보기가 알린다(저장 경로 바꾸기로 고치라고)',
+                  '内閣会 감시 1개' in notes and 'twitter @carol' in notes and '저장 경로 바꾸기' in notes, notes[-300:])
             # 회귀 7 — 플랫폼 체크를 모두 끄면 '모든 플랫폼' 이 아니라 잠김
             plats0 = p.eval('consConf.platforms.slice()') or []
             p.eval("clearLog('consolidate'); consConf.platforms.slice().forEach(function(x){ consolidateSetPlat(x, false) });")
@@ -231,6 +257,11 @@ def main() -> int:
             k = kv(p)
             check('복사가 끝났다 — 새로 6(겹침 1 포함) · 장부 1 · 문제 0', meta == '끝' and k.get('placed') == '6' and k.get('conflict') == '1'
                   and k.get('merged', '').startswith('1') and k.get('errors') == '0', (meta, k, '%.1fs' % (took or -1)))
+            check("회귀 2-6 '같아서 건너뜀' 은 이 판(복사)이 센 것 — 1", k.get('same') == '1', k)
+            lastsrc = p.eval('consConf.last && consConf.last.sources') or []
+            check('회귀 2-3 마지막 합치기에 이 판의 받은 곳 · 플랫폼(Instagram 없음)을 적는다',
+                  {str(A), str(B), str(Cc)} == set(lastsrc) and 'instagram' not in (p.eval('consConf.last.platforms') or ['instagram'])
+                  and 'twitter' in (p.eval('consConf.last.platforms') or []), (lastsrc, p.eval('consConf.last.platforms')))
             tw = 'twitter/alice/media/tweets/alice/'
             want_tree = sorted([
                 tw + '20261101_1200_a (1).jpg', tw + '20261102_1200_s (2).jpg', tw + '20261103_1200_c (3).jpg', tw + '20261103_1200_c (3) (2).jpg',
@@ -270,11 +301,29 @@ def main() -> int:
             check("회귀 6 한 일 없는 다시 돌림은 '마지막 합치기' 를 바꾸지 않음(지운 기록을 가리키지 않음)",
                   run1 and p.eval('consConf.last && consConf.last.runId') == run1 and last2.get('runId') == run1 and not last2.get('stopped'),
                   (run1, last2))
-            # 저장 경로 바꾸기(누를 때만)
+            # 저장 경로 바꾸기(누를 때만) — 이 판의 받은 곳을 쓰던 탭만. 받은 곳이 아닌 탭(YouTube: 다른 곳 · Tumblr: 기본값) ·
+            #   이 판이 합치지 않은 플랫폼의 탭(Instagram — 경로는 받은 곳 A)은 그대로
+            other = base / 'elsewhere'
+            p.eval("document.getElementById('youtube-path').value=%s; document.getElementById('instagram-path').value=%s;"
+                   "window._consConfirmMsg=''; window.confirm=function(m){ window._consConfirmMsg=String(m); return true };"
+                   % (json.dumps(str(other)), json.dumps(str(A))))
             p.eval('consolidateRepath()')
             time.sleep(1.2)
-            check('저장 경로 바꾸기 — 합친 플랫폼 탭의 저장 경로가 모을 곳으로', p.eval("document.getElementById('twitter-path').value") == str(T)
-                  and p.eval("document.getElementById('bsky-path').value") == str(T))
+            val = lambda i: p.eval("document.getElementById(%s).value" % json.dumps(i))
+            msg = p.eval('window._consConfirmMsg') or ''
+            check('저장 경로 바꾸기 — 받은 곳을 쓰던 탭(Twitter A · Bluesky B)은 모을 곳으로', val('twitter-path') == str(T) and val('bsky-path') == str(T),
+                  (val('twitter-path'), val('bsky-path')))
+            check('회귀 2-3 받은 곳이 아닌 탭 · 이 판이 합치지 않은 플랫폼의 탭은 그대로(YouTube · Tumblr 기본값 · Instagram)',
+                  val('youtube-path') == str(other) and val('tumblr-path') == '~/Downloads' and val('instagram-path') == str(A)
+                  and val('discord-path') == str(T), (val('youtube-path'), val('tumblr-path'), val('instagram-path')))
+            check('회귀 2-3 확인 창에 바뀔 곳을 하나하나(탭 · 内閣会 감시) — 다른 탭은 없음',
+                  'Twitter 탭' in msg and 'Bluesky 탭' in msg and '内閣会 감시 twitter @carol' in msg
+                  and 'YouTube' not in msg and 'Instagram' not in msg and 'Tumblr' not in msg, msg)
+            time.sleep(0.8)
+            nkw = [w.get('path') for w in cfg_now().get('naikakukaiWatches') or [] if w.get('target') == 'carol']
+            check('회귀 2-4 内閣会 감시(경로가 받은 곳 C)도 모을 곳으로 · 설정에 저장',
+                  p.eval("naikakukaiWatches.filter(function(w){return w.target==='carol'})[0].path") == str(T) and nkw == [str(T)], nkw)
+            p.eval("window.confirm = function(){ return true };")
 
             # 5) 옮기기 — 새 묶음
             mv = C.ISO / 'tmp' / 'cons2'
@@ -340,6 +389,12 @@ def main() -> int:
             lt = log_text(p)
             check('수집이 돌고 있으면 합치기를 거절(까닭: 수집 · twitter)', '수집이 돌고 있습니다(twitter' in lt and meta5 == '대기 중', (meta5, lt[-200:]))
             time.sleep(3)   # 그 수집이 끝나기를
+            # 회귀 2-6 — 앞의 미리 보기 숫자가 이어 하기의 요약에 섞이지 않는다(그 판의 counts.same 만)
+            p.eval("_consPlan = {ok:true, totals:{same:99}}; _consRunning = true; _consCmd = 'resume';"
+                   "consolidateEvent(JSON.stringify({ev:'done', ok:true, cmd:'resume', counts:{placed:0, same:3}}));")
+            time.sleep(0.3)
+            check("회귀 2-6 이어 하기의 '같아서 건너뜀' 은 그 판의 3(미리 보기의 99 가 아님)",
+                  p.eval("document.getElementById('cons-kv-same').textContent") == '3', p.eval("document.getElementById('cons-kv-same').textContent"))
             errs = C.page_errors(p)
             check('화면 JS 오류 없음', not errs, errs[:2])
     except Exception as e:  # noqa: BLE001 — 시험 도중의 어떤 실패도 판정 한 줄로

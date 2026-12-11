@@ -98,6 +98,9 @@ TWEET_COLUMNS = ('id', 'tweet_url', 'text', 'language', 'type', 'author_name', '
 #   pixiv · 유튜브 · 니코동 · tumblr(ID) · fanbox · asked(id) · 디스코드(Message ID) · spinspin(letterId)
 KEY_HEADERS = (('type', 'uri'), ('uri',), ('id',), ('message id',), ('shortcode',), ('rest_id',), ('did',),
                ('letterid',), ('tweet_url',), ('reply_url',))
+# 항목/값 꼴의 머리 — 트위터 프로필(Field/Value) · 블루스카이 프로필(Item/Value) 과 손으로 만든 같은 꼴. 줄로 합치지 않는다
+KV_HEADERS = {('field', 'value'), ('item', 'value'), ('key', 'value'), ('name', 'value'), ('property', 'value'),
+              ('항목', '값'), ('필드', '값'), ('이름', '값'), ('項目', '値'), ('名前', '値'), ('キー', '値')}
 SEPARATORS = ('─', '═', '===')   # 인스타그램 · pixiv · 디스코드가 끼우는 구분 줄 — 자료가 아니다
 TWEET_SORTED = {'id', 'tweet_url', 'created_at'}   # tweetColumns() 의 장부 — 수집기가 created_at 내림차순으로 다시 쓴다
 
@@ -337,16 +340,68 @@ def _is_sep(row) -> bool:
     return False
 
 
+def _first_row(ws):
+    """(줄 번호, 머리 글 목록) — 시트의 위 다섯 줄 가운데 처음으로 값이 있는 줄. 없으면 (0, [])."""
+    for i, row in enumerate(ws.iter_rows(min_row=1, max_row=5, values_only=True), 1):
+        hdr = [_cellstr(v).strip() for v in row]
+        if any(hdr):
+            return i, hdr
+    return 0, []
+
+
+def _is_kv(hdr) -> bool:
+    """항목/값 꼴의 머리(Field/Value · Item/Value · 항목/값 …) — 한 사람의 프로필처럼 줄마다 '이름, 값' 인 시트."""
+    low = [h.lower() for h in hdr]
+    while low and not low[-1]:
+        low.pop()
+    return len(low) == 2 and (low[0], low[1]) in KV_HEADERS
+
+
 def find_table(wb):
-    """(시트, 머리 줄 번호, 머리 글 목록, 키 칸 번호들(0부터), 키 머리) — 시트마다 위 다섯 줄에서 키 머리를 찾는다. 없으면 None."""
+    """(시트, 머리 줄 번호, 머리 글 목록, 키 칸 번호들(0부터), 키 머리) — 시트마다 '처음으로 값이 있는 줄' 만 머리로 본다. 없으면 None.
+    ★ 수집기는 모두 머리를 1번 줄에 쓴다(ExcelWriter.writeHeader · bluesky_daemon · QXlsx 직접 쓰기 — 2026-12-11 모두 살핌). 예전엔
+      위 다섯 줄 어디서나 키 머리를 찾아, 항목/값 시트(트위터 *_profile.xlsx 의 2번 줄 ['ID', 사용자 번호] · 블루스카이 프로필의
+      5번 줄 ['DID', did])의 자료 줄을 머리로 잡고 'Bio' · 'Followers' 를 ID 로 보아 새 프로필을 버렸다(검토 2026-12-11).
+      항목/값 시트는 줄로 합치지 않는다 — 다른 파일처럼 같으면 같음, 다르면 옆에 둔다."""
     for ws in wb.worksheets:
-        for i, row in enumerate(ws.iter_rows(min_row=1, max_row=5, values_only=True), 1):
-            hdr = [_cellstr(v).strip() for v in row]
-            low = [h.lower() for h in hdr]
-            for spec in KEY_HEADERS:
-                if all(s in low for s in spec):
-                    return ws, i, hdr, [low.index(s) for s in spec], spec
+        i, hdr = _first_row(ws)
+        if not i or _is_kv(hdr):
+            continue
+        low = [h.lower() for h in hdr]
+        for spec in KEY_HEADERS:
+            if all(s in low for s in spec):
+                return ws, i, hdr, [low.index(s) for s in spec], spec
     return None
+
+
+def _kv_only(wb) -> bool:
+    """시트가 모두 항목/값 꼴이거나 비었다(줄로 합칠 표가 없다)."""
+    seen = False
+    for ws in wb.worksheets:
+        i, hdr = _first_row(ws)
+        if not i:
+            continue
+        if not _is_kv(hdr):
+            return False
+        seen = True
+    return seen
+
+
+def _dup_names(hdr) -> list:
+    """머리에 같은 이름(앞뒤 빈칸 · 큰/작은 글자를 가리지 않음)이 두 번 이상 — 그 이름들."""
+    seen, dup = set(), []
+    for h in hdr:
+        h = _cellstr(h).strip().lower()
+        if not h:
+            continue
+        if h in seen and h not in dup:
+            dup.append(h)
+        seen.add(h)
+    return dup
+
+
+DUP_HDR = '머리에 같은 이름의 칸이 둘 이상이라(%s) 줄을 합치지 않습니다 — 한 칸의 값이 다른 칸에 덮입니다'
+KV_SHEET = '항목/값 꼴의 장부(프로필 같은 한 벌짜리)라 줄로 합치지 않습니다'
 
 
 def _key(row, cols) -> str:
@@ -367,10 +422,18 @@ def xlsx_check(src: str, dst: str) -> str:
             return '읽지 못했습니다 — %s (%s)' % (os.path.basename(p), type(ex).__name__)
         try:
             t = find_table(wb)
+            kv = not t and _kv_only(wb)
+        except Exception as ex:   # 앞부분이 깨진 시트(읽기 전용은 줄을 읽을 때 푼다) — 미리 보기가 죽지 않게
+            return '읽지 못했습니다 — %s (%s)' % (os.path.basename(p), type(ex).__name__)
         finally:
             wb.close()
+        if kv:
+            return '%s — %s' % (KV_SHEET, os.path.basename(p))
         if not t:
             return 'ID 칸을 찾지 못했습니다 — %s' % os.path.basename(p)
+        dup = _dup_names(t[2])
+        if dup:
+            return '%s — %s' % (DUP_HDR % ', '.join(dup[:4]), os.path.basename(p))
         specs.append(t[4])
     if specs[0] != specs[1]:
         return '두 장부의 ID 칸이 다릅니다'
@@ -423,12 +486,19 @@ def merge_rows(src: str, dst: str):
         raise MergeRefused('이 파이썬에 openpyxl 이 없습니다')
     try:
         wb = op.load_workbook(dst)    # ★ 꾸밈 · 칸 너비 · 시트 차례를 그대로 두려고 읽기 전용이 아닌 판으로
+        t = find_table(wb)
+        kv = not t and _kv_only(wb)
     except Exception as ex:
         raise MergeRefused('모을 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
-    t = find_table(wb)
+    if kv:
+        raise MergeRefused(KV_SHEET)
     if not t:
         raise MergeRefused('모을 곳의 장부에서 ID 칸을 찾지 못했습니다')
     ws, hrow, hdr, kcols, spec = t
+    dup = _dup_names(hdr)
+    if dup:
+        # ★ 같은 이름의 칸이 둘 — 칸 짝을 이름으로 맞추면 뒤 칸이 앞 칸을 덮고 담겼는지 보기(coverage)도 첫 칸만 본다(검토 2026-12-11)
+        raise MergeRefused('모을 곳 장부의 ' + DUP_HDR % ', '.join(dup[:4]))
     low = [h.lower() for h in hdr]
     while low and not low[-1]:
         low.pop()
@@ -441,8 +511,13 @@ def merge_rows(src: str, dst: str):
     try:
         to = find_table(wo)
         if not to or to[4] != spec:
+            if not to and _kv_only(wo):
+                raise MergeRefused('받은 곳의 ' + KV_SHEET)
             raise MergeRefused('받은 곳의 장부에서 같은 ID 칸(%s)을 찾지 못했습니다' % '+'.join(spec))
         _wso, hrow_o, hdr_o, kcols_o, _spec = to
+        dup = _dup_names(hdr_o)
+        if dup:
+            raise MergeRefused('받은 곳 장부의 ' + DUP_HDR % ', '.join(dup[:4]))
         add, dropped, why = extend_header(low, hdr_o, tw)
         if add:
             # 붙일 자리가 비어 있어야 한다(머리 없는 칸에 값이 있으면 그 값과 섞인다)
@@ -524,6 +599,13 @@ def merge_rows(src: str, dst: str):
             new_by_key[k] = vals
         if nokey:
             uncovered.append('ID 가 빈 줄 %d개' % nokey)
+    except MergeRefused:
+        raise
+    except Exception as ex:
+        # ★ 읽기 전용 통합문서는 줄을 읽을 때에야 시트를 푼다 — 뒷부분이 깨진 장부(나쁜 압축 · CRC · 잘못된 XML · 잘린 사본)는
+        #   여기서 ParseError · zlib.error · BadZipFile 을 낸다(OSError 가 아니다). 판 전체가 죽지 않게 '합치지 못함' 으로 —
+        #   부른 쪽이 받은 곳 장부를 그대로 두고 옆에 '(from X)' 로 둔다(검토 2026-12-11)
+        raise MergeRefused('받은 곳의 장부를 끝까지 읽지 못했습니다 (%s)' % type(ex).__name__)
     finally:
         wo.close()
     if new_rows:
@@ -569,6 +651,9 @@ def coverage(src: str, merged: str, want: dict) -> list:
         trows = tsheets.get(want['sheet'], [])
         hrow = want['hrow']
         thdr = [h.lower() for h in (list(trows[hrow - 1]) if len(trows) >= hrow else [])]
+        dup = _dup_names(hdr_o) or _dup_names(thdr)
+        if dup:   # 같은 이름의 칸 — 아래의 '그 이름의 첫 칸' 보기로는 덮인 값을 찾지 못한다
+            return [DUP_HDR % ', '.join(dup[:4])]
         tpre = set(trows[:hrow - 1])
         tby = {}
         kc = want['kcols']
@@ -936,6 +1021,7 @@ class Plan:
         self.alive: list = []
         self.last_emit = 0.0
         self.tchecked: set = set()   # 링크 · 겹침을 본 모을 곳 안의 폴더
+        self.same_noop = 0           # 같은 바이트라 할 일이 없는 파일(복사) — 실행의 'same' 에 그대로 센다(옮기기는 실행 때 확인하며 센다)
 
     # 지문(같은 파일을 두 번 재지 않게)
     def hash(self, path: str, st=None) -> str:
@@ -1033,6 +1119,8 @@ class Plan:
             self.count(plat, acc, 'same')
             if move:
                 self.ops.append(dict(op, act='same', kind='same', dst=ref if w == 'disk' else dst))
+            else:
+                self.same_noop += 1
             return
         if cls == 'xlsx':
             op.update(act='merge', kind='xlsx', dst=ref if w == 'disk' else dst)
@@ -1062,6 +1150,8 @@ class Plan:
                 self.count(plat, acc, 'same')
                 if move:
                     self.ops.append(dict(op, act='same', kind='same', dst=ref2 if w2 == 'disk' else cand))
+                else:
+                    self.same_noop += 1
                 return
             k += 1
 
@@ -1236,7 +1326,8 @@ class Plan:
         return {'ok': self.ok, 'why': self.why, 'mode': self.mode, 'target': self.target, 'totals': self.totals,
                 'platforms': self.stats, 'flags': self.flags, 'conflicts': self.conflicts[:300], 'kept_as': self.kept[:300],
                 'space': {'need': self.need, 'free': self.free, 'margin': MARGIN,
-                          'ok': not self.need or self.free >= self.need + MARGIN}}
+                          'ok': not self.need or self.free >= self.need + MARGIN},
+                'sources': [x['path'] for x in self.cfg.get('sources') or []], 'home': os.path.expanduser('~')}
 
 
 def build_plan(cfg: dict) -> Plan:
@@ -1253,6 +1344,9 @@ class Runner:
         self.j = journal
         self.c = {'placed': 0, 'renamed': 0, 'cloned': 0, 'copied': 0, 'same': 0, 'conflict': 0, 'merged': 0, 'merged_rows': 0,
                   'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0}
+        # ★ 'same' 은 이 판이 센 것 — 복사는 같은 바이트라 할 일이 없는 파일을 미리 보기 없이 이 판의 계획에서 센다(화면은 이것만 쓴다 ·
+        #   예전엔 앞의 미리 보기 숫자를 섞어 보였다 — 검토 2026-12-11)
+        self.c['same'] = plan.same_noop
         self.backed = set(backed)
         self.n = 0
         self.files_done, self.bytes_done = 0, 0
@@ -1263,10 +1357,10 @@ class Runner:
         self.halt = ''
         self.last_emit = 0.0
 
-    def err(self, msg: str) -> None:
+    def err(self, msg: str, level: str = 'warning') -> None:
         self.c['errors'] += 1
         if self.c['errors'] <= 20:
-            log(msg, 'warning')
+            log(msg, level)
 
     def progress(self, force: bool = False) -> None:
         now = time.time()
@@ -1682,6 +1776,13 @@ def _finish(ok: bool, counts: dict, why: str = '', **kw) -> dict:
     return ev
 
 
+def _run_info(cfg: dict) -> dict:
+    """화면이 '마지막 합치기' 로 적어 둘 것 — 이 판의 받은 곳 · 플랫폼(이어 하기는 기록의 것)과 홈(탭 경로의 '~' 를 풀어 견주게).
+    '저장 경로 바꾸기' 는 이것으로 이 판의 받은 곳을 쓰던 탭만 고친다(검토 2026-12-11)."""
+    return {'sources': [s['path'] for s in cfg.get('sources') or []], 'platforms': list(cfg.get('platforms') or []),
+            'home': os.path.expanduser('~')}
+
+
 def cmd_plan(cfg: dict) -> dict:
     p = build_plan(cfg)
     emit('plan', **p.event())
@@ -1719,7 +1820,7 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '') -> dict:
     j.sync()
     # ★ 기록을 만든 바로 뒤에 알린다 — 앱이 끝나거나(도우미를 내림) 멈춤이 늦어 'done' 이 오지 않아도 화면이 이 판을 '멈춘 마지막 합치기'
     #   로 적어 둔다(검토 2026-12-11: 끊긴 판 대신 앞 판을 이어 하기 · 되돌리기 했다)
-    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode)
+    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode, **_run_info(cfg))
     if made_target:
         j.once('mkdir', dst=t)
     r = Runner(p, run_id, j, backed)
@@ -1745,6 +1846,13 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '') -> dict:
                 break
             except OSError as ex:
                 r.err('%s — %s' % (op['src'], ex.strerror or ex))
+            except Exception as ex:   # noqa: BLE001
+                # ★ 파일 하나의 뜻밖의 문제(깨진 장부의 ParseError · zlib.error …)가 판 전체를 죽이지 않게 — 받은 곳 것은 그대로 두고
+                #   (휴지통으로 보내지 않는다) 세고 다음 파일로. 예전엔 'done' 없이 죽어 뒤의 파일을 모두 건너뛰고, 이어 하기도 같은
+                #   파일에서 다시 죽었다(검토 2026-12-11)
+                if p.mode == 'move' and os.path.lexists(op['src']):
+                    r.c['kept_source'] += 1
+                r.err('처리하지 못해 받은 곳에 그대로 둡니다 — %s (%s: %s)' % (op['src'], type(ex).__name__, str(ex)[:200]), 'error')
             r.files_done += 1
             r.space_check()
             r.progress()
@@ -1764,11 +1872,11 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '') -> dict:
         return _finish(r.c['errors'] == 0, r.c, '' if not r.c['errors'] else '문제 %d개 — 로그를 보십시오' % r.c['errors'],
                        cmd='run', empty=True)
     if r.halt:
-        return _finish(False, r.c, r.halt, cmd='run', runId=run_id, stopped=True)
+        return _finish(False, r.c, r.halt, cmd='run', runId=run_id, stopped=True, **_run_info(cfg))
     if STOP.is_set():
-        return _finish(False, r.c, '중지했습니다 — 이어 하기로 끝낼 수 있습니다', cmd='run', runId=run_id, stopped=True)
+        return _finish(False, r.c, '중지했습니다 — 이어 하기로 끝낼 수 있습니다', cmd='run', runId=run_id, stopped=True, **_run_info(cfg))
     return _finish(r.c['errors'] == 0, r.c, '' if not r.c['errors'] else '문제 %d개 — 로그를 보십시오' % r.c['errors'],
-                   cmd='resume' if resume_path else 'run', runId=run_id)
+                   cmd='resume' if resume_path else 'run', runId=run_id, **_run_info(cfg))
 
 
 def _find_journal(target: str, run_id: str, want: str):
@@ -2049,6 +2157,10 @@ def handle(raw: dict) -> dict:
         why = (org.CANT_WRITE + ' — ' if org._cant_write(ex) else '') + str(ex)
         log(why, 'error')
         return _finish(False, {}, why, cmd=cmd)
+    except Exception as ex:   # noqa: BLE001 — 무엇이 터져도 'done' 은 낸다(화면이 '도는 중' 에 머물지 않게)
+        why = '뜻밖의 문제로 멈췄습니다 — %s: %s' % (type(ex).__name__, str(ex)[:200])
+        log(why, 'error')
+        return _finish(False, {}, why, cmd=cmd, failed=True)
     return _finish(False, {}, '모르는 명령입니다 — %s' % cmd, cmd=cmd)
 
 

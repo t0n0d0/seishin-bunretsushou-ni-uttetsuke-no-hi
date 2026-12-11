@@ -435,6 +435,259 @@ def regressions(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
+def _rewrite_member(p: Path, member: str, fn) -> None:
+    """xlsx(zip) 안의 한 파일을 fn(bytes) → bytes 로 바꿔 다시 싼다(zip 자체는 멀쩡)."""
+    import zipfile
+    items = []
+    with zipfile.ZipFile(p) as z:
+        for info in z.infolist():
+            items.append((info, z.read(info.filename)))
+    with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
+        for info, data in items:
+            z.writestr(info.filename, fn(data) if info.filename == member else data)
+
+
+def _flip_deflate(p: Path, member: str) -> None:
+    """zip 안 한 파일의 압축된 바이트를 2/3 자리에서 40바이트 뒤집는다 — 앞 다섯 줄은 읽히고 뒤에서 zlib.error · CRC 가 난다."""
+    import struct
+    import zipfile
+    with zipfile.ZipFile(p) as z:
+        info = z.getinfo(member)
+    raw = bytearray(p.read_bytes())
+    off = info.header_offset
+    n, m = struct.unpack('<HH', raw[off + 26:off + 30])
+    start = off + 30 + n + m
+    at = start + info.compress_size * 2 // 3
+    for i in range(at, at + 40):
+        raw[i] ^= 0xA5
+    p.write_bytes(bytes(raw))
+
+
+def regressions2(check, work: Path) -> None:
+    """검토 2회차(2026-12-11)의 도우미 쪽 — 깨진 장부 · 항목/값 시트 · 실행의 'same' · 같은 이름의 칸."""
+    R = work / 'regr2'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(rtrash)
+
+    def trashed():
+        return sorted(os.listdir(rtrash)) if rtrash.exists() else []
+
+    def done_ev():
+        return [e for e in EVENTS if e['ev'] == 'done']
+
+    # ── 1. 뒷부분이 깨진 받은 곳 장부 — 판이 죽지 않고(옆에 두고 받은 곳 것은 그대로) 뒤의 파일도 마저 한다
+    big = [[str(i), 'text %d' % i] for i in range(1, 3001)]
+    for how in ('xml', 'deflate'):
+        for mode in ('copy', 'move'):
+            X = R / ('corrupt_%s_%s' % (how, mode))
+            A, T = X / 'A', X / 'T'
+            src = wb_write(A / 'tumblr' / 'blog' / 'blog.xlsx', ['ID', 'text'], big)
+            if how == 'xml':
+                _rewrite_member(src, 'xl/worksheets/sheet1.xml',
+                                lambda d: d.replace(b'<c r="B2000"', b'<c r="B2000"><bad></c', 1))
+            else:
+                _flip_deflate(src, 'xl/worksheets/sheet1.xml')
+            src_bytes = src.read_bytes()
+            wb_write(T / 'tumblr' / 'blog' / 'blog.xlsx', ['ID', 'text'], [['1', 'one']])
+            t_bytes = (T / 'tumblr' / 'blog' / 'blog.xlsx').read_bytes()
+            mk(A / 'tumblr' / 'zz' / 'z1.jpg', b'Z1')
+            mk(A / 'tumblr' / 'zz' / 'z2.jpg', b'Z2')
+            check('1 깨진 장부(%s) — 미리 보기는 머리만 보아 합칠 수 있다고 본다(실행에서 걸러야 하는 경우)' % how,
+                  cons.xlsx_check(str(src), str(T / 'tumblr' / 'blog' / 'blog.xlsx')) == '')
+            try:
+                done, _p = go('run', [(A, 'A')], T, mode=mode)
+                crashed = ''
+            except Exception as ex:   # noqa: BLE001
+                done, crashed = {}, '%s: %s' % (type(ex).__name__, ex)
+            aside = T / 'tumblr' / 'blog' / 'blog (from A).xlsx'
+            check('1 깨진 장부(%s · %s) — 판이 죽지 않고 done · 뒤의 파일도 마저 · 받은 곳 장부 그대로 · 옆에 (from A) · 모을 곳 장부 그대로' % (how, mode),
+                  not crashed and len(done_ev()) == 1 and (T / 'tumblr' / 'zz' / 'z1.jpg').exists() and (T / 'tumblr' / 'zz' / 'z2.jpg').exists()
+                  and src.read_bytes() == src_bytes and aside.read_bytes() == src_bytes
+                  and (T / 'tumblr' / 'blog' / 'blog.xlsx').read_bytes() == t_bytes and 'blog.xlsx' not in trashed(),
+                  (crashed, done.get('counts'), files(T)))
+            ev = [e for e in EVENTS if e['ev'] == 'xlsx' and e.get('kept_as')]
+            check('1 깨진 장부(%s · %s) — 까닭을 알린다(끝까지 읽지 못함)' % (how, mode),
+                  ev and '끝까지 읽지 못했습니다' in ev[0].get('why', ''), [e.get('why') for e in ev])
+    # 이어 하기 — 멈춘 판의 남은 일에 깨진 장부가 있어도 이어 하기가 죽지 않고 끝낸다(예전엔 같은 파일에서 늘 다시 죽었다)
+    for mode in ('copy', 'move'):
+        X = R / ('corrupt_resume_' + mode)
+        A, T = X / 'A', X / 'T'
+        for i in range(3):
+            mk(A / 'tumblr' / 'aa' / ('a%d.jpg' % i), b'A%d' % i)
+        src = wb_write(A / 'tumblr' / 'zblog' / 'blog.xlsx', ['ID', 'text'], big)
+        _flip_deflate(src, 'xl/worksheets/sheet1.xml')
+        src_bytes = src.read_bytes()
+        wb_write(T / 'tumblr' / 'zblog' / 'blog.xlsx', ['ID', 'text'], [['1', 'one']])
+        mk(A / 'tumblr' / 'zz' / 'z1.jpg', b'Z1')
+        calls = []
+        real_run_op = cons.Runner.run_op
+
+        def stop_after(self, op, _real=real_run_op, _calls=calls):
+            _real(self, op)
+            _calls.append(op['src'])
+            if len(_calls) == 1:
+                org.STOP.set()
+        cons.Runner.run_op = stop_after
+        try:
+            d1, _p = go('run', [(A, 'A')], T, mode=mode)
+        finally:
+            cons.Runner.run_op = real_run_op
+            org.STOP.clear()
+        pending = not (T / 'tumblr' / 'zblog' / 'blog (from A).xlsx').exists()
+        try:
+            done, _p = go('resume', [], T)
+            crashed = ''
+        except Exception as ex:   # noqa: BLE001
+            done, crashed = {}, '%s: %s' % (type(ex).__name__, ex)
+        check('1 이어 하기(%s) — 남은 일에 깨진 장부가 있어도 죽지 않고 done · 나머지 파일 · 받은 곳 장부 그대로 · 옆에 (from A)' % mode,
+              d1.get('stopped') and pending and not crashed and len(done_ev()) == 1 and done.get('cmd') == 'resume'
+              and all((T / 'tumblr' / 'aa' / ('a%d.jpg' % i)).exists() for i in range(3)) and (T / 'tumblr' / 'zz' / 'z1.jpg').exists()
+              and src.read_bytes() == src_bytes and (T / 'tumblr' / 'zblog' / 'blog (from A).xlsx').read_bytes() == src_bytes,
+              (d1.get('stopped'), pending, crashed, done.get('counts'), files(T)))
+    # merge_rows 를 바로 불러도 MergeRefused(다른 예외가 아님)
+    X = R / 'corrupt_xml_copy'
+    try:
+        cons.merge_rows(str(X / 'A' / 'tumblr' / 'blog' / 'blog.xlsx'), str(X / 'T' / 'tumblr' / 'blog' / 'blog.xlsx'))
+        got = 'no error'
+    except cons.MergeRefused:
+        got = 'MergeRefused'
+    except Exception as ex:   # noqa: BLE001
+        got = type(ex).__name__
+    check('1 merge_rows — 깨진 받은 곳 장부는 MergeRefused', got == 'MergeRefused', got)
+    # 판 안의 어떤 뜻밖의 예외도(일꾼 하나) 판을 죽이지 않는다 — 세고 · 받은 곳 그대로 · 다음 파일로 · 이어 하기도 마저
+    X = R / 'catchall'
+    A, T = X / 'A', X / 'T'
+    wb_write(A / 'pixiv' / 'p' / 'p.xlsx', ['ID', 'Title'], [['2', 'b']])
+    wb_write(T / 'pixiv' / 'p' / 'p.xlsx', ['ID', 'Title'], [['1', 'a']])
+    mk(A / 'pixiv' / 'p' / 'x1.jpg', b'X1')
+    mk(A / 'pixiv' / 'p' / 'x2.jpg', b'X2')
+    real_merge = cons.Runner.merge
+
+    def boom(self, op):
+        raise ValueError('뜻밖')
+    cons.Runner.merge = boom
+    try:
+        try:
+            done, _p = go('run', [(A, 'A')], T, mode='move')
+            crashed = ''
+        except Exception as ex:   # noqa: BLE001
+            done, crashed = {}, type(ex).__name__
+    finally:
+        cons.Runner.merge = real_merge
+    check('1 판 안의 뜻밖의 예외 — done · 문제 1 · 받은 곳 장부 그대로(휴지통 아님) · 다른 파일은 옮김',
+          not crashed and len(done_ev()) == 1 and done['counts']['errors'] == 1 and done['counts']['kept_source'] >= 1
+          and (A / 'pixiv' / 'p' / 'p.xlsx').exists() and 'p.xlsx' not in trashed()
+          and (T / 'pixiv' / 'p' / 'x1.jpg').exists() and (T / 'pixiv' / 'p' / 'x2.jpg').exists(), (crashed, done.get('counts')))
+    check('1 뜻밖의 예외는 error 로그', any('처리하지 못해' in m and 'ValueError' in m for m in logs('error')), logs('error'))
+    real_build = cons.build_plan
+    cons.build_plan = lambda cfg: (_ for _ in ()).throw(RuntimeError('계획 실패'))
+    try:
+        try:
+            done, _p = go('run', [(A, 'A')], T)
+            crashed = ''
+        except Exception as ex:   # noqa: BLE001
+            done, crashed = {}, type(ex).__name__
+    finally:
+        cons.build_plan = real_build
+    check("1 handle — 어떤 예외에도 'done'(ok=False · failed)", not crashed and len(done_ev()) == 1 and done.get('ok') is False
+          and done.get('failed') and 'RuntimeError' in done.get('why', ''), (crashed, done))
+
+    # ── 2. 항목/값 시트(프로필) — 자료 줄을 머리로 잡지 않는다 · 줄로 합치지 않고 옆에 · 휴지통 아님
+    def kv_write(p, hdr, rows):
+        return wb_write(p, hdr, rows, 'd97757')
+    X = R / 'kv'
+    A, T = X / 'A', X / 'T'
+    tprof = kv_write(T / 'twitter' / 'al' / 'profiles' / 'target' / 'al' / 'al_profile.xlsx', ['Field', 'Value'],
+                     [['ID', '111'], ['Bio', 'old bio'], ['Followers', '100']])
+    sprof = kv_write(A / 'twitter' / 'al' / 'profiles' / 'target' / 'al' / 'al_profile.xlsx', ['Field', 'Value'],
+                     [['ID', '111'], ['Bio', 'NEW bio'], ['Followers', '150'], ['Birthday', '1/1']])
+    sprof2 = kv_write(A / 'twitter' / 'al' / 'profiles' / 'target' / 'al2' / 'al2_profile.xlsx', ['Field', 'Value'],
+                      [['ID', '222'], ['Bio', 'x']])
+    kv_write(T / 'twitter' / 'al' / 'profiles' / 'target' / 'al2' / 'al2_profile.xlsx', ['Field', 'Value'], [['ID', '111'], ['Bio', 'y']])
+    tbs = kv_write(T / 'bluesky' / 'bo' / 'excel' / 'bo_profile.xlsx', ['Item', 'Value'],
+                   [['Handle', 'bo'], ['Display Name', 'B'], ['Description', 'old'], ['DID', 'did:plc:x'], ['Followers', '1']])
+    sbs = kv_write(A / 'bluesky' / 'bo' / 'excel' / 'bo_profile.xlsx', ['Item', 'Value'],
+                   [['Handle', 'bo'], ['Display Name', 'B'], ['Description', 'new'], ['DID', 'did:plc:x'], ['Followers', '9']])
+    same_kv = kv_write(A / 'twitter' / 'al' / 'same_profile.xlsx', ['Field', 'Value'], [['ID', '5']])
+    shutil.copy2(same_kv, T / 'twitter' / 'al' / 'same_profile.xlsx')
+    before_t = {str(p): p.read_bytes() for p in (tprof, tbs)}
+    sb = {str(p): p.read_bytes() for p in (sprof, sprof2, sbs)}
+    wb = openpyxl.load_workbook(sprof, read_only=True)
+    check('2 find_table — 항목/값 시트의 자료 줄(ID, 111)을 머리로 잡지 않는다', cons.find_table(wb) is None)
+    wb.close()
+    why = cons.xlsx_check(str(sprof), str(tprof))
+    check('2 xlsx_check — 항목/값 꼴이라 합치지 않는다고 미리 알린다', '항목/값' in why, why)
+    done, plan = go('run', [(A, 'A')], T, mode='move')
+    tdir = T / 'twitter' / 'al' / 'profiles' / 'target'
+    check('2 항목/값 시트(트위터 Field/Value · 같은 ID) — 모을 곳 그대로 · 받은 곳 그대로 · 옆에 (from A) 로 새 스냅숏',
+          tprof.read_bytes() == before_t[str(tprof)] and sprof.read_bytes() == sb[str(sprof)]
+          and (tdir / 'al' / 'al_profile (from A).xlsx').read_bytes() == sb[str(sprof)], (done['counts'], files(T)))
+    check('2 다른 ID 의 프로필도 칸을 늘리지 않고 옆에', sprof2.read_bytes() == sb[str(sprof2)]
+          and (tdir / 'al2' / 'al2_profile (from A).xlsx').read_bytes() == sb[str(sprof2)]
+          and [c.value for c in openpyxl.load_workbook(tdir / 'al2' / 'al2_profile.xlsx').active[2]] == ['ID', '111'])
+    check('2 블루스카이 Item/Value(DID 가 5번 줄) — 옆에 · 받은 곳 그대로', tbs.read_bytes() == before_t[str(tbs)]
+          and sbs.read_bytes() == sb[str(sbs)] and (T / 'bluesky' / 'bo' / 'excel' / 'bo_profile (from A).xlsx').exists())
+    check('2 항목/값 시트는 휴지통으로 보내지 않는다(같은 바이트만 같음으로)', not {'al_profile.xlsx', 'al2_profile.xlsx', 'bo_profile.xlsx'} & set(trashed())
+          and 'same_profile.xlsx' in trashed() and done['counts']['kept_source'] >= 3, (trashed(), done['counts']))
+    # 머리가 1번 줄이 아니어도(맨 위가 빈 줄) 처음으로 값이 있는 줄이면 머리
+    X = R / 'firstrow'
+    p = X / 'f.xlsx'
+    X.mkdir(parents=True, exist_ok=True)
+    wbx = openpyxl.Workbook()
+    wbx.active.append([])
+    wbx.active.append(['ID', 'text'])
+    wbx.active.append(['1', 'a'])
+    wbx.save(p)
+    wb = openpyxl.load_workbook(p, read_only=True)
+    t = cons.find_table(wb)
+    wb.close()
+    check('2 find_table — 처음으로 값이 있는 줄(빈 줄 다음)은 머리로', t is not None and t[1] == 2 and t[4] == ('id',), t and t[1:])
+    wb = openpyxl.load_workbook(wb_write(X / 'g.xlsx', ['note', 'memo'], [['ID', 'x'], ['1', 'y']]), read_only=True)
+    check('2 find_table — 첫 줄이 머리가 아니면 아래 줄의 ID 를 머리로 잡지 않는다', cons.find_table(wb) is None)
+    wb.close()
+
+    # ── 6. 실행의 'same' — 이 판이 센 것(복사도 센다)
+    X = R / 'same_count'
+    mk(X / 'A' / 'asked' / 'q' / '1.txt', b'S1')
+    mk(X / 'A' / 'asked' / 'q' / '2.txt', b'S2')
+    mk(X / 'A' / 'asked' / 'q' / '3.txt', b'NEW')
+    mk(X / 'T' / 'asked' / 'q' / '1.txt', b'S1')
+    mk(X / 'T' / 'asked' / 'q' / '2.txt', b'S2')
+    done, plan = go('run', [(X / 'A', 'A')], X / 'T')
+    st = [e for e in EVENTS if e['ev'] == 'start']
+    check("6 복사 판의 counts.same 은 이 판이 센 같은 파일 수(2) · 새로 1", done['counts']['same'] == 2 and done['counts']['placed'] == 1, done['counts'])
+    check("3 'start' · 'done' 에 이 판의 받은 곳 · 플랫폼 · 홈(저장 경로 바꾸기가 쓴다)",
+          st and st[0].get('sources') == [str(X / 'A')] and 'asked' in st[0].get('platforms', []) and st[0].get('home')
+          and done.get('sources') == [str(X / 'A')] and plan.get('sources') == [str(X / 'A')] and plan.get('home'), (st, done.get('sources')))
+
+    # ── 7. 같은 이름의 칸 — 줄을 합치지 않고 받은 곳 장부를 둔다(옆에 (from A))
+    for name, thdr, trow, shdr, srow in (
+            ('both', ['ID', 'Tag', 'Tag'], ['1', 'x', 'y'], ['ID', 'Tag', 'Tag'], ['2', 'first', 'second']),
+            ('src', ['ID', 'Title', 'Tag'], ['1', 'T1', 't'], ['ID', 'Title', 'Tag', 'tag '], ['2', 'T2', 'first-tag', 'second-tag'])):
+        X = R / ('dup_' + name)
+        s = wb_write(X / 'A' / 'pixiv' / 'acc' / 'a.xlsx', shdr, [srow])
+        t = wb_write(X / 'T' / 'pixiv' / 'acc' / 'a.xlsx', thdr, [trow])
+        sbytes, tbytes = s.read_bytes(), t.read_bytes()
+        try:
+            cons.merge_rows(str(s), str(t))
+            got = 'merged'
+        except cons.MergeRefused as ex:
+            got = str(ex)
+        check('7 같은 이름의 칸(%s) — merge_rows 가 거절' % name, '같은 이름' in got, got)
+        done, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+        check('7 같은 이름의 칸(%s) — 옮기기여도 받은 곳 장부 그대로 · 모을 곳 그대로 · 옆에 (from A) · 휴지통 아님' % name,
+              s.exists() and s.read_bytes() == sbytes and t.read_bytes() == tbytes
+              and (X / 'T' / 'pixiv' / 'acc' / 'a (from A).xlsx').read_bytes() == sbytes
+              and done['counts']['trashed'] == 0 and done['counts']['kept_source'] == 1, done['counts'])
+    X = R / 'dup_cov'
+    wb_write(X / 's.xlsx', ['id', 'Tag', 'Tag'], [['1', 'first', 'second']])
+    wb_write(X / 't.xlsx', ['id', 'Tag', 'Tag'], [['1', 'second', 'x']])
+    gaps = cons.coverage(str(X / 's.xlsx'), str(X / 't.xlsx'), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0]})
+    check('7 coverage — 같은 이름의 칸이 있으면 담겼다고 하지 않는다', gaps and '같은 이름' in gaps[0], gaps)
+    shutil.rmtree(R, ignore_errors=True)
+
+
 def main() -> int:
     check = C.Checks()
     if not XL:
@@ -732,6 +985,8 @@ def main() -> int:
     check("긴 이름의 '(2)' 도 255바이트 안 · 확장자 그대로", len(n2.encode('utf-8')) <= 255 and n2.endswith(' (2).jpg'), len(n2.encode()))
 
     regressions(check, work)
+    if XL:
+        regressions2(check, work)
 
     cons.trash_dir_for = real_trash
     check('진짜 휴지통 자리 — 홈 디스크면 ~/.Trash', real_trash(str(Path.home())) == os.path.join(str(Path.home()), '.Trash'))

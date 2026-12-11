@@ -153,8 +153,14 @@ sign_rt() { codesign "${SIGN_FLAGS[@]}" "${RUNTIME_FLAGS[@]}" "$@"; }
 SIGN_FAIL_LOG="$(mktemp -t predormition_sign)"
 trap 'rm -f "$SIGN_FAIL_LOG"' EXIT
 try_sign() {
-    local out target="${*: -1}"
-    if out="$(sign_rt "$@" 2>&1)"; then return 0; fi
+    local out target="${*: -1}" n
+    # ★ 시간 도장 서버(timestamp.apple.com)는 수백 번 부르는 동안 한두 번 'not available' 로 답한다 — 앞의 시험 서명은 통과했는데
+    #   파일 하나(libwebp · libgio)에서만 그렇게 끊겨 STRICT 빌드가 세 번 멈췄다(2026-12-11). 그 답일 때만 몇 초 쉬고 다시 한다.
+    for n in 1 2 3 4; do
+        if out="$(sign_rt "$@" 2>&1)"; then return 0; fi
+        case "$out" in *"timestamp service is not available"*) [ "$n" -lt 4 ] && { sleep $((n * 3)); continue; } ;; esac
+        break
+    done
     printf '%s\t%s\n' "$target" "$(echo "$out" | tail -1)" >> "$SIGN_FAIL_LOG"
     return 1
 }
@@ -271,7 +277,15 @@ fi
 rm -rf "$APP/Contents/_CodeSignature" 2>/dev/null || true
 APP_NAME=$(basename "$APP")
 APP_PARENT=$(dirname "$APP")
-if ! ( cd "$APP_PARENT" && codesign "${SIGN_FLAGS[@]}" "${RUNTIME_FLAGS[@]}" "$APP_NAME" ); then
+_main_ok=0
+for _try in 1 2 3 4; do
+    if _mout="$( cd "$APP_PARENT" && codesign "${SIGN_FLAGS[@]}" "${RUNTIME_FLAGS[@]}" "$APP_NAME" 2>&1 )"; then _main_ok=1; break; fi
+    # 시간 도장 서버가 잠깐 답하지 않은 것만 다시 한다(위 try_sign 과 같은 까닭) — 다른 실패는 바로 멈춘다
+    case "$_mout" in *"timestamp service is not available"*) [ "$_try" -lt 4 ] && { sleep $((_try * 3)); continue; } ;; esac
+    break
+done
+[ -n "${_mout:-}" ] && printf '%s\n' "$_mout"
+if [ "$_main_ok" != "1" ]; then
     echo "[codesign] ❌ 메인 번들 서명 실패 — 중단."
     exit 1
 fi
