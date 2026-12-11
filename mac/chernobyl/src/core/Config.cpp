@@ -273,6 +273,7 @@ QJsonObject Config::toJson() const
     root["organizeAuto"] = m_organizeAuto;
     root["organizeCaptures"] = m_organizeCaptures;
     if (!m_organize.isEmpty()) root["organize"] = m_organize;
+    if (!m_consolidate.isEmpty()) root["consolidate"] = m_consolidate;
     if (!m_targetGroups.isEmpty()) root["targetGroups"] = m_targetGroups;
     root["naikakukaiInterval"] = m_naikakukaiInterval;
     if (!m_webdavUrl.isEmpty())  root["webdavUrl"]  = m_webdavUrl;
@@ -333,6 +334,7 @@ void Config::fromJson(const QJsonObject &obj)
     if (obj.contains("organizeAuto"))      m_organizeAuto = obj["organizeAuto"].toBool(true);
     if (obj.contains("organizeCaptures"))  m_organizeCaptures = obj["organizeCaptures"].toBool(false);
     if (obj.contains("organize"))          m_organize = obj["organize"].toObject();
+    if (obj.contains("consolidate"))       m_consolidate = obj["consolidate"].toObject();
     if (obj.contains("targetGroups"))      m_targetGroups = obj["targetGroups"].toObject();
     if (obj.contains("naikakukaiInterval")) m_naikakukaiInterval = obj["naikakukaiInterval"].toInt(30);
     if (obj.contains("webdavUrl"))      m_webdavUrl  = obj["webdavUrl"].toString();

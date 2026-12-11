@@ -1,0 +1,2080 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""합치기 — 여러 곳에 나눠 받은 저장 폴더들을 한 곳으로 모은다. 수집기가 만든 모양을 그대로 둔다.
+
+    받은 곳 A/twitter/alice/media/…  ┐
+    받은 곳 B/x/alice/media/…        ├→  모을 곳/twitter/alice/media/…     ← <플랫폼>/<같은 상대 경로>
+    받은 곳 C/bsky/bob/excel/…       ┘    모을 곳/bluesky/bob/excel/…       ← 옛 이름(x · bsky)은 지금 수집기가 쓰는 이름으로
+
+앱이 부른다:  python3 consolidate.py --stdin-args     (첫 줄 = {"cmd": "plan|run|resume|undo", "sources": [{"path", "label"}],
+                                                        "target": "…", "platforms": [...], "mode": "copy|move", "runId": "…"})
+손으로:      python3 consolidate.py --args-file args.json
+stdout 은 줄마다 JSON: log · plan · progress · conflict · xlsx · done. stdin 이 닫히거나 SIGTERM 이면 하던 파일까지 끝내고 멈춘다.
+
+★ 사용자 요청(2026-12-10): "습관적으로 다운받을 때 여러 곳에 나눠서 받는데 그거 통합하는 것" — 저장 경로를 이 디스크 · 저 디스크로
+  바꿔 가며 받아 같은 계정이 여러 곳에 흩어졌다(앱도 디스크 1이 10GB 아래면 보조 경로로 바꿔 받는다 — Common::pickSavePath).
+★ 모양을 바꾸지 않는다 — 수집기는 '경로에 파일이 있나' 와 엑셀의 ID 로 받은 것을 건너뛴다. 정리하기(연호 · 달 폴더)처럼 모양을
+  바꾸면 다음 수집이 전부를 다시 받는다. 그래서 <모을 곳>/<플랫폼>/<받은 곳에서의 상대 경로> 그대로 둔다.
+★ 덮지 않는다 — 같은 경로에 다른 내용이 있으면 'name (2).ext'(정리하기와 같은 이름 규칙 — organize.numbered). 같은 바이트면
+  한 번만(크기 → SHA-256). 숨은 임시 이름으로 쓴 뒤 '없을 때만' 이름을 단다(renamex_np RENAME_EXCL).
+★ 엑셀 장부는 합친다 — 수집기는 엑셀의 ID 를 '받은 것' 으로 본다. 한쪽 장부만 남기면 다른 쪽의 글을 다시 받거나(장부가 모자람),
+  파일 없이 건너뛴다(장부만 있음). 모을 곳의 장부에 다른 쪽 줄을 머리 이름으로 맞춰 붙인다(같은 ID 면 모을 곳의 줄이 이기고 빈칸만
+  채운다 — 트위터 수집기의 규칙). 붙이기 전에 원래 장부를 .hanishiki_consolidate/<runId>/xlsx_backup/ 에 둔다. 읽지 못하거나 ID 칸을
+  못 찾으면 합치지 않고 'name (from <받은 곳>).xlsx' 로 옆에 둔다(모르는 꼴을 고쳐 쓰다 줄을 잃지 않게).
+  모든 값을 글(data_type 's')로 쓴다 — '=' 로 시작하는 글이 수식이 되지 않게(QXlsx 는 그렇게 바꿔 썼다).
+★ 걸음 표시(.hanishiki_walk_* · walkfail · floor · .progress_*)는 모을 곳의 것만 — 받은 곳의 표시를 가져오면 '여기까지 다 받았다'
+  가 다른 폴더의 사정을 말하게 된다. 표시가 없으면 수집기가 끝까지 한 번 걸으며 빈 곳을 채운다(끊긴 판 뒤의 앱 규칙과 같다).
+  다시 받을 목록(.hanishiki_media_retry_* 등 .hanishiki_*.json)은 ID 를 합치고, yt-dlp 장부(.yt_archive*.txt · .yt_cleaned_*.txt ·
+  .yt_postprocessed.txt)는 줄을 합친다. 정리하기의 장부(.hanishiki_organize*)는 가져오지 않는다.
+★ 옮기기(move)는 확인한 뒤에만 — 같은 디스크면 이름만 바꾼다(복사 없음). 다른 디스크면 복사 → SHA-256 이 같을 때만 받은 곳의 파일을
+  휴지통(그 디스크의 .Trashes/<uid> · 홈 디스크는 ~/.Trash)으로. 지우지(unlink) 않는다. 빈 폴더만 rmdir(통째로 지우지 않는다).
+★ 되돌릴 수 있게 — 한 번 할 때마다 <모을 곳>/.hanishiki_consolidate/<runId>.jsonl 에 한 일을 한 줄씩 적는다(start → done).
+  끊겼으면 resume 이 이어서 끝내고, undo 는 마지막 합치기를 되돌린다(그 사이 바뀐 파일은 건드리지 않고 알린다).
+★ 빠진 디스크 · 응답 없는 마운트는 들여다보지 않는다(organize.root_state — 따로 띄운 stat). 받은 곳과 모을 곳 · 받은 곳끼리 겹치면
+  (한쪽이 다른 쪽 안 — inode 로 비교해 대소문자 · 한글 정규화 · 링크와 무관) 하지 않는다. 링크는 따라가지 않는다.
+★ 빈 공간 — 다른 디스크에서 실제로 복사할 바이트 + 10GB(pickSavePath 와 같은 문턱)가 남아 있어야 시작하고, 2GB 마다 다시 잰다.
+★ 검토(2026-12-11)로 고친 것 — 모을 곳 안의 플랫폼 · 계정 폴더(그 아래 · 옛 이름 폴더 포함)가 링크이거나 받은 곳과 겹치면 하지
+  않는다(OVERLAP_LINK) · 휴지통으로 보내기 전에 늘 '같은 파일(inode · 실제 경로)' 인지 본다 · 되돌리기는 받은 곳 원본이 같은 지문으로
+  있을 때만 사본을 치우고 그것도 휴지통으로(아주 지우지 않는다) · 장부는 받은 곳에만 있는 칸을 끝에 붙이고(트위터는 tweetColumns 자리),
+  다 담지 못하면(다른 시트 · ID 없는 줄 · 붙이지 못한 칸) 받은 곳 장부를 두고 옆에도 한 벌 · 기록을 만들면 바로 {ev:'start', runId} ·
+  한 일 없는 판은 runId 대신 empty · 빈 플랫폼 목록은 거절(칸이 없을 때만 모두) · 다른 숨은 파일 · 표시는 받은 곳에 둔다.
+정리하기(organize.py)의 조각(clone_or_copy · publish · sha256_of · overlap · root_state · try_flock · numbered · safe_name)을 불러 쓴다
+— 같은 폴더에 있고 고침 꾸러미로 함께 고친다. 엑셀 합치기에만 openpyxl(번들 파이썬)을 쓰고, 없으면 합치지 않고 옆에 둔다.
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import json
+import os
+import re
+import signal
+import stat
+import sys
+import threading
+import time
+import unicodedata
+
+# ★ 앱이 '지금 쓰는' organize.py 의 폴더를 알려 준다(HanishikiBackend::consolidateStart). 고침 꾸러미가 둘 중 하나만 고쳤으면
+#   파이썬이 먼저 보는 스크립트 폴더에는 organize 가 없거나(고친 consolidate 옆) 옛것이 있다(번들 consolidate 옆).
+_ORG_DIR = os.environ.get('HANISHIKI_ORGANIZE_DIR', '')
+if _ORG_DIR and os.path.isfile(os.path.join(_ORG_DIR, 'organize.py')):
+    sys.path.insert(0, _ORG_DIR)
+try:
+    import organize as org
+except ImportError:   # 손으로 다른 폴더에서 부를 때 — 앱은 PYTHONPATH 에 도우미 폴더를 넣어 준다
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import organize as org
+
+STOP = org.STOP   # ★ clone_or_copy 가 이것을 본다 — 따로 두면 큰 파일 복사 중에 멈추지 못한다
+emit = org.emit
+sha256_of = org.sha256_of   # 시험이 바꿔 끼운다(검증 실패 흉내) — 모듈 이름으로 부른다
+
+# 지금 수집기가 쓰는 플랫폼 폴더 이름 — 옛 이름(x · bsky)은 이 이름으로 모은다(organize.PLATFORM_DIRS 와 같은 짝)
+CANON = ('twitter', 'bluesky', 'instagram', 'pixiv', 'fanbox', 'tumblr', 'youtube', 'niconico', 'discord', 'spinspin', 'asked')
+ALIASES = dict({p: p for p in CANON}, **{a: p for p, names in org.PLATFORM_DIRS.items() for a in names})
+WORK_DIR = '.hanishiki_consolidate'
+LOCK_NAME = '.hanishiki_consolidate.lock'
+GB = 1024 ** 3
+MARGIN = 10 * GB          # Common::pickSavePath 의 10GB 와 같다
+RECHECK_EVERY = 2 * GB
+NEED = '모을 곳의 빈 공간이 모자랍니다'
+OVERLAP = '받은 곳과 모을 곳이 겹칩니다(한쪽이 다른 쪽 안) — 따로 떨어진 곳을 고르십시오'
+OVERLAP_SRC = '받은 곳끼리 겹칩니다(한쪽이 다른 쪽 안) — 하나만 남기십시오'
+# ★ 모을 곳 안의 플랫폼 · 계정 폴더(또는 그 아래)가 링크이거나 받은 곳과 겹친다 — 따라가면 '같은 파일' 을 같다고 보고 받은 곳 쪽
+#   (= 모을 곳의 그 파일)을 휴지통으로 보낸다(검토 2026-12-11: twitter → 받은 곳/twitter 링크에서 유일한 사본이 휴지통으로 갔다)
+OVERLAP_LINK = '모을 곳 안의 폴더가 링크이거나 받은 곳과 겹칩니다 — 링크를 풀거나 다른 모을 곳을 고르십시오'
+NO_PLATFORM = '플랫폼을 하나 이상 고르십시오'
+# 트위터 장부의 칸(TwitterCollector tweetColumns — 차례 그대로 · 새 칸은 늘 끝에). 수집기는 칸 번호로 읽고 이 차례로 다시 쓴다 —
+#   모을 곳 장부에 없는 칸을 붙일 때 이 차례의 자리에 둔다(그 자리가 맞지 않으면 붙이지 않고 옆에 둔다)
+TWEET_COLUMNS = ('id', 'tweet_url', 'text', 'language', 'type', 'author_name', 'author_username', 'bookmark_count',
+                 'favorite_count', 'retweet_count', 'retweeted', 'reply_count', 'quote_count', 'view_count', 'created_at',
+                 'retweet_time', 'source', 'hashtags', 'urls', 'media_type', 'media_urls', 'conversation_id', 'in_reply_to',
+                 'is_quote', 'quoted_tweet_url', 'possibly_sensitive', 'user_followers', 'user_following', 'user_verified',
+                 'user_profile_image', 'alt_text', 'card_title', 'card_url', 'article_title', 'article_text', 'edit_ids',
+                 'quoted_text', 'quoted_author')
+# 키 칸 — 수집기마다 엑셀 머리 이름(작은 글자로 견준다). 앞의 것이 먼저.
+#   bluesky_daemon(type+uri · uri · DID) · TwitterCollector(id · rest_id · reply_url · tweet_url) · 인스타그램(Shortcode) ·
+#   pixiv · 유튜브 · 니코동 · tumblr(ID) · fanbox · asked(id) · 디스코드(Message ID) · spinspin(letterId)
+KEY_HEADERS = (('type', 'uri'), ('uri',), ('id',), ('message id',), ('shortcode',), ('rest_id',), ('did',),
+               ('letterid',), ('tweet_url',), ('reply_url',))
+SEPARATORS = ('─', '═', '===')   # 인스타그램 · pixiv · 디스코드가 끼우는 구분 줄 — 자료가 아니다
+TWEET_SORTED = {'id', 'tweet_url', 'created_at'}   # tweetColumns() 의 장부 — 수집기가 created_at 내림차순으로 다시 쓴다
+
+
+def log(msg: str, level: str = 'info') -> None:
+    emit('log', level=level, msg=msg)
+
+
+def _nfc(s: str) -> str:
+    return unicodedata.normalize('NFC', s or '')
+
+
+def name_class(fn: str) -> str:
+    """파일 이름의 갈래 — skip · keep(모을 곳 것만) · union_json · union_lines · hidden(없을 때만) · xlsx · file."""
+    low = fn.lower()
+    if fn == '.DS_Store' or fn.startswith(('._', '.org-', '.cons-', '~$', '.hanishiki_organize', '.hanishiki_consolidate')) \
+            or low.endswith(org.SKIP_SUFFIX):
+        return 'skip'
+    if fn.startswith(('.hanishiki_walk_', '.hanishiki_walkfail_', '.hanishiki_floor_', '.progress_')):
+        return 'keep'
+    if fn.startswith('.hanishiki_') and low.endswith('.json'):
+        return 'union_json'
+    if (fn.startswith(('.yt_archive', '.yt_cleaned_')) and low.endswith('.txt')) or fn == '.yt_postprocessed.txt':
+        return 'union_lines'
+    if fn.startswith('.'):
+        return 'hidden'
+    if low.endswith('.xlsx'):
+        return 'xlsx'
+    return 'file'
+
+
+def numbered_path(base: str, k: int) -> str:
+    return os.path.join(os.path.dirname(base), org.numbered(os.path.basename(base), k))
+
+
+def from_name(dst: str, label: str) -> str:
+    """합치지 못한 엑셀을 옆에 둘 이름 — 'alice_complete (from 외장2).xlsx'. ★ 보기 도구는 *_complete.xlsx 를 장부로 읽는다 —
+    끝이 ').xlsx' 라 장부로 섞이지 않는다."""
+    stem, _dot, ext = os.path.basename(dst).rpartition('.')
+    return os.path.join(os.path.dirname(dst), org.safe_name('%s (from %s).%s' % (stem, org.safe_name(label, 60), ext)))
+
+
+def _free(path: str) -> int:
+    s = os.statvfs(path)
+    return s.f_bavail * s.f_frsize
+
+
+def _dev(path: str) -> int:
+    """모을 곳의 디스크 번호 — 받은 파일의 st_dev 와 다르면 실제로 복사할 바이트로 센다(시험이 바꿔 끼운다)."""
+    return os.stat(path).st_dev
+
+
+def _gb(n: int) -> str:
+    return '%.1fGB' % (n / GB)
+
+
+def _anchor(path: str) -> str:
+    """있는 가장 가까운 위 폴더(자기 자신 포함)."""
+    p = path
+    while p and not os.path.isdir(p):
+        nxt = os.path.dirname(p)
+        if nxt == p:
+            break
+        p = nxt
+    return p
+
+
+def _chain(p: str) -> list:
+    out, cur = [], os.path.realpath(p)
+    while True:
+        try:
+            st = os.stat(cur)
+            out.append((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            return out
+        cur = nxt
+
+
+def contains(parent: str, child: str) -> bool:
+    """child 가 parent 이거나 그 안인가 — inode 로(대소문자 · NFC/NFD · 링크와 무관)."""
+    try:
+        st = os.stat(parent)
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) in _chain(child)
+
+
+def same_file(a: str, b: str) -> bool:
+    """a 와 b 가 같은 파일인가 — (st_dev, st_ino) 가 같거나(링크를 따라 · 하드 링크) 실제 경로가 같다. ★ 휴지통으로 보내기 전에 늘 본다:
+    받은 곳의 파일과 '모을 곳의 같은 파일' 이 실은 한 파일이면 받은 곳 쪽을 보내는 것이 유일한 사본을 보내는 것이다."""
+    if not a or not b:
+        return False
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+        if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
+            return True
+    except OSError:
+        pass
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except (OSError, ValueError):
+        return False
+
+
+def _fsync(path: str) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _unlink_quiet(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class HashMismatch(Exception):
+    pass
+
+
+class MergeRefused(Exception):
+    pass
+
+
+# ── 휴지통 ───────────────────────────────────────────────────────────────────────────────────────────────────────
+def trash_dir_for(path: str) -> str:
+    """path 와 같은 디스크의 휴지통 — 홈 디스크는 ~/.Trash, 다른 디스크는 <마운트 자리>/.Trashes/<uid>.
+    ★ 같은 디스크여야 이름 바꾸기로 옮겨진다 — 디스크를 넘는 복사 + 지우기는 하지 않는다."""
+    dev = os.lstat(path).st_dev
+    home = os.path.expanduser('~')
+    try:
+        if os.stat(home).st_dev == dev:
+            return os.path.join(home, '.Trash')
+    except OSError:
+        pass
+    cur = os.path.dirname(os.path.abspath(path))
+    while True:
+        up = os.path.dirname(cur)
+        if up == cur:
+            break
+        try:
+            if os.stat(up).st_dev != dev:
+                break
+        except OSError:
+            break
+        cur = up
+    return os.path.join(cur, '.Trashes', str(os.getuid()))
+
+
+def to_trash(path: str) -> str:
+    """받은 곳의 파일을 휴지통으로(이름 바꾸기만 — 같은 이름이 있으면 'name (2)'). 옮긴 자리를 돌려준다. 못 하면 OSError."""
+    d = trash_dir_for(path)
+    os.makedirs(d, exist_ok=True)
+    if os.stat(d).st_dev != os.lstat(path).st_dev:
+        raise OSError(errno.EXDEV, '휴지통이 다른 디스크에 있습니다', d)
+    name = os.path.basename(path)
+    k = 1
+    while True:
+        cand = os.path.join(d, org.numbered(name, k))
+        if not os.path.lexists(cand) and org.publish(path, cand):
+            return cand
+        k += 1
+
+
+def _in_trash(path: str) -> bool:
+    """path 가 이미 그 디스크의 휴지통 바로 안인가(to_trash 가 둔 자리)."""
+    try:
+        return os.path.realpath(os.path.dirname(path)) == os.path.realpath(trash_dir_for(path))
+    except OSError:
+        return False
+
+
+def _move_rename(src: str, dst: str) -> bool:
+    """같은 디스크 옮기기 — dst 가 있으면 False(덮지 않는다). 다른 디스크면 OSError(EXDEV)."""
+    return org.publish(src, dst)
+
+
+# ── 이름 맞추기(NFC/NFD) ──────────────────────────────────────────────────────────────────────────────────────────
+class DirCache:
+    """폴더마다 '정규화한 이름 → 실제 이름'. APFS 는 NFC/NFD 를 같은 이름으로 보지만 NAS(SMB · 리눅스)는 다르게 본다 —
+    거기서 'ガ'(NFC)와 'ガ'(NFD)가 두 폴더로 갈라지지 않게 있는 이름을 쓴다. 새로 만드는 이름은 NFC."""
+
+    def __init__(self):
+        self.m: dict = {}
+
+    def names(self, d: str) -> dict:
+        if d not in self.m:
+            try:
+                ls = os.listdir(d)
+            except OSError:
+                ls = []
+            self.m[d] = {_nfc(n): n for n in ls}
+        return self.m[d]
+
+    def resolve(self, d: str, name: str) -> str:
+        return os.path.join(d, self.names(d).get(_nfc(name)) or _nfc(name))
+
+    def add(self, path: str) -> None:
+        d, n = os.path.split(path)
+        if d in self.m:
+            self.m[d][_nfc(n)] = n
+
+
+# ── 엑셀 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+def _openpyxl():
+    try:
+        import openpyxl
+        return openpyxl
+    except ImportError:
+        return None
+
+
+def _cellstr(v) -> str:
+    if v is None:
+        return ''
+    if isinstance(v, bool):
+        return 'TRUE' if v else 'FALSE'
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
+    return str(v)
+
+
+def _is_sep(row) -> bool:
+    for v in row:
+        s = _cellstr(v).strip()
+        if s:
+            return s.startswith(SEPARATORS)
+    return False
+
+
+def find_table(wb):
+    """(시트, 머리 줄 번호, 머리 글 목록, 키 칸 번호들(0부터), 키 머리) — 시트마다 위 다섯 줄에서 키 머리를 찾는다. 없으면 None."""
+    for ws in wb.worksheets:
+        for i, row in enumerate(ws.iter_rows(min_row=1, max_row=5, values_only=True), 1):
+            hdr = [_cellstr(v).strip() for v in row]
+            low = [h.lower() for h in hdr]
+            for spec in KEY_HEADERS:
+                if all(s in low for s in spec):
+                    return ws, i, hdr, [low.index(s) for s in spec], spec
+    return None
+
+
+def _key(row, cols) -> str:
+    vals = [_cellstr(row[c]).strip() if c < len(row) else '' for c in cols]
+    return '' if not any(vals) else '\x1f'.join(vals)
+
+
+def xlsx_check(src: str, dst: str) -> str:
+    """합칠 수 있나(미리 보기용 — 머리만 읽는다). '' 이면 된다, 아니면 까닭."""
+    op = _openpyxl()
+    if op is None:
+        return '이 파이썬에 openpyxl 이 없습니다'
+    specs = []
+    for p in (dst, src):
+        try:
+            wb = op.load_workbook(p, read_only=True, data_only=False)
+        except Exception as ex:   # 깨진 zip · 모르는 꼴 — 무엇이든 '못 읽음'
+            return '읽지 못했습니다 — %s (%s)' % (os.path.basename(p), type(ex).__name__)
+        try:
+            t = find_table(wb)
+        finally:
+            wb.close()
+        if not t:
+            return 'ID 칸을 찾지 못했습니다 — %s' % os.path.basename(p)
+        specs.append(t[4])
+    if specs[0] != specs[1]:
+        return '두 장부의 ID 칸이 다릅니다'
+    return ''
+
+
+def _norm_row(row) -> tuple:
+    vals = [_cellstr(v).strip() for v in row]
+    while vals and not vals[-1]:
+        vals.pop()
+    return tuple(vals)
+
+
+def extend_header(low: list, hdr_o: list, tw: bool):
+    """모을 곳 머리(low — 작은 글자, 끝의 빈칸 뺌)에 받은 곳에만 있는 칸을 붙일 자리 — ([(자리(0부터), 머리 글)], 붙이지 못한 칸들, 까닭 | '').
+    ★ 끝에 붙인다(있는 칸의 번호는 그대로). 트위터 장부는 칸 번호로 읽고 tweetColumns 차례로 다시 쓴다 — 모을 곳 머리가 그 차례의
+      앞부분일 때만 그 차례의 자리에(사이 칸도 머리와 함께) 붙인다. 블루스카이 · 나머지는 머리 이름으로 읽는다(bluesky_daemon.save_xlsx 도
+      옛 파일에만 있는 칸을 끝에 붙여 지킨다) — 받은 곳의 차례대로 끝에 붙인다."""
+    extra, seen = [], set(low)
+    for h in hdr_o:
+        h = h.strip()
+        if h and h.lower() not in seen:
+            seen.add(h.lower())
+            extra.append(h)
+    if not extra:
+        return [], [], ''
+    n = len(low)
+    if not tw:
+        return [(n + i, h) for i, h in enumerate(extra)], [], ''
+    if tuple(low) != TWEET_COLUMNS[:n]:
+        return [], extra, '트위터 장부의 칸 차례가 수집기(tweetColumns)와 달라 칸을 붙이지 못합니다'
+    unknown = [h for h in extra if h.lower() not in TWEET_COLUMNS]
+    known = [h for h in extra if h.lower() in TWEET_COLUMNS]
+    add = []
+    if known:
+        upto = max(TWEET_COLUMNS.index(h.lower()) for h in known) + 1
+        add = [(n + i, name) for i, name in enumerate(TWEET_COLUMNS[n:upto])]
+    if unknown:
+        return add, unknown, '트위터 수집기가 모르는 칸이라 붙이지 않았습니다'
+    return add, [], ''
+
+
+def merge_rows(src: str, dst: str):
+    """src 장부의 줄을 dst 통합문서(openpyxl, 꾸밈 그대로)에 붙인다 — 저장은 하지 않는다.
+    (wb, 붙인 줄 수, 채운 칸 수, 붙인 칸 이름들, 붙이지 못한 칸 이름들, 담지 못한 까닭들, 검증용 {머리, 키 집합, 줄 수}).
+    합칠 수 없으면 MergeRefused. ★ 받은 곳에만 있는 칸은 모을 곳 머리 끝에 붙인다(extend_header). 붙이지 못한 칸 · ID 가 빈 줄은
+    '담지 못한 까닭' 으로 돌려준다 — 부른 쪽이 받은 곳 장부를 휴지통으로 보내지 않고 옆에도 둔다."""
+    op = _openpyxl()
+    if op is None:
+        raise MergeRefused('이 파이썬에 openpyxl 이 없습니다')
+    try:
+        wb = op.load_workbook(dst)    # ★ 꾸밈 · 칸 너비 · 시트 차례를 그대로 두려고 읽기 전용이 아닌 판으로
+    except Exception as ex:
+        raise MergeRefused('모을 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
+    t = find_table(wb)
+    if not t:
+        raise MergeRefused('모을 곳의 장부에서 ID 칸을 찾지 못했습니다')
+    ws, hrow, hdr, kcols, spec = t
+    low = [h.lower() for h in hdr]
+    while low and not low[-1]:
+        low.pop()
+    tw = TWEET_SORTED <= set(low)
+    uncovered = []
+    try:
+        wo = op.load_workbook(src, read_only=True, data_only=False)   # 수식 칸은 '=…' 글로 온다
+    except Exception as ex:
+        raise MergeRefused('받은 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
+    try:
+        to = find_table(wo)
+        if not to or to[4] != spec:
+            raise MergeRefused('받은 곳의 장부에서 같은 ID 칸(%s)을 찾지 못했습니다' % '+'.join(spec))
+        _wso, hrow_o, hdr_o, kcols_o, _spec = to
+        add, dropped, why = extend_header(low, hdr_o, tw)
+        if add:
+            # 붙일 자리가 비어 있어야 한다(머리 없는 칸에 값이 있으면 그 값과 섞인다)
+            cols = [p + 1 for p, _h in add]
+            busy = any(_cellstr(ws.cell(row=r, column=c).value).strip()
+                       for r in range(1, (ws.max_row or 0) + 1) for c in cols if c <= (ws.max_column or 0))
+            if busy:
+                dropped = [h for _p, h in add if h.lower() in {x.strip().lower() for x in hdr_o}] + dropped
+                add, why = [], '모을 곳 장부의 머리 없는 칸에 값이 있어 칸을 붙이지 못했습니다'
+        if dropped:
+            uncovered.append('%s — %s' % (why or '칸을 붙이지 못했습니다', ', '.join(dropped[:8])))
+        if add:
+            from copy import copy
+            last_h = ws.cell(row=hrow, column=max(1, len(low)))
+            for p, name in add:
+                cell = ws.cell(row=hrow, column=p + 1)
+                cell.value = name
+                cell.data_type = 's'
+                if last_h.has_style:
+                    cell._style = copy(last_h._style)
+                low.append(name.lower())
+        ncol = max(len(low), ws.max_column or 0)
+        cmap = {}
+        for j, h in enumerate(hdr_o):
+            hl = h.strip().lower()
+            if hl and hl in low:
+                cmap[j] = low.index(hl)
+        # 모을 곳의 줄 — 키 → 줄 번호
+        rows_t, last = {}, hrow
+        for r, row in enumerate(ws.iter_rows(min_row=hrow + 1, max_row=ws.max_row, values_only=True), hrow + 1):
+            if any(_cellstr(v).strip() for v in row):
+                last = r
+            if _is_sep(row):
+                continue
+            k = _key(row, kcols)
+            if k and k not in rows_t:
+                rows_t[k] = r
+        n_t = len(rows_t)
+        keys_o, new_rows, new_by_key, filled, nokey = set(), [], {}, 0, 0
+        bm = low.index('bookmark_count') if tw and 'bookmark_count' in low else -1
+        for row in _wso.iter_rows(min_row=hrow_o + 1, values_only=True):
+            if _is_sep(row):
+                continue
+            k = _key(row, kcols_o)
+            if not k:
+                if any(_cellstr(v).strip() for v in row):
+                    nokey += 1    # ★ ID 가 빈 줄 — 붙일 자리를 모른다(수집기도 ID 로만 줄을 안다). 버리지 않고 알린다
+                continue
+            keys_o.add(k)
+            if k in new_by_key:
+                # 받은 곳 안에서 같은 ID 가 두 번 — 앞 줄의 빈칸만 채운다
+                vals = new_by_key[k]
+                for j, c in cmap.items():
+                    ov = _cellstr(row[j]) if j < len(row) else ''
+                    if ov.strip() and not str(vals.get(c, '')).strip():
+                        vals[c] = ov
+                continue
+            if k in rows_t:
+                # ★ 같은 ID — 모을 곳의 줄이 이긴다. 빈칸만 채운다(트위터 수집기와 같은 규칙: bookmark_count 의 '0' 도 빈칸)
+                r = rows_t[k]
+                for j, c in cmap.items():
+                    ov = _cellstr(row[j]) if j < len(row) else ''
+                    if not ov.strip():
+                        continue
+                    cell = ws.cell(row=r, column=c + 1)
+                    tv = _cellstr(cell.value).strip()
+                    if not tv or (c == bm and tv == '0'):
+                        if tv != ov:
+                            cell.value = ov
+                            cell.data_type = 's'
+                            filled += 1
+                continue
+            vals = {}
+            for j, c in cmap.items():
+                ov = _cellstr(row[j]) if j < len(row) else ''
+                if ov != '':
+                    vals[c] = ov
+            new_rows.append(vals)
+            new_by_key[k] = vals
+        if nokey:
+            uncovered.append('ID 가 빈 줄 %d개' % nokey)
+    finally:
+        wo.close()
+    if new_rows:
+        if tw:
+            _write_sorted(ws, hrow, last, ncol, low.index('created_at'), new_rows)
+        else:
+            for i, vals in enumerate(new_rows, last + 1):
+                for c, v in vals.items():
+                    cell = ws.cell(row=i, column=c + 1)
+                    cell.value = v
+                    cell.data_type = 's'   # ★ '=…' 글이 수식이 되지 않게
+    keys = set(rows_t) | set(new_by_key)
+    want = {'header': low, 'keys': keys, 'rows': max(n_t, len(keys)), 'sheet': ws.title,
+            'hrow': hrow, 'kcols': kcols}
+    return wb, len(new_rows), filled, [h for _p, h in add], dropped, uncovered, want
+
+
+def coverage(src: str, merged: str, want: dict) -> list:
+    """받은 곳 장부의 '값이 있는 모든 칸' 이 합친 장부에 담겼나 — 따로 다시 읽어 본다. 담기지 않은 까닭들([] 이면 모두 담김).
+    · 표 시트: 머리 위 줄은 모을 곳의 머리 위 줄에 그대로 있어야 · 머리의 칸은 모을 곳 머리에 · 줄마다 같은 ID 의 줄이 있고 값이 있던
+      칸마다 그 칸이 비어 있지 않아야 한다(같은 ID 면 모을 곳의 값이 이긴다 — 수집기도 같은 ID 를 같은 글로 보고 있던 줄을 둔다).
+    · 다른 시트: 값이 있으면 모을 곳에 같은 이름의 시트가 있고 그 줄들을 모두 가져야 한다(시트는 옮겨 붙이지 않는다).
+    ★ 옮기기는 이것이 [] 일 때만 받은 곳 장부를 휴지통으로 보낸다."""
+    op = _openpyxl()
+    gaps = []
+    try:
+        wo = op.load_workbook(src, read_only=True, data_only=False)
+    except Exception as ex:
+        return ['받은 곳 장부를 다시 읽지 못했습니다 (%s)' % type(ex).__name__]
+    try:
+        with open(merged, 'rb') as f:
+            wt = op.load_workbook(f, read_only=True, data_only=False)
+            try:
+                tsheets = {}
+                for ws in wt.worksheets:
+                    tsheets[ws.title] = [_norm_row(r) for r in ws.iter_rows(values_only=True)]
+            finally:
+                wt.close()
+        to = find_table(wo)
+        if not to:
+            return ['받은 곳 장부에서 ID 칸을 찾지 못했습니다']
+        so, hrow_o, hdr_o, kcols_o, _spec = to
+        trows = tsheets.get(want['sheet'], [])
+        hrow = want['hrow']
+        thdr = [h.lower() for h in (list(trows[hrow - 1]) if len(trows) >= hrow else [])]
+        tpre = set(trows[:hrow - 1])
+        tby = {}
+        kc = want['kcols']
+        for r in trows[hrow:]:
+            if _is_sep(r):
+                continue
+            k = _key(r, kc)
+            if k and k not in tby:
+                tby[k] = r
+        miss_rows = miss_cells = nokey = 0
+        miss_cols = set()
+        for i, row in enumerate(so.iter_rows(values_only=True), 1):
+            nr = _norm_row(row)
+            if not nr:
+                continue
+            if i < hrow_o:
+                if nr not in tpre:
+                    miss_rows += 1
+                continue
+            if i == hrow_o:
+                for h in nr:
+                    if h and h.lower() not in thdr:
+                        miss_cols.add(h)
+                continue
+            if _is_sep(row):
+                continue
+            k = _key(row, kcols_o)
+            if not k:
+                nokey += 1
+                continue
+            tr = tby.get(k)
+            if tr is None:
+                miss_rows += 1
+                continue
+            for j, v in enumerate(nr):
+                if not v:
+                    continue
+                h = hdr_o[j].strip().lower() if j < len(hdr_o) else ''
+                if not h:
+                    miss_cells += 1
+                    continue
+                if h not in thdr:
+                    miss_cols.add(hdr_o[j].strip())
+                    continue
+                c = thdr.index(h)
+                if c >= len(tr) or not tr[c]:
+                    miss_cells += 1
+        if miss_cols:
+            gaps.append('모을 곳 장부에 없는 칸 — %s' % ', '.join(sorted(miss_cols)[:8]))
+        if nokey:
+            gaps.append('ID 가 빈 줄 %d개' % nokey)
+        if miss_rows:
+            gaps.append('담기지 않은 줄 %d개' % miss_rows)
+        if miss_cells:
+            gaps.append('담기지 않은 칸 %d개' % miss_cells)
+        for ws in wo.worksheets:
+            if ws.title == so.title:
+                continue
+            rows = [r for r in (_norm_row(x) for x in ws.iter_rows(values_only=True)) if r]
+            if not rows:
+                continue
+            have = set(tsheets.get(ws.title, []))
+            if ws.title not in tsheets or any(r not in have for r in rows):
+                gaps.append("다른 시트 '%s' 의 줄 %d개" % (ws.title, sum(1 for r in rows if r not in have)))
+    except Exception as ex:
+        return ['담겼는지 확인하지 못했습니다 (%s)' % type(ex).__name__]
+    finally:
+        wo.close()
+    return gaps
+
+
+def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list) -> None:
+    """트위터 장부 — 수집기(saveExcelStreaming)처럼 created_at 내림차순으로 줄을 다시 놓는다. 칸의 값 · 꾸밈 · 링크를 함께 옮긴다."""
+    from copy import copy
+    data, seps = [], []
+    for r in range(hrow + 1, last + 1):
+        cells = []
+        for c in range(1, ncol + 1):
+            cell = ws.cell(row=r, column=c)
+            hl = cell.hyperlink.target if cell.hyperlink is not None else None
+            cells.append((cell.value, cell.data_type, copy(cell._style), hl))
+        row_vals = [x[0] for x in cells]
+        (seps if _is_sep(row_vals) else data).append(cells)
+    from openpyxl.styles.cell_style import StyleArray
+    for vals in new_rows:
+        data.append([(vals.get(c), 's', StyleArray(), None) for c in range(ncol)])   # 새 줄은 꾸밈 없이(자리를 내준 줄의 꾸밈이 남지 않게)
+    data.sort(key=lambda cells: _cellstr(cells[ccol][0]) if ccol < len(cells) else '', reverse=True)
+    for i, cells in enumerate(data + seps, hrow + 1):
+        for c, (v, dt, style, hl) in enumerate(cells, 1):
+            cell = ws.cell(row=i, column=c)
+            cell.hyperlink = hl or None    # 링크를 먼저 — 링크를 달면 빈 칸에 주소를 값으로 넣는다
+            cell.value = v
+            if v is not None:
+                cell.data_type = dt        # ★ 값을 넣으면 '=…' 이 수식(f)으로 바뀐다 — 원래 갈래로 되돌린다
+            cell._style = copy(style)
+
+
+def verify_xlsx(path: str, want: dict) -> str:
+    """저장한 것을 다시 열어 본다 — 머리가 같고 · 키가 모두 있고 · 줄이 줄지 않았나. '' 이면 맞다."""
+    op = _openpyxl()
+    try:
+        with open(path, 'rb') as f:
+            wb = op.load_workbook(f, read_only=True, data_only=False)
+            try:
+                ws = wb[want['sheet']]
+                rows = ws.iter_rows(min_row=1, values_only=True)
+                keys, n = set(), 0
+                for r, row in enumerate(rows, 1):
+                    if r < want['hrow']:
+                        continue
+                    if r == want['hrow']:
+                        hdr = [_cellstr(v).strip().lower() for v in row]
+                        while hdr and not hdr[-1]:
+                            hdr.pop()
+                        if hdr != want['header']:
+                            return '머리가 달라졌습니다'
+                        continue
+                    if _is_sep(row):
+                        continue
+                    k = _key(row, want['kcols'])
+                    if k and k not in keys:
+                        keys.add(k)
+                        n += 1
+            finally:
+                wb.close()
+    except Exception as ex:
+        return '다시 열지 못했습니다 (%s)' % type(ex).__name__
+    if not want['keys'] <= keys:
+        return 'ID %d개가 빠졌습니다' % len(want['keys'] - keys)
+    if n < want['rows']:
+        return '줄이 줄었습니다(%d < %d)' % (n, want['rows'])
+    return ''
+
+
+# ── 숨은 장부 합치기 ─────────────────────────────────────────────────────────────────────────────────────────────
+def union_content(cls: str, src: str, dst: str):
+    """(합친 바이트 | None(바뀐 것 없음), 까닭 | '') — 까닭이 있으면 합치지 못한 것(모을 곳 것을 그대로 둔다)."""
+    if cls == 'union_lines':
+        with open(dst, 'rb') as f:
+            t = f.read().decode('utf-8', 'surrogateescape')
+        with open(src, 'rb') as f:
+            s = f.read().decode('utf-8', 'surrogateescape')
+        # .yt_postprocessed.txt 는 '파일\t크기:시각' — 같은 파일이면 모을 곳의 줄을 둔다. 나머지는 줄 그대로
+        keyf = (lambda ln: ln.split('\t', 1)[0]) if os.path.basename(dst) == '.yt_postprocessed.txt' else (lambda ln: ln)
+        have = {keyf(ln.strip()) for ln in t.splitlines() if ln.strip()}
+        add = []
+        for ln in s.splitlines():
+            ln = ln.strip()
+            if ln and keyf(ln) not in have:
+                have.add(keyf(ln))
+                add.append(ln)
+        if not add:
+            return None, ''
+        out = t + ('' if not t or t.endswith('\n') else '\n') + '\n'.join(add) + '\n'
+        return out.encode('utf-8', 'surrogateescape'), ''
+    try:
+        with open(dst, encoding='utf-8') as f:
+            a = json.load(f)
+        with open(src, encoding='utf-8') as f:
+            b = json.load(f)
+    except (OSError, ValueError) as ex:
+        return None, '읽지 못했습니다 (%s)' % type(ex).__name__
+    changed = False
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k, v in b.items():
+            if k not in a:       # ★ 같은 ID 면 모을 곳의 기록(시도 횟수 등)을 둔다
+                a[k] = v
+                changed = True
+    elif isinstance(a, list) and isinstance(b, list):
+        seen = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x in a}
+        for x in b:
+            k = json.dumps(x, sort_keys=True, ensure_ascii=False)
+            if k not in seen:
+                seen.add(k)
+                a.append(x)
+                changed = True
+    else:
+        return None, '꼴이 달라 합치지 못했습니다'
+    if not changed:
+        return None, ''
+    return json.dumps(a, ensure_ascii=False).encode('utf-8'), ''
+
+
+def union_covers(cls: str, src: str, dst: str) -> bool:
+    """dst 가 src 의 모든 항목을 가졌나(합친 뒤 다시 읽어 본다) — 줄 장부는 줄(.yt_postprocessed 는 파일 이름)마다, JSON 은 dict 면
+    키(ID — 같은 ID 면 모을 곳의 기록이 이긴다), list 면 항목마다. ★ 옮기기는 이것이 참일 때만 받은 곳의 숨은 장부를 휴지통으로."""
+    try:
+        if cls == 'union_lines':
+            with open(dst, 'rb') as f:
+                t = f.read().decode('utf-8', 'surrogateescape')
+            with open(src, 'rb') as f:
+                s = f.read().decode('utf-8', 'surrogateescape')
+            keyf = (lambda ln: ln.split('\t', 1)[0]) if os.path.basename(dst) == '.yt_postprocessed.txt' else (lambda ln: ln)
+            have = {keyf(ln.strip()) for ln in t.splitlines() if ln.strip()}
+            return all(keyf(ln.strip()) in have for ln in s.splitlines() if ln.strip())
+        with open(dst, encoding='utf-8') as f:
+            a = json.load(f)
+        with open(src, encoding='utf-8') as f:
+            b = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return all(k in a for k in b)
+    if isinstance(a, list) and isinstance(b, list):
+        seen = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x in a}
+        return all(json.dumps(x, sort_keys=True, ensure_ascii=False) in seen for x in b)
+    return a == b
+
+
+# ── 기록(journal) ────────────────────────────────────────────────────────────────────────────────────────────────
+class Journal:
+    """<모을 곳>/.hanishiki_consolidate/<runId>.jsonl — 줄마다 {seq, op, src, dst, size, hash, state: start|done|void}.
+    ★ 줄마다 flush(프로세스가 죽어도 남는다), fsync 는 64줄 · 2초마다(전원이 나가도 대부분 남는다 — 줄마다 fsync 는 NAS 에서 느렸다)."""
+
+    def __init__(self, path: str):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.path = path
+        self.f = open(path, 'a', encoding='utf-8')
+        self.n, self.t, self.seq = 0, time.time(), 0
+        self.real = 0       # 되돌릴 일(파일 · 장부)
+        self.made = 0       # 만든 폴더 · 잠금 파일
+
+    def put(self, **rec) -> None:
+        rec.setdefault('t', round(time.time(), 3))
+        self.f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+        self.f.flush()
+        self.n += 1
+        if self.n >= 64 or time.time() - self.t >= 2.0:
+            self.sync()
+
+    def sync(self) -> None:
+        try:
+            os.fsync(self.f.fileno())
+        except OSError:
+            pass
+        self.n, self.t = 0, time.time()
+
+    def start(self, op: str, **kw) -> int:
+        self.seq += 1
+        self.put(seq=self.seq, op=op, state='start', **kw)
+        return self.seq
+
+    def done(self, seq: int, **kw) -> None:
+        self.put(seq=seq, state='done', **kw)
+        self.real += 1
+
+    def void(self, seq: int, **kw) -> None:
+        self.put(seq=seq, state='void', **kw)
+
+    def once(self, op: str, **kw) -> None:
+        self.seq += 1
+        self.put(seq=self.seq, op=op, state='done', **kw)
+        self.made += 1
+
+    def close(self) -> None:
+        try:
+            self.sync()
+            self.f.close()
+        except (OSError, ValueError):
+            pass
+
+
+def read_journal(path: str):
+    """(머리 기록들(run · undo), seq → 합친 기록). 끝의 반쪽 줄(죽은 판)은 버린다."""
+    metas, ents = [], {}
+    try:
+        with open(path, encoding='utf-8') as f:
+            for ln in f:
+                try:
+                    rec = json.loads(ln)
+                except ValueError:
+                    continue
+                if 'seq' not in rec:
+                    metas.append(rec)
+                    continue
+                e = ents.setdefault(rec['seq'], {})
+                for k, v in rec.items():
+                    if k == 't' and 't' in e:
+                        continue
+                    e[k] = v
+    except OSError:
+        pass
+    return metas, ents
+
+
+def journals(target: str) -> list:
+    """모을 곳의 기록들 — 새것부터(runId 가 시각으로 시작한다)."""
+    d = os.path.join(target, WORK_DIR)
+    try:
+        names = [n for n in os.listdir(d) if n.endswith('.jsonl') and not n.startswith('.')]
+    except OSError:
+        return []
+    def started(n: str) -> tuple:
+        # ★ runId 는 '초 + 아무 수' — 같은 초에 두 판이면 이름 차례가 시작 차례가 아니다. 첫 줄의 시각(t)으로 가른다
+        t = 0.0
+        try:
+            with open(os.path.join(d, n), encoding='utf-8') as f:
+                t = float(json.loads(f.readline() or '{}').get('t') or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        return n[:15], t, n
+    return [os.path.join(d, n) for n in sorted(names, key=started, reverse=True)]
+
+
+def new_run_id() -> str:
+    # ★ 시각 + 아무 수 — 같은 초에 두 번 돌리면(다시 돌림) 같은 이름이 되어 앞 판의 기록에 이어 쓰고, 빈 판을 치우며 함께 지웠다
+    return time.strftime('%Y%m%d_%H%M%S') + '_' + os.urandom(3).hex()
+
+
+RUN_ID_OK = re.compile(r'^[A-Za-z0-9_\-]{1,64}$')
+
+
+# ── 설정 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+def norm_cfg(cfg: dict) -> dict:
+    srcs = []
+    for s in cfg.get('sources') or []:
+        if isinstance(s, str):
+            s = {'path': s}
+        if not isinstance(s, dict):
+            continue
+        p = os.path.expanduser(str(s.get('path') or '').strip())
+        if not p:
+            continue
+        p = os.path.abspath(p)
+        label = str(s.get('label') or '').strip() or os.path.basename(p.rstrip('/')) or p
+        srcs.append({'path': p, 'label': label})
+    target = os.path.expanduser(str(cfg.get('target') or '').strip())
+    # ★ '모든 플랫폼' 은 칸이 아예 없을 때(손으로 부를 때)만 — 앱이 보낸 빈 목록은 '아무것도 고르지 않음' 이다(검토 2026-12-11:
+    #   체크를 모두 끄면 모든 플랫폼을 옮겼다). 빈 목록 · 모르는 이름뿐이면 platforms=[] 로 두고 plan · run 이 거절한다.
+    raw_plats = cfg.get('platforms')
+    plats = []
+    if raw_plats is None:
+        plats = list(CANON)
+    else:
+        for p in (raw_plats if isinstance(raw_plats, (list, tuple)) else [raw_plats]):
+            c = ALIASES.get(str(p).strip().lower())
+            if c and c not in plats:
+                plats.append(c)
+    return {'sources': srcs, 'target': os.path.abspath(target) if target else '', 'platforms': plats,
+            'mode': 'move' if cfg.get('mode') == 'move' else 'copy'}
+
+
+# ── 미리 보기(plan) ───────────────────────────────────────────────────────────────────────────────────────────────
+KINDS = ('new', 'same', 'conflict', 'xlsx', 'state', 'skipped')
+
+
+class Plan:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.target = cfg['target']
+        self.mode = cfg['mode']
+        self.ok, self.why = True, ''
+        self.ops: list = []
+        self.stats: dict = {}
+        self.totals = dict({k: 0 for k in KINDS}, files=0, bytes=0, copy_bytes=0)
+        self.flags = {'dead': [], 'overlap': [], 'unknown': [], 'denied': [], 'links': 0, 'target_alias': [], 'errors': []}
+        self.conflicts: list = []
+        self.kept: list = []
+        self.need = 0
+        self.free = 0
+        self.tdev = None
+        self.dirs = DirCache()
+        self.planned: dict = {}     # NFC 경로 → (받은 곳 경로, stat) — 이번에 둘 것
+        self.hc: dict = {}          # 경로 → (크기, 시각, inode, 지문)
+        self.alive: list = []
+        self.last_emit = 0.0
+        self.tchecked: set = set()   # 링크 · 겹침을 본 모을 곳 안의 폴더
+
+    # 지문(같은 파일을 두 번 재지 않게)
+    def hash(self, path: str, st=None) -> str:
+        st = st or os.lstat(path)
+        c = self.hc.get(path)
+        if c and c[:3] == (st.st_size, st.st_mtime_ns, st.st_ino):
+            return c[3]
+        h = sha256_of(path)
+        self.hc[path] = (st.st_size, st.st_mtime_ns, st.st_ino, h)
+        return h
+
+    def where(self, path: str):
+        """(None | 'planned' | 'disk', 실제 경로 또는 계획 기록)."""
+        k = _nfc(path)
+        if k in self.planned:
+            return 'planned', self.planned[k]
+        if os.path.lexists(path):
+            return 'disk', path
+        d, n = os.path.split(path)
+        real = self.dirs.names(d).get(_nfc(n))
+        if real:
+            return 'disk', os.path.join(d, real)
+        return None, None
+
+    def identical(self, w, ref, size: int, src: str, st) -> bool:
+        try:
+            if w == 'planned':
+                ps, pst = ref
+                return pst.st_size == size and self.hash(ps, pst) == self.hash(src, st)
+            dst = os.lstat(ref)
+            return stat.S_ISREG(dst.st_mode) and dst.st_size == size and self.hash(ref, dst) == self.hash(src, st)
+        except OSError:
+            return False
+
+    def count(self, plat: str, acc: str, kind: str, size: int = 0) -> None:
+        p = self.stats.setdefault(plat, {'totals': dict({k: 0 for k in KINDS}, bytes=0), 'accounts': {}})
+        a = p['accounts'].setdefault(acc, dict({k: 0 for k in KINDS}, bytes=0))
+        for t in (p['totals'], a, self.totals):
+            t[kind] += 1
+        if kind != 'skipped':
+            self.totals['files'] += 1
+
+    def add_place(self, op: dict, dst: str, st) -> None:
+        op['act'], op['dst'] = 'place', dst
+        self.planned[_nfc(dst)] = (op['src'], st)
+        self.ops.append(op)
+        self.totals['bytes'] += st.st_size
+        p = self.stats[op['plat']]
+        p['totals']['bytes'] += st.st_size
+        p['accounts'][op['acc']]['bytes'] += st.st_size
+        if st.st_dev != self.tdev:
+            self.need += st.st_size
+            self.totals['copy_bytes'] += st.st_size
+
+    def classify(self, src: dict, plat: str, acc: str, path: str, st, cls: str, dst: str) -> None:
+        op = {'src': path, 'size': st.st_size, 'plat': plat, 'acc': acc, 'label': src['label'], 'cls': cls, 'base': dst}
+        move = self.mode == 'move'
+        w, ref = self.where(dst)
+        if cls == 'keep':
+            self.count(plat, acc, 'state')
+            if move:
+                # 받은 곳의 걸음 표시 — 가져오지 않는다. 모을 곳에 없으면 받은 곳 쪽은 휴지통으로(빈 폴더가 남게 — 표시는 그 폴더의
+                #   사정이라 모을 곳에선 뜻이 없다). ★ 모을 곳에 같은 이름이 있으면: 같은 바이트면 같음, 다르면 받은 곳에 그대로 둔다
+                #   (합치지 않은 다른 표시를 휴지통으로 보내지 않는다 — 검토 2026-12-11)
+                if w is None:
+                    self.ops.append(dict(op, act='keep', kind='state'))
+                elif self.identical(w, ref, st.st_size, path, st):
+                    self.ops.append(dict(op, act='same', kind='state', dst=ref if w == 'disk' else dst))
+                else:
+                    self.ops.append(dict(op, act='keep_src', kind='state', dst=ref if w == 'disk' else dst,
+                                         why='모을 곳의 표시와 달라'))
+            return
+        if cls in ('union_json', 'union_lines', 'hidden'):
+            op['kind'] = 'state'
+            self.count(plat, acc, 'state')
+            if w is None:
+                self.add_place(op, dst, st)
+            elif self.identical(w, ref, st.st_size, path, st):
+                # ★ 같은 바이트 — 옮기기면 같음으로(실행 때 다시 견주고 휴지통으로)
+                if move:
+                    self.ops.append(dict(op, act='same', dst=ref if w == 'disk' else dst))
+            elif cls == 'hidden':
+                # ★ 다른 내용의 숨은 파일 — 합칠 줄 모른다. 덮지도 휴지통으로 보내지도 않고 받은 곳에 둔다(옮기기면 알린다)
+                if move:
+                    self.ops.append(dict(op, act='keep_src', dst=ref if w == 'disk' else dst, why='모을 곳의 숨은 파일과 내용이 달라'))
+            else:
+                self.ops.append(dict(op, act='union', dst=ref if w == 'disk' else dst))
+            return
+        if w is None:
+            op['kind'] = 'new'
+            self.count(plat, acc, 'new')
+            self.add_place(op, dst, st)
+            return
+        if self.identical(w, ref, st.st_size, path, st):
+            self.count(plat, acc, 'same')
+            if move:
+                self.ops.append(dict(op, act='same', kind='same', dst=ref if w == 'disk' else dst))
+            return
+        if cls == 'xlsx':
+            op.update(act='merge', kind='xlsx', dst=ref if w == 'disk' else dst)
+            self.count(plat, acc, 'xlsx')
+            why = xlsx_check(path, ref if w == 'disk' else ref[0])
+            if why:
+                orig = op['dst']
+                op['keep_as'], op['why'] = from_name(orig, src['label']), why
+                self.kept.append({'src': path, 'dst': orig, 'kept_as': op['keep_as'], 'why': why})
+                self.add_place(op, op['keep_as'], st)   # act='place' — run_op 이 keep_as 자리에 둔다
+                op['dst'] = orig
+            else:
+                self.ops.append(op)
+                self.need += st.st_size + (os.lstat(ref).st_size if w == 'disk' else ref[1].st_size)
+            return
+        k = 2
+        while True:
+            cand = numbered_path(dst, k)
+            w2, ref2 = self.where(cand)
+            if w2 is None:
+                op['kind'] = 'conflict'
+                self.count(plat, acc, 'conflict')
+                self.conflicts.append({'src': path, 'dst': cand, 'base': dst})
+                self.add_place(op, cand, st)
+                return
+            if self.identical(w2, ref2, st.st_size, path, st):
+                self.count(plat, acc, 'same')
+                if move:
+                    self.ops.append(dict(op, act='same', kind='same', dst=ref2 if w2 == 'disk' else cand))
+                return
+            k += 1
+
+    def walk(self, src: dict, plat: str, top: str) -> None:
+        tplat = self.dirs.resolve(self.target, plat)
+        tdirs = {top: tplat}
+        self.check_tdir(tplat, True)
+        errs = self.flags['errors']
+
+        def onerror(e):
+            errs.append('%s — %s' % (getattr(e, 'filename', '?'), e.strerror or e))
+
+        for dirpath, dirnames, filenames in os.walk(top, onerror=onerror):   # followlinks=False — 링크 폴더는 들어가지 않는다
+            if STOP.is_set():
+                self.refuse('중지했습니다')
+                return
+            now = time.time()
+            if now - self.last_emit >= 0.5:   # 큰 보관함은 훑기만 몇 분 — 살아 있음을 알린다
+                self.last_emit = now
+                emit('progress', phase='plan', files_done=self.totals['files'] + self.totals['skipped'], files_total=0,
+                     bytes_done=0, bytes_total=self.totals['bytes'])
+            rel = os.path.relpath(dirpath, top)
+            parts = [] if rel == '.' else rel.split(os.sep)
+            tdir = tdirs[dirpath]
+            keep = []
+            for d in sorted(dirnames):
+                full = os.path.join(dirpath, d)
+                acc = parts[0] if parts else d
+                if os.path.islink(full):
+                    self.flags['links'] += 1
+                    self.count(plat, acc, 'skipped')
+                    continue
+                if d.startswith('.'):   # 수집기의 임시 폴더(.abiwa_tmp · .tmp_profiles) · 우리 기록 폴더
+                    self.count(plat, acc, 'skipped')
+                    continue
+                keep.append(d)
+                tdirs[full] = self.dirs.resolve(tdir, d)
+                self.check_tdir(tdirs[full], not parts)   # 계정 폴더(플랫폼 바로 아래)는 겹침까지, 더 깊은 곳은 링크만
+            dirnames[:] = keep
+            acc = parts[0] if parts else ''
+            for fn in sorted(filenames):
+                p = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(p)
+                except OSError as ex:
+                    errs.append('%s — %s' % (p, ex.strerror))
+                    continue
+                if not stat.S_ISREG(st.st_mode):   # 링크 · FIFO · 장치 — 밖의 파일을 끌어오거나 멈춘다
+                    if stat.S_ISLNK(st.st_mode):
+                        self.flags['links'] += 1
+                    self.count(plat, acc, 'skipped')
+                    continue
+                cls = name_class(fn)
+                if cls == 'skip':
+                    self.count(plat, acc, 'skipped')
+                    continue
+                try:
+                    self.classify(src, plat, acc, p, st, cls, self.dirs.resolve(tdir, fn))
+                except OSError as ex:
+                    errs.append('%s — %s' % (p, ex.strerror or ex))
+
+    def check_tdir(self, tdir: str, deep: bool) -> None:
+        """모을 곳 안의 폴더(플랫폼 · 계정 · 그 아래 · 옛 이름 폴더) — 링크이면, 또는 받은 곳과 겹치면(deep 일 때 — inode 로 양쪽) 깃발.
+        ★ 링크가 없으면 그 아래는 모을 곳 안이라 맨 위의 겹침 검사가 덮는다. 그래서 깊은 곳은 링크만 본다(빠르게)."""
+        if tdir in self.tchecked:
+            return
+        self.tchecked.add(tdir)
+        if not os.path.lexists(tdir):
+            return
+        bad = ''
+        if os.path.islink(tdir):
+            bad = os.path.realpath(tdir)
+        elif deep or os.path.realpath(tdir) != os.path.join(os.path.realpath(os.path.dirname(tdir)), os.path.basename(tdir)):
+            for s in self.alive:
+                if org.overlap(s['path'], tdir):
+                    bad = s['path']
+                    break
+        if bad and len(self.flags['overlap']) < 50:
+            self.flags['overlap'].append({'a': tdir, 'b': bad, 'why': OVERLAP_LINK})
+
+    def refuse(self, why: str) -> None:
+        if self.ok:
+            self.ok, self.why = False, why
+
+    def build(self) -> 'Plan':
+        org._ROOT_STATE.clear()   # ★ 디스크는 그 사이 빠지거나 붙는다 — 부를 때마다 새로 잰다
+        t = self.target
+        if not t:
+            self.refuse('모을 곳이 비어 있습니다')
+            return self
+        if not self.cfg['platforms']:
+            self.refuse(NO_PLATFORM)
+            return self
+        if os.path.isdir(t):
+            ok, why = org.root_state(t)
+        elif os.path.lexists(t):
+            ok, why = False, '모을 곳이 폴더가 아닙니다 — %s' % t
+        else:
+            parent = os.path.dirname(t.rstrip('/'))
+            if not os.path.isdir(parent):
+                ok, why = False, '모을 곳이 없고 그 위 폴더도 없습니다(디스크가 빠졌거나 지워짐) — %s' % t
+            else:
+                ok, why = org.root_state(parent)
+        if not ok:
+            self.flags['dead'].append({'path': t, 'label': '모을 곳', 'why': why})
+            self.refuse(why)
+            return self
+        anchor = _anchor(t)
+        self.tdev = _dev(anchor)
+        for s in self.cfg['sources']:
+            ok, why = org.root_state(s['path'])
+            if not ok:   # ★ 떨어진 마운트는 들여다보지 않는다 — 끊긴 NAS 에 listdir 을 걸면 멈춘다
+                self.flags['dead'].append({'path': s['path'], 'label': s['label'], 'why': why})
+                log('살피지 못한 받은 곳 — %s (%s)' % (s['label'], why), 'warning')
+                continue
+            self.alive.append(s)
+        for s in self.alive:
+            if (os.path.isdir(t) and org.overlap(s['path'], t)) or (not os.path.isdir(t) and contains(s['path'], anchor)):
+                self.flags['overlap'].append({'a': s['path'], 'b': t, 'why': OVERLAP})
+        for i, a in enumerate(self.alive):
+            for b in self.alive[i + 1:]:
+                if org.overlap(a['path'], b['path']):
+                    self.flags['overlap'].append({'a': a['path'], 'b': b['path'], 'why': OVERLAP_SRC})
+        if self.flags['overlap']:
+            self.refuse(self.flags['overlap'][0]['why'])
+            return self
+        if not self.alive:
+            self.refuse('살아 있는 받은 곳이 없습니다' if self.cfg['sources'] else '받은 곳이 없습니다')
+            return self
+        plats = self.cfg['platforms']
+        if os.path.isdir(t):
+            for n in sorted(os.listdir(t)):
+                c = ALIASES.get(_nfc(n).lower())
+                if c and _nfc(n) != c and os.path.isdir(os.path.join(t, n)):
+                    self.flags['target_alias'].append(n)
+                if c in plats:   # 고른 플랫폼의 폴더(지금 이름 · 옛 이름) — 링크 · 겹침이면 하지 않는다
+                    self.check_tdir(os.path.join(t, n), True)
+        for s in self.alive:
+            try:
+                names = sorted(os.listdir(s['path']))
+            except OSError as ex:
+                self.flags['denied'].append({'path': s['path'], 'why': str(ex.strerror or ex)})
+                continue
+            for n in names:
+                if n.startswith('.'):
+                    continue
+                full = os.path.join(s['path'], n)
+                c = ALIASES.get(_nfc(n).lower())
+                if c is None:
+                    # ★ 모르는 폴더 · 파일은 그대로 둔다(사용자의 것일 수 있다) — 알리기만
+                    self.flags['unknown'].append({'label': s['label'], 'name': n})
+                    continue
+                if c not in plats:
+                    continue
+                if os.path.islink(full) or not os.path.isdir(full):
+                    self.flags['links'] += int(os.path.islink(full))
+                    self.flags['unknown'].append({'label': s['label'], 'name': n})
+                    continue
+                self.walk(s, c, full)
+        if self.flags['overlap']:
+            self.refuse(self.flags['overlap'][0]['why'])
+            return self
+        try:
+            self.free = _free(anchor)
+        except OSError:
+            self.free = 0
+        if self.need and self.free < self.need + MARGIN:
+            self.refuse('%s — 필요 %s + 여유 10GB, 남은 %s' % (NEED, _gb(self.need), _gb(self.free)))
+        return self
+
+    def event(self) -> dict:
+        return {'ok': self.ok, 'why': self.why, 'mode': self.mode, 'target': self.target, 'totals': self.totals,
+                'platforms': self.stats, 'flags': self.flags, 'conflicts': self.conflicts[:300], 'kept_as': self.kept[:300],
+                'space': {'need': self.need, 'free': self.free, 'margin': MARGIN,
+                          'ok': not self.need or self.free >= self.need + MARGIN}}
+
+
+def build_plan(cfg: dict) -> Plan:
+    return Plan(cfg).build()
+
+
+# ── 실행 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
+class Runner:
+    def __init__(self, plan: Plan, run_id: str, journal: Journal, backed=()):
+        self.p = plan
+        self.mode = plan.mode
+        self.target = plan.target
+        self.run_id = run_id
+        self.j = journal
+        self.c = {'placed': 0, 'renamed': 0, 'cloned': 0, 'copied': 0, 'same': 0, 'conflict': 0, 'merged': 0, 'merged_rows': 0,
+                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0}
+        self.backed = set(backed)
+        self.n = 0
+        self.files_done, self.bytes_done = 0, 0
+        self.files_total = len(plan.ops)
+        self.bytes_total = sum(op['size'] for op in plan.ops if op['act'] == 'place')
+        self.copied = 0
+        self.checked_at = 0
+        self.halt = ''
+        self.last_emit = 0.0
+
+    def err(self, msg: str) -> None:
+        self.c['errors'] += 1
+        if self.c['errors'] <= 20:
+            log(msg, 'warning')
+
+    def progress(self, force: bool = False) -> None:
+        now = time.time()
+        if force or now - self.last_emit >= 0.5:
+            self.last_emit = now
+            emit('progress', phase='run', files_done=self.files_done, files_total=self.files_total,
+                 bytes_done=self.bytes_done, bytes_total=self.bytes_total)
+
+    def on_disk(self, path: str) -> str:
+        """디스크에 있는 같은 이름(NFC/NFD 를 가리는 NAS 면 다른 정규화의 이름도) — 없으면 ''."""
+        if os.path.lexists(path):
+            return path
+        d, n = os.path.split(path)
+        real = self.p.dirs.names(d).get(_nfc(n))
+        return os.path.join(d, real) if real and os.path.lexists(os.path.join(d, real)) else ''
+
+    def ensure_dir(self, d: str) -> None:
+        """모을 곳 안의 폴더를 하나씩 만든다 — 만든 것을 적어 되돌릴 때 지운다(비었을 때만)."""
+        missing = []
+        cur = d
+        while not os.path.isdir(cur):
+            missing.append(cur)
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
+        for m in reversed(missing):
+            try:
+                os.mkdir(m)
+            except FileExistsError:
+                if not os.path.isdir(m):
+                    raise
+                continue
+            self.j.once('mkdir', dst=m)
+            self.p.dirs.add(m)
+
+    def space_check(self) -> None:
+        if self.copied - self.checked_at < RECHECK_EVERY:
+            return
+        self.checked_at = self.copied
+        try:
+            free = _free(_anchor(self.target))
+        except OSError:
+            return
+        left = max(0, self.p.need - self.copied)
+        if free < left + MARGIN:
+            self.halt = '%s — 남은 %s, 더 필요 %s + 여유 10GB(여기서 멈춥니다 · 이어서 하려면 공간을 비운 뒤 이어 하기)' % (NEED, _gb(free), _gb(left))
+
+    def backup(self, dst: str, kind: str) -> str:
+        """합치기 전 모을 곳의 장부를 한 번만 떠 둔다(같은 판에 두 번째 합치기는 첫 원본을 둔다)."""
+        b = os.path.join(self.target, WORK_DIR, self.run_id, kind, os.path.relpath(dst, self.target))
+        if b in self.backed or os.path.lexists(b):
+            self.backed.add(b)
+            return b
+        os.makedirs(os.path.dirname(b), exist_ok=True)
+        tmp = b + '.part'
+        _unlink_quiet(tmp)
+        org.clone_or_copy(dst, tmp)
+        os.rename(tmp, b)
+        self.backed.add(b)
+        return b
+
+    def keep_src(self, src: str, why: str) -> None:
+        """받은 곳의 파일을 그대로 둔다(휴지통으로 보내지 않는다) — 세고 알린다."""
+        self.c['kept_source'] += 1
+        if self.c['kept_source'] <= 20:
+            log('받은 곳에 그대로 둡니다 — %s (%s)' % (src, why), 'warning')
+
+    def trash_src(self, src: str, h: str, against=(), what: str = 'trash') -> bool:
+        """받은 곳의 파일을 휴지통으로 — 지문 h 를 적어 둔다(되돌릴 때 같은지 본다). 못 하면 받은 곳에 그대로 두고 알린다.
+        ★ against(모을 곳 쪽의 짝)와 같은 파일이면(같은 inode · 같은 실제 경로 — 모을 곳 안의 링크가 받은 곳을 가리킴) 보내지 않는다:
+          그것이 유일한 사본이다. 모을 곳 안이 실제로 받은 곳 안이어도 보내지 않는다."""
+        for a in against:
+            if a and same_file(src, a):
+                self.keep_src(src, '모을 곳의 파일과 같은 파일입니다(링크 · 하드 링크) — 휴지통으로 보내면 유일한 사본이 갑니다')
+                return False
+        if contains(self.target, src):
+            self.keep_src(src, '모을 곳 안의 파일입니다')
+            return False
+        seq = self.j.start(what, src=src, hash=h)
+        try:
+            dst = to_trash(src)
+        except OSError as ex:
+            self.j.void(seq, why=str(ex.strerror or ex))
+            self.c['kept_source'] += 1
+            self.err('휴지통으로 옮기지 못해 받은 곳에 그대로 둡니다 — %s (%s)' % (src, ex.strerror or ex))
+            return False
+        self.j.done(seq, dst=dst)
+        self.c['trashed'] += 1
+        return True
+
+    def run_op(self, op: dict) -> None:
+        act = op['act']
+        if act == 'place':
+            if op.get('keep_as'):
+                # 미리 보기에서 합치지 못한다고 본 장부 — 옆에 한 벌 복사(옮기기여도 받은 곳 것은 그대로)
+                if self.place(op, op['keep_as'], copy_only=True):
+                    self.c['kept_as'] += 1
+                if self.mode == 'move':
+                    self.keep_src(op['src'], '장부를 합치지 못했습니다')
+                emit('xlsx', target=op['dst'], source=op['src'], merged_rows=0, kept_as=op['keep_as'], why=op.get('why', ''))
+            else:
+                self.place(op, op['base'])
+        elif act == 'keep_src':
+            self.keep_src(op['src'], op.get('why', '합치지 않았습니다'))
+        elif act in ('same', 'keep'):
+            if self.mode == 'move':
+                st = os.lstat(op['src'])
+                h = self.p.hash(op['src'], st)
+                dst = op['dst'] if act == 'same' else self.on_disk(op['base'])
+                if act == 'same' or dst:
+                    try:
+                        d = os.lstat(dst)
+                        ok = stat.S_ISREG(d.st_mode) and d.st_size == st.st_size and self.p.hash(dst, d) == h
+                    except OSError:
+                        ok = False
+                    if not ok:
+                        if op.get('kind') == 'state':
+                            # 숨은 파일 · 표시 — '(2)' 로 두지 않는다. 받은 곳에 그대로
+                            self.keep_src(op['src'], '모을 곳의 것과 내용이 달라')
+                        else:   # 그 사이 모을 곳의 것이 바뀌었다 — 받은 곳 것을 그대로 두기 위해 다시 둔다
+                            self.place(op, op['base'])
+                        return
+                    if act == 'same':
+                        self.c['same'] += 1
+                self.trash_src(op['src'], h, against=(dst, op['base']))
+        elif act == 'union':
+            self.union(op)
+        elif act == 'merge':
+            self.merge(op)
+
+    def place(self, op: dict, base: str, copy_only: bool = False) -> bool:
+        """받은 파일을 base(겹치면 'base (2)' …)에 둔다. 새로 두었으면 True, 같은 바이트가 이미 있어 넘겼으면 False.
+        copy_only — 옮기기여도 복사만(받은 곳 것은 그대로 · 휴지통으로 보내지 않는다: 합치지 못한 장부를 옆에 둘 때)."""
+        src = op['src']
+        st = os.lstat(src)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, '받은 곳의 파일이 바뀌었습니다', src)
+        h = self.p.hash(src, st)
+        self.ensure_dir(os.path.dirname(base))
+        k = 1
+        while True:
+            cand = numbered_path(base, k)
+            ref = self.on_disk(cand)   # 실행 때는 디스크만 본다(계획에서 세운 자리는 아직 없다)
+            if ref:
+                try:
+                    d = os.lstat(ref)
+                    same = stat.S_ISREG(d.st_mode) and d.st_size == st.st_size and self.p.hash(ref, d) == h
+                except OSError:
+                    same = False
+                if same:   # ★ 같은 바이트가 이미 있다 — 한 벌 더 두지 않는다
+                    self.c['same'] += 1
+                    if self.mode == 'move' and not copy_only:
+                        self.trash_src(src, h, against=(ref,))
+                    return False
+                k += 1
+                continue
+            res = self.attempt(src, st, h, cand, op, copy_only)
+            if res == 'race':
+                continue
+            if k > 1:
+                self.c['conflict'] += 1
+                emit('conflict', src=src, dst=cand, base=base)
+            self.bytes_done += st.st_size
+            return True
+
+    def attempt(self, src: str, st, h: str, cand: str, op: dict, copy_only: bool = False) -> str:
+        move = self.mode == 'move' and not copy_only
+        if move and st.st_dev == os.stat(os.path.dirname(cand)).st_dev:
+            seq = self.j.start('move', how='rename', src=src, dst=cand, size=st.st_size, hash=h)
+            try:
+                ok = _move_rename(src, cand)
+            except OSError as ex:
+                self.j.void(seq)
+                if ex.errno != errno.EXDEV:
+                    raise
+                ok = None   # 같은 디스크로 보였는데 넘을 수 없다(펌웨어 링크 · 묶인 마운트) — 복사로
+            if ok:
+                self.j.done(seq)
+                self.p.dirs.add(cand)
+                self.c['placed'] += 1
+                self.c['renamed'] += 1
+                return 'placed'
+            if ok is False:
+                self.j.void(seq)
+                return 'race'
+        self.n += 1
+        tmp = os.path.join(os.path.dirname(cand), '.cons-%s-%d-%d.part' % (self.run_id, os.getpid(), self.n))
+        seq = self.j.start('move' if move else 'copy', how='copy', src=src, dst=cand, size=st.st_size, hash=h, tmp=tmp)
+        try:
+            how = org.clone_or_copy(src, tmp)
+            if how == 'copy':
+                _fsync(tmp)
+            if sha256_of(tmp) != h:
+                _unlink_quiet(tmp)
+                self.j.void(seq, why='hash')
+                raise HashMismatch(src)
+            if not org.publish(tmp, cand):
+                _unlink_quiet(tmp)
+                self.j.void(seq)
+                return 'race'
+        except HashMismatch:
+            raise
+        except BaseException:
+            _unlink_quiet(tmp)
+            self.j.void(seq)
+            raise
+        self.p.dirs.add(cand)
+        self.c['placed'] += 1
+        self.c['cloned' if how == 'clone' else 'copied'] += 1
+        if how == 'copy' or st.st_dev != self.p.tdev:
+            self.copied += st.st_size
+        trash = ''
+        if move:
+            # ★ 확인한 바이트만 떠난다 — 복사하는 사이 받은 곳의 파일이 바뀌었으면(수집기가 EXIF 를 다시 씀) 두고 알린다
+            try:
+                st2 = os.lstat(src)
+                unchanged = (st2.st_size, st2.st_mtime_ns, st2.st_ino) == (st.st_size, st.st_mtime_ns, st.st_ino)
+            except OSError:
+                unchanged = False
+            if not unchanged:
+                self.c['kept_source'] += 1
+                self.err('복사하는 사이 받은 곳의 파일이 바뀌어 그대로 둡니다 — %s' % src)
+            elif same_file(src, cand) or contains(self.target, src):
+                self.keep_src(src, '모을 곳의 파일과 같은 파일입니다')
+            else:
+                try:
+                    trash = to_trash(src)
+                    self.c['trashed'] += 1
+                except OSError as ex:
+                    self.c['kept_source'] += 1
+                    self.err('휴지통으로 옮기지 못해 받은 곳에 그대로 둡니다 — %s (%s)' % (src, ex.strerror or ex))
+        self.j.done(seq, how=how, trash=trash)
+        return 'placed'
+
+    def write_atomic(self, dst: str, data: bytes) -> None:
+        self.n += 1
+        tmp = os.path.join(os.path.dirname(dst), '.cons-%s-%d-%d.part' % (self.run_id, os.getpid(), self.n))
+        with open(tmp, 'xb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, dst)
+
+    def union(self, op: dict) -> None:
+        src, dst = op['src'], op['dst']
+        if not os.path.lexists(dst):
+            self.place(op, op['base'])
+            return
+        if same_file(src, dst):
+            self.keep_src(src, '모을 곳의 파일과 같은 파일입니다(링크)')
+            return
+        sh = self.p.hash(src)
+        data, bad = union_content(op['cls'], src, dst)
+        if bad:
+            self.keep_src(src, '숨은 장부를 합치지 못해 모을 곳 것을 그대로 둡니다 — %s' % bad)
+            return
+        if data is not None:
+            backup = self.backup(dst, 'state_backup')
+            before = sha256_of(dst)
+            seq = self.j.start('union', src=src, dst=dst, backup=backup, before=before, shash=sh)
+            self.write_atomic(dst, data)
+            self.j.done(seq, after=sha256_of(dst))
+            self.c['unions'] += 1
+        if self.mode == 'move':
+            # ★ 합친 것을 다시 읽어 받은 곳의 모든 항목이 들었을 때만 휴지통으로 — 아니면 받은 곳에 둔다
+            if union_covers(op['cls'], src, dst):
+                self.trash_src(src, sh, against=(dst,))
+            else:
+                self.keep_src(src, '합친 숨은 장부에 받은 곳의 항목이 모두 들지 않았습니다')
+
+    def merge(self, op: dict) -> None:
+        src, dst = op['src'], op['dst']
+        if not os.path.lexists(dst):
+            self.place(op, op['base'])
+            return
+        if same_file(src, dst):
+            self.keep_src(src, '모을 곳의 장부와 같은 파일입니다(링크)')
+            return
+        st = os.lstat(src)
+        h = self.p.hash(src, st)
+        try:
+            d = os.lstat(dst)
+            if d.st_size == st.st_size and self.p.hash(dst, d) == h:
+                self.c['same'] += 1
+                if self.mode == 'move':
+                    self.trash_src(src, h, against=(dst,))
+                return
+        except OSError:
+            pass
+        try:
+            wb, added, filled, cols, dropped, uncovered, want = merge_rows(src, dst)
+        except MergeRefused as ex:
+            self.keep_aside(op, str(ex))
+            return
+        checked = dst
+        part = ''
+        if added or filled or cols:
+            backup = self.backup(dst, 'xlsx_backup')
+            before = sha256_of(dst)
+            self.n += 1
+            part = os.path.join(os.path.dirname(dst), '.cons-%s-%d-%d.xlsx.part' % (self.run_id, os.getpid(), self.n))
+            seq = self.j.start('merge', src=src, dst=dst, backup=backup, before=before, tmp=part, shash=h)
+            try:
+                wb.save(part)
+                _fsync(part)
+                bad = verify_xlsx(part, want)
+            except BaseException:
+                _unlink_quiet(part)
+                self.j.void(seq)
+                raise
+            if bad:
+                _unlink_quiet(part)
+                self.j.void(seq, why=bad)
+                self.keep_aside(op, '합친 장부를 확인하지 못했습니다 — ' + bad)
+                return
+            checked = part
+        # ★ 받은 곳의 '값이 있는 모든 칸' 이 담겼나 — 합친 것을 따로 다시 읽어 본다(옮기기의 휴지통은 이것이 다 맞을 때만)
+        gaps = coverage(src, checked, want) if _openpyxl() else ['다시 읽지 못했습니다']
+        for g in uncovered:
+            if g not in gaps:
+                gaps.insert(0, g)
+        if part:
+            os.replace(part, dst)
+            self.j.done(seq, after=sha256_of(dst), added=added, filled=filled, cols=cols)
+            self.c['merged'] += 1
+            self.c['merged_rows'] += added
+        emit('xlsx', target=dst, source=src, merged_rows=added, filled=filled, added_cols=cols[:20], dropped_cols=dropped[:20])
+        if cols:
+            log('받은 곳 장부에만 있던 칸 %d개를 모을 곳 장부 끝에 붙였습니다 — %s (%s)' % (len(cols), os.path.basename(dst), ', '.join(cols[:8])))
+        if gaps:
+            # 담지 못한 것이 있다 — 받은 곳 장부는 그대로 두고(휴지통으로 보내지 않는다) 모을 곳 옆에도 한 벌 둔다
+            self.keep_aside(op, '모두 담지 못했습니다 — ' + ' · '.join(gaps[:4]))
+            return
+        if self.mode == 'move':
+            self.trash_src(src, h, against=(dst,))
+
+    def keep_aside(self, op: dict, why: str) -> None:
+        """합치지 못한(또는 다 담지 못한) 장부 — 모을 곳 옆에 'name (from <받은 곳>).xlsx' 로 한 벌 복사해 두고, 받은 곳 것은 그대로 둔다
+        (옮기기여도 휴지통으로 보내지 않는다 · 옮기지 않는다)."""
+        aside = from_name(op['dst'], op['label'])
+        log('장부를 다 합치지 못해 옆에도 둡니다(받은 곳 것은 그대로) — %s → %s (%s)' % (op['src'], os.path.basename(aside), why), 'warning')
+        placed = self.place(op, aside, copy_only=True)
+        if placed:
+            self.c['kept_as'] += 1
+        if self.mode == 'move':
+            self.keep_src(op['src'], '장부를 다 합치지 못했습니다')
+        emit('xlsx', target=op['dst'], source=op['src'], merged_rows=0, kept_as=aside, why=why)
+
+    def remove_empty_dirs(self) -> None:
+        """옮기기 — 비게 된 받은 곳의 폴더만 지운다(rmdir 은 빈 폴더만 지운다 · 통째로 지우지 않는다). 받은 곳 맨 위는 둔다."""
+        for s in self.p.alive:
+            try:
+                names = os.listdir(s['path'])
+            except OSError:
+                continue
+            for n in sorted(names):
+                c = ALIASES.get(_nfc(n).lower())
+                top = os.path.join(s['path'], n)
+                if not c or c not in self.p.cfg['platforms'] or os.path.islink(top) or not os.path.isdir(top):
+                    continue
+                for dirpath, _dn, _fn in os.walk(top, topdown=False):
+                    if os.path.islink(dirpath):
+                        continue
+                    try:
+                        os.rmdir(dirpath)
+                    except OSError:
+                        continue
+                    self.j.once('rmdir', src=dirpath)
+                    self.c['rmdir'] += 1
+
+
+def _lock_all(r: Runner, plats) -> tuple:
+    """플랫폼마다 <모을 곳>/<플랫폼>/.hanishiki_consolidate.lock 에 flock — (열린 파일들, 까닭 | '')."""
+    files = []
+    for plat in plats:
+        tplat = r.p.dirs.resolve(r.target, plat)
+        r.ensure_dir(tplat)
+        path = os.path.join(tplat, LOCK_NAME)
+        existed = os.path.lexists(path)
+        try:
+            f = open(path, 'a')
+        except OSError as ex:
+            return files, ('%s(읽기 전용 디스크 · 권한 없음) — %s' % (org.CANT_WRITE, tplat)) if org._cant_write(ex) else str(ex)
+        files.append(f)
+        if not existed:
+            r.j.once('lock', dst=path)
+        lk = org.try_flock(f)
+        if lk == 'busy':
+            return files, '다른 합치기가 같은 곳(%s)을 쓰고 있습니다 — 끝난 뒤 다시 하십시오' % tplat
+        if lk == 'nolock':
+            log('이 디스크는 잠금을 지원하지 않아 잠금 없이 합칩니다(같은 곳에 다른 합치기를 함께 돌리지 마십시오) — %s' % tplat, 'warning')
+        elif lk == 'readonly':
+            return files, '%s(읽기 전용 디스크 · 권한 없음) — %s' % (org.CANT_WRITE, tplat)
+        elif lk:
+            return files, '모을 곳을 잠그지 못했습니다 — %s' % lk
+    return files, ''
+
+
+def _unlock(files) -> None:
+    for f in files:
+        try:
+            f.close()
+        except OSError:
+            pass
+
+
+def _finish(ok: bool, counts: dict, why: str = '', **kw) -> dict:
+    ev = dict(ok=ok, counts=counts, **kw)
+    if why:
+        ev['why'] = why
+    emit('done', **ev)
+    return ev
+
+
+def cmd_plan(cfg: dict) -> dict:
+    p = build_plan(cfg)
+    emit('plan', **p.event())
+    return _finish(p.ok, p.totals, p.why, cmd='plan')
+
+
+def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '') -> dict:
+    p = build_plan(cfg)
+    emit('plan', **p.event())
+    if not p.ok:
+        return _finish(False, p.totals, p.why, cmd='resume' if resume_path else 'run')
+    t = cfg['target']
+    if not os.path.isdir(t):
+        try:
+            os.mkdir(t)   # 맨 위 하나만 — 바로 위 폴더가 있을 때(build 가 보았다). 깊은 경로를 통째로 만들지 않는다
+            made_target = True
+        except OSError as ex:
+            return _finish(False, p.totals, '모을 곳을 만들지 못했습니다 — %s' % (ex.strerror or ex), cmd='run')
+    else:
+        made_target = False
+    if not resume_path and run_id and os.path.lexists(os.path.join(t, WORK_DIR, run_id + '.jsonl')):
+        return _finish(False, p.totals, '같은 runId 의 기록이 이미 있습니다 — 이어 하려면 resume 으로', cmd='run')
+    run_id = run_id or new_run_id()
+    while not resume_path and os.path.lexists(os.path.join(t, WORK_DIR, run_id + '.jsonl')):
+        run_id = new_run_id()
+    jpath = resume_path or os.path.join(t, WORK_DIR, run_id + '.jsonl')
+    j = Journal(jpath)
+    backed = set()
+    if resume_path:
+        metas, ents = read_journal(jpath)
+        j.seq = max(ents) if ents else 0
+        backed = {e['backup'] for e in ents.values() if e.get('backup')}
+    else:
+        j.put(op='run', state='start', run=run_id, cfg=cfg)
+    j.sync()
+    # ★ 기록을 만든 바로 뒤에 알린다 — 앱이 끝나거나(도우미를 내림) 멈춤이 늦어 'done' 이 오지 않아도 화면이 이 판을 '멈춘 마지막 합치기'
+    #   로 적어 둔다(검토 2026-12-11: 끊긴 판 대신 앞 판을 이어 하기 · 되돌리기 했다)
+    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode)
+    if made_target:
+        j.once('mkdir', dst=t)
+    r = Runner(p, run_id, j, backed)
+    plats = sorted({op['plat'] for op in p.ops})
+    locks, why = _lock_all(r, plats)
+    stopped = False
+    try:
+        if why:
+            # 시작하지 못한 판 — '끝남' 으로 적어 이어 하기가 집지 않게(만든 폴더 · 잠금 파일은 되돌리기가 치운다)
+            j.put(op='run', state='done', run=run_id, abandoned=why)
+            j.close()
+            return _finish(False, r.c, why, cmd='run', runId=run_id)
+        log('합치기 시작 — 파일 %d개 · %s (%s)' % (r.files_total, _gb(r.bytes_total), '옮기기' if p.mode == 'move' else '복사'))
+        for op in p.ops:
+            if STOP.is_set() or r.halt:
+                break
+            try:
+                r.run_op(op)
+            except HashMismatch as ex:
+                r.c['kept_source'] += 1
+                r.err('복사한 것이 받은 곳과 다릅니다(SHA-256) — 받은 곳을 그대로 둡니다 · %s' % ex)
+            except InterruptedError:
+                break
+            except OSError as ex:
+                r.err('%s — %s' % (op['src'], ex.strerror or ex))
+            r.files_done += 1
+            r.space_check()
+            r.progress()
+        stopped = STOP.is_set() or bool(r.halt)
+        if p.mode == 'move' and not stopped:
+            r.remove_empty_dirs()
+        r.progress(force=True)
+    finally:
+        _unlock(locks)
+    if not stopped:
+        j.put(op='run', state='done', run=run_id, counts=r.c)
+    j.close()
+    if not stopped and j.real == 0 and j.made == 0 and not resume_path:
+        # 한 일이 없는 판(다시 돌림) — 기록을 남기면 '마지막 합치기 되돌리기' 가 빈 판을 가리킨다. ★ 지운 판의 runId 는 돌려주지
+        #   않는다(empty) — 화면은 앞의 '마지막 합치기' 를 그대로 둔다(지운 기록을 가리키면 되돌리기가 늘 실패했다 — 검토 2026-12-11)
+        _unlink_quiet(jpath)
+        return _finish(r.c['errors'] == 0, r.c, '' if not r.c['errors'] else '문제 %d개 — 로그를 보십시오' % r.c['errors'],
+                       cmd='run', empty=True)
+    if r.halt:
+        return _finish(False, r.c, r.halt, cmd='run', runId=run_id, stopped=True)
+    if STOP.is_set():
+        return _finish(False, r.c, '중지했습니다 — 이어 하기로 끝낼 수 있습니다', cmd='run', runId=run_id, stopped=True)
+    return _finish(r.c['errors'] == 0, r.c, '' if not r.c['errors'] else '문제 %d개 — 로그를 보십시오' % r.c['errors'],
+                   cmd='resume' if resume_path else 'run', runId=run_id)
+
+
+def _find_journal(target: str, run_id: str, want: str):
+    """want='resume' — 끝나지 않은 기록, 'undo' — 되돌리지 않은 가장 새 기록. (경로, 머리 기록들, 기록들) 또는 None."""
+    for path in journals(target):
+        rid = os.path.basename(path)[:-len('.jsonl')]
+        if run_id and rid != run_id:
+            continue
+        metas, ents = read_journal(path)
+        undone = any(m.get('op') == 'undo' and m.get('state') == 'done' for m in metas)
+        finished = any(m.get('op') == 'run' and m.get('state') == 'done' for m in metas)
+        if undone or (want == 'resume' and finished):
+            if run_id:
+                return None
+            continue
+        return path, metas, ents
+    return None
+
+
+def cmd_resume(cfg: dict) -> dict:
+    t = cfg['target']
+    found = _find_journal(t, cfg.get('runId') or '', 'resume')
+    if not found:
+        return _finish(False, {}, '이어 할 합치기가 없습니다', cmd='resume')
+    path, metas, ents = found
+    run_id = os.path.basename(path)[:-len('.jsonl')]
+    meta = next((m for m in metas if m.get('op') == 'run' and m.get('state') == 'start'), None)
+    if not meta:
+        return _finish(False, {}, '기록의 머리를 읽지 못했습니다 — %s' % path, cmd='resume')
+    rcfg = norm_cfg(meta.get('cfg') or {})
+    rcfg['target'] = t
+    org._ROOT_STATE.clear()
+    if not org.root_state(t)[0]:
+        return _finish(False, {}, org.root_state(t)[1], cmd='resume')
+    # ★ 끊긴 일 맞추기 — 반쯤 한 것을 끝내거나(이미 이름을 달았으면) 버린다(임시 파일 지움). 나머지는 새 미리 보기가 다시 센다
+    j = Journal(path)
+    j.seq = max(ents) if ents else 0
+    fixed = 0
+    hc = Plan(rcfg)
+    for seq in sorted(ents):
+        e = ents[seq]
+        if e.get('state') != 'start':
+            continue
+        tmp = e.get('tmp') or ''
+        if tmp and os.path.basename(tmp).startswith('.cons-') and contains(t, os.path.dirname(tmp)) \
+                and os.path.isfile(tmp) and not os.path.islink(tmp):   # 우리 임시 파일만(모을 곳 안 · 보통 파일)
+            _unlink_quiet(tmp)
+        op, dst, h = e.get('op'), e.get('dst', ''), e.get('hash', '')
+        try:
+            if op in ('copy', 'move'):
+                if dst and os.path.isfile(dst) and not os.path.islink(dst) and hc.hash(dst) == h:
+                    trash = ''
+                    if op == 'move' and e.get('how') == 'copy' and os.path.isfile(e['src']) and hc.hash(e['src']) == h \
+                            and not same_file(e['src'], dst) and not contains(t, e['src']):
+                        trash = to_trash(e['src'])
+                    j.put(seq=seq, state='done', trash=trash, resumed=True)
+                    j.real += 1
+                    fixed += 1
+                else:
+                    j.void(seq, resumed=True)
+            elif op in ('merge', 'union'):
+                if dst and os.path.isfile(dst) and hc.hash(dst) != e.get('before'):
+                    j.put(seq=seq, state='done', after=hc.hash(dst), resumed=True)
+                    j.real += 1
+                else:
+                    j.void(seq, resumed=True)
+            else:
+                j.void(seq, resumed=True)
+        except OSError as ex:
+            j.void(seq, resumed=True, why=str(ex))
+    j.close()
+    if fixed:
+        log('끊긴 자리 %d곳을 마저 맞췄습니다' % fixed)
+    return cmd_run(rcfg, run_id, path)
+
+
+def cmd_undo(cfg: dict) -> dict:
+    t = cfg['target']
+    found = _find_journal(t, cfg.get('runId') or '', 'undo')
+    if not found:
+        return _finish(False, {}, '되돌릴 합치기가 없습니다', cmd='undo')
+    path, metas, ents = found
+    run_id = os.path.basename(path)[:-len('.jsonl')]
+    org._ROOT_STATE.clear()
+    ok, why = org.root_state(t)
+    if not ok:
+        return _finish(False, {}, why, cmd='undo')
+    c = {'restored': 0, 'removed': 0, 'conflicts': 0, 'errors': 0}
+    hc = Plan({'target': t, 'mode': 'copy', 'sources': [], 'platforms': list(CANON)})
+    conflicts = []
+
+    def conflict(msg: str, p: str) -> None:
+        c['conflicts'] += 1
+        conflicts.append({'path': p, 'why': msg})
+        emit('conflict', src=p, dst='', why=msg)
+        if c['conflicts'] <= 20:
+            log('되돌리지 못함 — %s (%s)' % (p, msg), 'warning')
+
+    def same(p: str, h: str) -> bool:
+        try:
+            st = os.lstat(p)
+            return stat.S_ISREG(st.st_mode) and hc.hash(p, st) == h
+        except OSError:
+            return False
+
+    def discard(p: str) -> None:
+        """★ 되돌리기는 무엇도 아주 지우지 않는다 — 이 판이 만든 사본도 휴지통으로(검토 2026-12-11: unlink 로 유일한 사본을 지웠다).
+        이미 휴지통 안이면 그대로 둔다. 휴지통으로 못 보내면 OSError — 그 파일은 그대로 남는다."""
+        if not _in_trash(p):
+            to_trash(p)
+
+    def put_back(frm: str, to: str, h: str) -> bool:
+        """frm → to(없을 때만). 같은 디스크면 이름 바꾸기, 아니면 복사 · 확인 뒤 frm 을 휴지통으로(지우지 않는다)."""
+        os.makedirs(os.path.dirname(to), exist_ok=True)
+        try:
+            if os.lstat(frm).st_dev == os.stat(os.path.dirname(to)).st_dev:
+                try:
+                    return org.publish(frm, to)
+                except OSError as ex:
+                    if ex.errno != errno.EXDEV:
+                        raise
+            tmp = os.path.join(os.path.dirname(to), '.cons-undo-%d.part' % os.getpid())
+            _unlink_quiet(tmp)
+            org.clone_or_copy(frm, tmp)
+            if sha256_of(tmp) != h or not org.publish(tmp, to):
+                _unlink_quiet(tmp)
+                return False
+            try:
+                discard(frm)
+            except OSError as ex:
+                log('제자리로 돌려놓은 뒤 남은 사본을 휴지통으로 보내지 못해 그대로 둡니다 — %s (%s)' % (frm, ex.strerror or ex), 'warning')
+            return True
+        except OSError:
+            return False
+
+    plats = sorted({os.path.relpath(e['dst'], t).split(os.sep)[0] for e in ents.values()
+                    if e.get('dst') and e.get('op') not in ('trash', 'rmdir') and os.path.relpath(e['dst'], t) != '.'
+                    and not os.path.relpath(e['dst'], t).startswith('..')})
+    plats = [x for x in plats if x in CANON]
+    locks = []
+    for plat in plats:
+        lp = os.path.join(t, plat, LOCK_NAME)
+        if os.path.isfile(lp):   # 없으면 새로 만들지 않는다(되돌린 뒤 잠금 파일이 남지 않게)
+            try:
+                f = open(lp, 'a')
+            except OSError:
+                continue
+            locks.append(f)
+            if org.try_flock(f) == 'busy':
+                _unlock(locks)
+                return _finish(False, c, '다른 합치기가 같은 곳을 쓰고 있습니다 — 끝난 뒤 다시 하십시오', cmd='undo')
+    restored_dst = set()
+    mkdirs, lockfiles = [], []
+    try:
+        for seq in sorted(ents, reverse=True):
+            e = ents[seq]
+            if e.get('state') != 'done':
+                continue
+            op, src, dst, h = e.get('op'), e.get('src', ''), e.get('dst', ''), e.get('hash', '')
+            try:
+                if op == 'mkdir':
+                    mkdirs.append(dst)
+                elif op == 'lock':
+                    lockfiles.append(dst)
+                elif op == 'rmdir':
+                    os.makedirs(src, exist_ok=True)
+                elif op == 'copy':
+                    if same(dst, h):
+                        # ★ 이 판이 만든 사본 — 받은 곳에 원본이 같은 지문으로 그대로 있을 때만 치운다(휴지통으로). 받은 곳 것이 없거나
+                        #   바뀌었으면 이것이 유일한 사본일 수 있다 — 두고 알린다
+                        if not src or same_file(src, dst) or not same(src, h):
+                            conflict('받은 곳의 원본이 없거나 바뀌어 합친 사본을 두었습니다', dst)
+                        else:
+                            discard(dst)
+                            c['removed'] += 1
+                    elif os.path.lexists(dst):
+                        conflict('합친 뒤 바뀌었습니다 — 두었습니다', dst)
+                elif op == 'move':
+                    trash = e.get('trash') or ''
+                    if os.path.lexists(src):
+                        if same(src, h) and same(dst, h) and not same_file(src, dst):
+                            discard(dst)   # 받은 곳을 휴지통으로 보내지 못했던 것 — 모을 곳의 것은 사본(휴지통으로)
+                            c['removed'] += 1
+                        else:
+                            conflict('받은 곳에 같은 이름이 생겼습니다', src)
+                    elif trash and same(trash, h) and put_back(trash, src, h):
+                        if same(dst, h) and not same_file(src, dst):
+                            discard(dst)
+                        c['restored'] += 1
+                    elif same(dst, h):
+                        if put_back(dst, src, h):
+                            c['restored'] += 1
+                        else:
+                            conflict('제자리로 돌려놓지 못했습니다', dst)
+                    else:
+                        conflict('합친 뒤 바뀌었거나 없어졌습니다', dst)
+                elif op == 'trash':
+                    if os.path.lexists(src):
+                        conflict('받은 곳에 같은 이름이 생겼습니다', src)
+                    elif dst and same(dst, h) and put_back(dst, src, h):
+                        c['restored'] += 1
+                    else:
+                        conflict('휴지통에서 찾지 못했습니다', dst or src)
+                elif op in ('merge', 'union'):
+                    if dst in restored_dst:
+                        continue
+                    restored_dst.add(dst)
+                    first = min((x for x in ents.values() if x.get('dst') == dst and x.get('op') == op and x.get('state') == 'done'),
+                                key=lambda x: x['seq'])
+                    b = e.get('backup', '')
+                    # ★ 합친 장부에는 받은 곳에서 온 줄이 들어 있다 — 받은 곳 것이 그대로(같은 지문) 있을 때만 원본으로 되돌린다.
+                    #   (옮기기면 받은 곳 것은 휴지통에서 먼저 돌아와 있다 — 기록을 거꾸로 되돌린다.) 받은 곳 것이 없거나 바뀌었으면
+                    #   합친 장부가 그 줄의 유일한 사본일 수 있다 — 두고 알린다
+                    srcs_ok = all((not x.get('shash') and os.path.lexists(x.get('src', ''))) or same(x.get('src', ''), x.get('shash', ''))
+                                  for x in ents.values() if x.get('dst') == dst and x.get('op') == op and x.get('state') == 'done')
+                    if not same(dst, e.get('after', '')):
+                        conflict('합친 뒤 장부가 바뀌었습니다 — 두었습니다(원본: %s)' % b, dst)
+                    elif not b or not same(b, first.get('before', '')):
+                        conflict('떠 둔 원본이 없거나 바뀌었습니다', b or dst)
+                    elif not srcs_ok:
+                        conflict('받은 곳의 장부가 없거나 바뀌어 합친 장부를 두었습니다(원본: %s)' % b, dst)
+                    else:
+                        tmp = os.path.join(os.path.dirname(dst), '.cons-undo-%d.part' % os.getpid())
+                        _unlink_quiet(tmp)
+                        org.clone_or_copy(b, tmp)
+                        try:
+                            discard(dst)          # 합친 장부도 아주 지우지 않는다 — 휴지통으로
+                        except OSError:
+                            _unlink_quiet(tmp)
+                            raise
+                        if not org.publish(tmp, dst):
+                            _unlink_quiet(tmp)
+                            conflict('원본을 제자리에 두지 못했습니다(합친 장부는 휴지통에)', dst)
+                        else:
+                            c['restored'] += 1
+            except OSError as ex:
+                c['errors'] += 1
+                log('되돌리는 중 문제 — %s (%s)' % (dst or src, ex.strerror or ex), 'warning')
+    finally:
+        _unlock(locks)
+    for lp in lockfiles:   # 이 판이 새로 만든 빈 잠금 파일만(보통 파일 · 0바이트 · 모을 곳 안 — 무엇이 쓰였으면 둔다)
+        try:
+            lst = os.lstat(lp)
+        except OSError:
+            continue
+        if os.path.basename(lp) == LOCK_NAME and stat.S_ISREG(lst.st_mode) and lst.st_size == 0 and contains(t, lp):
+            _unlink_quiet(lp)
+    for d in mkdirs:   # 기록의 거꾸로 — 안쪽부터. 빈 것만
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    with open(path, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'op': 'undo', 'state': 'done', 'run': run_id, 'counts': c, 't': round(time.time(), 3)},
+                           ensure_ascii=False) + '\n')
+    return _finish(c['conflicts'] == 0 and c['errors'] == 0, c,
+                   '' if not (c['conflicts'] or c['errors']) else '되돌리지 못한 것 %d개 — 로그를 보십시오' % (c['conflicts'] + c['errors']),
+                   cmd='undo', runId=run_id, conflicts=conflicts[:300])
+
+
+def handle(raw: dict) -> dict:
+    cmd = str(raw.get('cmd') or 'plan')
+    cfg = norm_cfg(raw)
+    rid = str(raw.get('runId') or '').strip()
+    if rid and not RUN_ID_OK.match(rid):
+        return _finish(False, {}, 'runId 가 맞지 않습니다', cmd=cmd)
+    cfg['runId'] = rid
+    try:
+        if cmd == 'plan':
+            return cmd_plan(cfg)
+        if cmd == 'run':
+            return cmd_run(cfg, rid)
+        if cmd == 'resume':
+            return cmd_resume(cfg)
+        if cmd == 'undo':
+            return cmd_undo(cfg)
+    except OSError as ex:
+        why = (org.CANT_WRITE + ' — ' if org._cant_write(ex) else '') + str(ex)
+        log(why, 'error')
+        return _finish(False, {}, why, cmd=cmd)
+    return _finish(False, {}, '모르는 명령입니다 — %s' % cmd, cmd=cmd)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description='합치기 — 여러 저장 폴더를 한 곳으로(수집기 모양 그대로)')
+    ap.add_argument('--stdin-args', action='store_true')
+    ap.add_argument('--args-file')
+    a = ap.parse_args()
+    if a.stdin_args:
+        raw = json.loads(sys.stdin.readline() or '{}')
+
+        def watch_stdin():   # 앱이 stdin 을 닫으면(중지 · 앱이 죽음) 하던 파일까지 끝내고 멈춘다
+            for _ in sys.stdin:
+                pass
+            STOP.set()
+        threading.Thread(target=watch_stdin, daemon=True).start()
+    elif a.args_file:
+        with open(a.args_file, encoding='utf-8') as f:
+            raw = json.load(f)
+    else:
+        ap.error('--stdin-args 또는 --args-file')
+    signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+    signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    handle(raw if isinstance(raw, dict) else {})
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

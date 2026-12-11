@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""합치기 시험 — 격리 사본의 '합치기' 탭을 실제로 눌러, 여러 곳에 나눠 받은 가짜 저장 폴더를 한 곳으로 모으는지 본다.
+
+    python3 -B akashi/tests/consolidate.py      # 혼자(약 1분)
+    python3 -B akashi/tests/run_all.py --only consolidate
+
+사용자(2026-12-10): "제가 습관적으로 다운받을때 여러곳에다가 나눠서 받는데 그거 통합하는거 프로그램좀 앱 내부에 만들어주삼".
+
+살피는 것:
+  1 앱이 아는 곳 불러오기 — 탭 저장 경로 · 内閣会 감시 경로가 받은 곳으로, 가장 많이 쓰는 탭 경로가 모을 곳으로(그 자리는 꺼 둠)
+  2 미리 보기 — 새로 · 같음 · 이름 겹침 · 장부 · 표시 · 건너뜀 숫자가 화면에, 플랫폼 · 계정 표, 모르는 폴더 알림, 시작 단추가 풀림
+  3 겹치는 받은 곳(모을 곳 안)을 넣으면 붉은 경고 · 시작 단추 잠김
+  4 복사 — 모을 곳의 나무(옛 이름 x · bsky 는 지금 이름으로) · '(2)' · 장부의 ID 합집합(머리 줄 그대로) · 받은 곳은 바이트 · 시각까지 그대로 ·
+    걸음 표시는 모을 곳 것만 · 다시 하면 새로 0 · 설정에 화면 상태가 남음
+  5 옮기기(새 묶음) — 같은 디스크면 이름만 바꿈 · 같은 내용은 확인 뒤 휴지통(격리 사본의 ~/.Trash) · 빈 폴더 치움
+  6 마지막 합치기 되돌리기 — 받은 곳 나무가 처음과 같다
+  7 수집이 돌고 있으면 합치기를 거절한다(바쁨 · 까닭)
+  8 화면 JS 오류 없음
+  검토(2026-12-11) 회귀: 플랫폼을 모두 끄면 미리 보기 · 시작이 잠김(모두가 아님) · 한 일 없는 다시 돌림은 '마지막 합치기' 를 바꾸지
+  않음 · 'start' 로 끊긴 판을 바로 적음(done 없이 내려도 이어 하기) · 마지막 합치기를 몰라도 runId 없이 되돌리기
+모든 자료는 지어낸 것이다.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import _common as C  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from lib import paths  # noqa: E402
+
+TOOLS = Path(__file__).resolve().parent.parent.parent / 'resources' / 'tools'
+_spec = importlib.util.spec_from_file_location('organize_tool', str(TOOLS / 'organize.py'))
+org = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(org)   # 장부를 표준 라이브러리로 되읽는다(org._xlsx_rows)
+
+TW_HDR = ['id', 'tweet_url', 'text', 'bookmark_count', 'created_at']
+# 장부는 openpyxl 이 있는 번들 파이썬으로 만든다(앱의 장부 꼴 — 머리 줄 굵게 · 색)
+_MKXLSX = r'''
+import sys, json, os, openpyxl
+from openpyxl.styles import Font, PatternFill
+for path, header, rows in json.loads(sys.stdin.read()):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    wb = openpyxl.Workbook(); ws = wb.active
+    ws.append(header)
+    for c in ws[1]:
+        c.font = Font(bold=True); c.fill = PatternFill('solid', fgColor='0070C0')
+    for r in rows:
+        ws.append(r)
+    wb.save(path)
+'''
+
+
+def mk(p: Path, data: bytes) -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return p
+
+
+def tw_row(i: int, day: int) -> list:
+    return [str(i), 'https://x.com/alice/status/%d' % i, '글 %d' % i, '0', '2026/11/%02d 12:00' % day]
+
+
+def build(base: Path, py: Path) -> dict:
+    """받은 곳 셋(A: 트위터 탭 · B: 블루스카이 탭 · C: 内閣会 감시)과 모을 곳 T(디스코드 탭 경로 — 이미 받은 것이 조금 있다)."""
+    A, B, Cc, T = base / 'diskA', base / 'diskB', base / 'watchC', base / 'main'
+    m = 'twitter/alice/media/tweets/alice/'
+    mk(A / m / '20261101_1200_a (1).jpg', b'A1' * 50)            # 새로
+    mk(A / m / '20261102_1200_s (2).jpg', b'SS' * 40)            # 같음(T 에도)
+    mk(A / m / '20261103_1200_c (3).jpg', b'X1' * 30)            # 이름 겹침 → (2)
+    mk(A / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json', b'{"top":"9"}')   # 걸음 표시 — 모을 곳 것만
+    mk(A / m / '20261104_1200_p.jpg.part', b'partial')           # 건너뜀
+    mk(B / 'x/alice/media/tweets/alice/20261105_1200_b (5).jpg', b'B2' * 20)   # 옛 이름 x → twitter
+    mk(B / 'bsky/bob/media/bob/posts/20261105_1200_hi (rk1).jpg', b'P1' * 25)  # 옛 이름 bsky → bluesky
+    mk(B / 'Unknown/stuff.txt', b'not ours')                     # 플랫폼 폴더가 아님 — 그대로
+    mk(Cc / 'twitter/carol/media/tweets/carol/20261106_1200_c (6).jpg', b'C1' * 15)
+    mk(T / m / '20261102_1200_s (2).jpg', b'SS' * 40)
+    mk(T / m / '20261103_1200_c (3).jpg', b'X0' * 30)
+    mk(T / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json', b'{"top":"4"}')
+    books = [
+        [str(A / 'twitter/alice/alice_complete.xlsx'), TW_HDR, [tw_row(3, 3), tw_row(2, 2), tw_row(1, 1)]],
+        [str(T / 'twitter/alice/alice_complete.xlsx'), TW_HDR, [tw_row(4, 4), tw_row(3, 3)]],
+        [str(B / 'bsky/bob/excel/bob_posts.xlsx'), ['type', 'uri', 'text'], [['post', 'at://did:plc:fake/app.bsky.feed.post/rk1', '안녕']]],
+    ]
+    r = subprocess.run([str(py), '-B', '-c', _MKXLSX], input=json.dumps(books), text=True, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError('장부를 만들지 못함: ' + r.stderr[-300:])
+    return {'A': A, 'B': B, 'C': Cc, 'T': T}
+
+
+def snapshot(root: Path) -> dict:
+    out = {}
+    for p in sorted(root.rglob('*')):
+        if p.is_file():
+            st = p.stat()
+            out[str(p.relative_to(root))] = (hashlib.sha256(p.read_bytes()).hexdigest(), st.st_mtime_ns)
+    return out
+
+
+def tree(dest: Path) -> list:
+    return sorted(str(p.relative_to(dest)) for p in dest.rglob('*') if p.is_file() and '.hanishiki_consolidate' not in p.parts)
+
+
+def cfg_now() -> dict:
+    return json.loads((paths.data_dir(C.ISO / 'home') / paths.CONFIG_NAME).read_text(encoding='utf-8'))
+
+
+def wait_idle(p, secs=90):
+    t0 = time.time()
+    time.sleep(0.3)
+    while time.time() - t0 < secs:
+        if p.eval('_consRunning', retry=True) is False:
+            return p.eval("document.getElementById('cons-meta').textContent", retry=True), time.time() - t0
+        time.sleep(0.3)
+    return None, None
+
+
+def plan_nums(p) -> dict:
+    return p.eval("(function(){var o={};document.querySelectorAll('#cons-plan-sum b[data-k]').forEach(function(b){o[b.dataset.k]=+b.textContent});return o})()") or {}
+
+
+def kv(p) -> dict:
+    return p.eval("(function(){var o={};['placed','same','conflict','merged','trashed','errors'].forEach(function(k){o[k]=document.getElementById('cons-kv-'+k).textContent});return o})()") or {}
+
+
+def log_text(p) -> str:
+    return p.eval("document.getElementById('consolidate-log').textContent") or ''
+
+
+def main() -> int:
+    check = C.Checks()
+    app = C.test_app()
+    py = paths.bundled_python(app) if app else None
+    if not py:
+        print('번들 파이썬이 없습니다 — 빌드부터')
+        return 2
+    try:
+        if not C.iso_start():
+            return 2
+        base = C.ISO / 'tmp' / 'cons'
+        R = build(base, py)
+        A, B, Cc, T = R['A'], R['B'], R['C'], R['T']
+        before = {k: snapshot(R[k]) for k in ('A', 'B', 'C')}
+        t_orig = [x for x in tree(T) if not x.endswith('.hanishiki_consolidate.lock')]
+        with C.page() as p:
+            time.sleep(1.5)
+            p.eval("switchTab('consolidate')")
+            time.sleep(0.6)
+            shown = p.eval("(function(){var t=document.getElementById('tab-consolidate');return !!t && t.offsetParent!==null})()")
+            check('합치기 탭이 열린다(정리하기 바로 다음 메뉴)', shown is True and p.eval(
+                "(function(){var n=[].map.call(document.querySelectorAll('.sidebar-nav .nav-item, .nav-item'),function(e){return e.textContent.trim()});"
+                "var i=n.findIndex(function(t){return t.indexOf('정리하기')>=0});return i>=0 && n[i+1].indexOf('합치기')>=0})()") is True, shown)
+            # 탭 저장 경로 — 디스코드 · 픽시브 탭이 모을 곳(T, 두 탭이 씀 → 모을 곳 후보 맨 앞), 트위터 탭 A, 블루스카이 탭 B, 内閣会 감시 C
+            p.eval("document.getElementById('twitter-path').value=%s; document.getElementById('bsky-path').value=%s;"
+                   "document.getElementById('discord-path').value=%s; document.getElementById('pixiv-path').value=%s;"
+                   "naikakukaiWatches.push({platform:'twitter', target:'carol', path:%s}); saveConfig();"
+                   "window.confirm = function(){ return true };"
+                   % tuple(json.dumps(str(x)) for x in (A, B, T, T, Cc)))
+            time.sleep(1.0)
+            # 1) 앱이 아는 곳 불러오기
+            p.eval('consolidateLoadSuggest()')
+            t0 = time.time()
+            while time.time() - t0 < 15 and not p.eval('consConf.sources.length'):
+                time.sleep(0.3)
+            time.sleep(0.5)
+            srcs = p.eval('consConf.sources.map(function(s){return [s.path, s.on, s.label]})') or []
+            tgt = p.eval('consConf.target')
+            got = {s[0]: s[1] for s in srcs}
+            check('앱이 아는 곳 — 탭 경로 A · B · 内閣会 감시 C 는 켜서, 모을 곳(T)은 꺼서 목록에',
+                  got.get(str(A)) is True and got.get(str(B)) is True and got.get(str(Cc)) is True and got.get(str(T)) is False, srcs)
+            check('모을 곳 = 가장 많은 탭이 쓰는 저장 경로(T)', tgt == str(T), tgt)
+            lab = {s[0]: s[2] for s in srcs}
+            check('받은 곳마다 어디서 왔는지(탭 · 内閣会)와 빈 공간', 'Twitter 탭' in (lab.get(str(A)) or '') and '内閣会 감시' in (lab.get(str(Cc)) or '')
+                  and '남은 ' in (p.eval("document.querySelector('#cons-sources .cons-src-st').textContent") or ''), lab)
+            check('미리 보기 전에는 시작 단추가 잠김', p.eval("document.getElementById('cons-start-btn').disabled") is True)
+
+            # 2) 미리 보기
+            p.eval('consolidatePlanNow()')
+            meta, _ = wait_idle(p)
+            nums = plan_nums(p)
+            want = {'new': 5, 'same': 1, 'conflict': 1, 'xlsx': 1, 'state': 1, 'skipped': 1}
+            check('미리 보기 숫자 — 새로 5 · 같음 1 · 이름 겹침 1 · 장부 1 · 표시 1 · 건너뜀 1', meta == '미리 봄' and nums == want, (meta, nums))
+            keys = p.eval("[].map.call(document.querySelectorAll('#cons-plan-table tr[data-key]'),function(r){return r.dataset.key})") or []
+            check('플랫폼 · 계정 표(옛 이름 x · bsky 는 지금 이름으로)', {'twitter', 'twitter/alice', 'twitter/carol', 'bluesky', 'bluesky/bob'} <= set(keys), keys)
+            plan_html = p.eval("document.getElementById('cons-plan').textContent") or ''
+            check("플랫폼 폴더가 아닌 것은 그대로 둔다고 알림(Unknown)", 'Unknown' in plan_html and not p.eval("!!document.querySelector('#cons-plan .cons-warn')"), plan_html[:200])
+            check('미리 보기가 통과하면 시작 단추가 풀림', p.eval("document.getElementById('cons-start-btn').disabled") is False)
+            # 회귀 7 — 플랫폼 체크를 모두 끄면 '모든 플랫폼' 이 아니라 잠김
+            plats0 = p.eval('consConf.platforms.slice()') or []
+            p.eval("clearLog('consolidate'); consConf.platforms.slice().forEach(function(x){ consolidateSetPlat(x, false) });")
+            locked = p.eval("[document.getElementById('cons-plan-btn').disabled, document.getElementById('cons-start-btn').disabled,"
+                            " document.getElementById('cons-plan-btn').title]") or []
+            p.eval('consolidatePlanNow()')
+            time.sleep(0.4)
+            check("회귀 7 플랫폼을 모두 끄면 미리 보기 · 시작 잠김 · '하나 이상 고르십시오' · 눌러도 돌지 않음",
+                  locked[:2] == [True, True] and '하나 이상' in (locked[2] or '') and p.eval('_consRunning') is False
+                  and '플랫폼을 하나 이상 고르십시오' in log_text(p) and p.eval('consConf.platforms.length') == 0, (locked, log_text(p)[-120:]))
+            # 화면의 막이를 건너뛰고 빈 목록을 바로 보내도(옮기기) 백엔드가 먼저 거절한다 — 도우미를 띄우지 않고 아무것도 옮기지 않는다
+            t_before_bypass = tree(T)
+            p.eval("clearLog('consolidate'); _consStart('run', {sources:[{path:%s,label:'A'}], target:%s, platforms:[], mode:'move'})"
+                   % (json.dumps(str(A)), json.dumps(str(T))))
+            meta7, _ = wait_idle(p, 20)
+            lt7 = log_text(p)
+            check("회귀 7 빈 플랫폼 목록을 바로 보내도 백엔드가 거절('하나 이상') · 받은 곳 · 모을 곳 그대로",
+                  '플랫폼을 하나 이상 고르십시오' in lt7 and meta7 == '실패' and tree(T) == t_before_bypass
+                  and snapshot(R['A']) == before['A'], (meta7, lt7[-160:]))
+            p.eval("%s.forEach(function(x){ consolidateSetPlat(x, true) });" % json.dumps(plats0))
+
+            # 3) 겹치는 받은 곳(모을 곳 안) — 붉은 경고 · 시작 잠김
+            p.eval("consolidateAddSource(%s, '겹침 시험')" % json.dumps(str(T / 'twitter')))
+            check('칸을 바꾸면 미리 보기가 낡아 시작 단추가 다시 잠김', p.eval("document.getElementById('cons-start-btn').disabled") is True)
+            p.eval('consolidatePlanNow()')
+            wait_idle(p)
+            warn = p.eval("[].map.call(document.querySelectorAll('#cons-plan .cons-warn'),function(e){return e.textContent}).join(' / ')") or ''
+            check('겹침 — 붉은 경고 · 시작 단추 잠김', '겹칩니다' in warn and p.eval("document.getElementById('cons-start-btn').disabled") is True, warn[:160])
+            p.eval("consolidateRemoveSource(consConf.sources.findIndex(function(s){return s.label==='겹침 시험'}))")
+
+            # 4) 복사
+            p.eval('consolidatePlanNow()')
+            wait_idle(p)
+            p.eval('consolidateRunNow()')
+            meta, took = wait_idle(p)
+            k = kv(p)
+            check('복사가 끝났다 — 새로 6(겹침 1 포함) · 장부 1 · 문제 0', meta == '끝' and k.get('placed') == '6' and k.get('conflict') == '1'
+                  and k.get('merged', '').startswith('1') and k.get('errors') == '0', (meta, k, '%.1fs' % (took or -1)))
+            tw = 'twitter/alice/media/tweets/alice/'
+            want_tree = sorted([
+                tw + '20261101_1200_a (1).jpg', tw + '20261102_1200_s (2).jpg', tw + '20261103_1200_c (3).jpg', tw + '20261103_1200_c (3) (2).jpg',
+                tw + '20261105_1200_b (5).jpg', 'twitter/alice/alice_complete.xlsx', 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json',
+                'twitter/carol/media/tweets/carol/20261106_1200_c (6).jpg',
+                'bluesky/bob/media/bob/posts/20261105_1200_hi (rk1).jpg', 'bluesky/bob/excel/bob_posts.xlsx',
+            ])
+            got_tree = [x for x in tree(T) if not x.endswith('.hanishiki_consolidate.lock')]
+            check('모을 곳의 나무 — 모양 그대로 · 옛 이름은 지금 이름으로 · 겹침은 (2) · 플랫폼 아닌 폴더는 안 가져옴', got_tree == want_tree,
+                  '\n      더 있음: %s\n      없음: %s' % (sorted(set(got_tree) - set(want_tree)), sorted(set(want_tree) - set(got_tree))))
+            check('이름 겹침은 덮지 않음 — 모을 곳의 원래 파일 그대로, 받은 곳의 것은 (2)',
+                  (T / tw / '20261103_1200_c (3).jpg').read_bytes() == b'X0' * 30 and (T / tw / '20261103_1200_c (3) (2).jpg').read_bytes() == b'X1' * 30)
+            rows = org._xlsx_rows(str(T / 'twitter/alice/alice_complete.xlsx'))
+            ids = [r[0] for r in rows[1:]]
+            check('장부 — 머리 줄 그대로 · ID 합집합(1~4) · created_at 내림차순(수집기처럼)', rows and rows[0][:5] == TW_HDR and ids == ['4', '3', '2', '1'], rows[:6])
+            check('걸음 표시는 모을 곳 것만(받은 곳 것을 가져오지 않음)',
+                  (T / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json').read_bytes() == b'{"top":"4"}')
+            backups = list((T / '.hanishiki_consolidate').rglob('xlsx_backup/*'))
+            check('합치기 전 장부를 떠 둠(.hanishiki_consolidate/<runId>/xlsx_backup)', len(backups) == 1, backups)
+            check('복사 — 받은 곳이 바이트 · 시각까지 그대로', all(snapshot(R[x]) == before[x] for x in ('A', 'B', 'C')))
+            check("끝나면 '각 탭의 저장 경로를 모을 곳으로 바꾸기' 를 한 줄로(누를 때만)", p.eval("!document.getElementById('cons-after').hidden") is True
+                  and p.eval("document.getElementById('twitter-path').value") == str(A))
+            cc = cfg_now().get('consolidate') or {}
+            check('설정에 화면 상태(받은 곳들 · 모을 곳 · 방식 · 마지막 합치기)', cc.get('target') == str(T)
+                  and {str(A), str(B), str(Cc), str(T)} <= {s.get('path') for s in cc.get('sources') or []}
+                  and cc.get('mode') == 'copy' and (cc.get('last') or {}).get('runId'), {k2: cc.get(k2) for k2 in ('target', 'mode', 'last')})
+            run1 = (cc.get('last') or {}).get('runId')
+            # 다시 — 새로 0
+            p.eval('consolidatePlanNow()')
+            wait_idle(p)
+            nums2 = plan_nums(p)
+            p.eval('consolidateRunNow()')
+            meta2, _ = wait_idle(p)
+            k2 = kv(p)
+            check('다시 하면 새로 0 · 겹침 0(앞 판의 (2) 와 같음)', nums2.get('new') == 0 and nums2.get('conflict') == 0 and k2.get('placed') == '0' and meta2 == '끝', (nums2, k2, meta2))
+            last2 = (cfg_now().get('consolidate') or {}).get('last') or {}
+            check("회귀 6 한 일 없는 다시 돌림은 '마지막 합치기' 를 바꾸지 않음(지운 기록을 가리키지 않음)",
+                  run1 and p.eval('consConf.last && consConf.last.runId') == run1 and last2.get('runId') == run1 and not last2.get('stopped'),
+                  (run1, last2))
+            # 저장 경로 바꾸기(누를 때만)
+            p.eval('consolidateRepath()')
+            time.sleep(1.2)
+            check('저장 경로 바꾸기 — 합친 플랫폼 탭의 저장 경로가 모을 곳으로', p.eval("document.getElementById('twitter-path').value") == str(T)
+                  and p.eval("document.getElementById('bsky-path').value") == str(T))
+
+            # 5) 옮기기 — 새 묶음
+            mv = C.ISO / 'tmp' / 'cons2'
+            M, T2 = mv / 'oldA', mv / 'main2'
+            mk(M / 'twitter/dave/media/tweets/dave/20261107_1200_d (7).jpg', b'D1' * 33)
+            mk(M / 'twitter/dave/media/tweets/dave/20261108_1200_e (8).jpg', b'D2' * 22)
+            mk(T2 / 'twitter/dave/media/tweets/dave/20261108_1200_e (8).jpg', b'D2' * 22)
+            m_before = snapshot(M)
+            trash = C.ISO / 'home' / '.Trash'
+            p.eval("consConf.sources = [{path:%s, label:'옛 디스크', on:true}]; consolidateSetTarget(%s); consolidateSetMode('move');"
+                   % (json.dumps(str(M)), json.dumps(str(T2))))
+            check("옮기기를 고르면 '확인 뒤에만 휴지통' 경고가 보임", p.eval("!document.getElementById('cons-mode-warn').hidden") is True)
+            p.eval('consolidatePlanNow()')
+            wait_idle(p)
+            p.eval('consolidateRunNow()')
+            meta3, _ = wait_idle(p)
+            k3 = kv(p)
+            dv = 'twitter/dave/media/tweets/dave/'
+            check('옮기기 — 새것은 이름만 바꿔 모을 곳으로 · 같은 것은 휴지통으로 · 받은 곳의 빈 폴더는 치움',
+                  meta3 == '끝' and (T2 / dv / '20261107_1200_d (7).jpg').read_bytes() == b'D1' * 33
+                  and (trash / '20261108_1200_e (8).jpg').read_bytes() == b'D2' * 22 and k3.get('trashed') == '1'
+                  and not (M / 'twitter').exists(), (meta3, k3, sorted(os.listdir(trash)) if trash.exists() else '휴지통 없음'))
+            # 6) 되돌리기
+            check('되돌리기 단추가 풀림', p.eval("document.getElementById('cons-undo-btn').disabled") is False)
+            p.eval('consolidateUndoNow()')
+            meta4, _ = wait_idle(p)
+            check('마지막 합치기 되돌리기 — 받은 곳 나무가 처음과 같다(이름 · 내용 · 시각) · 모을 곳엔 원래 것만',
+                  meta4 == '되돌림' and snapshot(M) == m_before and tree(T2) == [dv + '20261108_1200_e (8).jpg'], (meta4, tree(T2), sorted(snapshot(M))))
+            check('되돌린 뒤 같은 판은 다시 되돌리지 않음', p.eval("document.getElementById('cons-undo-btn').disabled") is True)
+
+            # 회귀 5 — 'start' 를 받으면 바로 '멈춘 마지막 합치기' 로 적는다. 'done' 이 runId 없이 와도(멈춤이 늦어 내림) 그대로
+            p.eval("_consRunning = true; _consCmd = 'run';"
+                   "consolidateEvent(JSON.stringify({ev:'start', runId:'20261211_000000_abcdef', cmd:'run', target:%s, mode:'copy'}));"
+                   % json.dumps(str(T)))
+            time.sleep(1.0)
+            saved = (cfg_now().get('consolidate') or {}).get('last') or {}
+            check("회귀 5 'start' 를 받자마자 runId · 멈춤으로 적고 설정에 저장", saved.get('runId') == '20261211_000000_abcdef' and saved.get('stopped') is True, saved)
+            p.eval("consolidateEvent(JSON.stringify({ev:'done', ok:false, cmd:'run', counts:{}, why:'멈췄습니다', stopped:true}))")
+            time.sleep(0.3)
+            check("회귀 5 runId 없는 끝(내림)에도 끊긴 판이 '마지막' · 이어 하기 단추가 풀림",
+                  p.eval('consConf.last.runId') == '20261211_000000_abcdef' and p.eval('consConf.last.stopped') is True
+                  and p.eval("document.getElementById('cons-resume-btn').disabled") is False)
+            # 마지막 합치기를 모르면 runId 없이 — 도우미가 모을 곳의 가장 새 '되돌리지 않은' 판(4 의 복사)을 되돌린다
+            p.eval("consConf.last = null; consolidateSetTarget(%s); consolidateSetMode('copy');" % json.dumps(str(T)))
+            time.sleep(0.3)
+            check('회귀 5 마지막 합치기를 몰라도 되돌리기 · 이어 하기 단추가 풀림(모을 곳만 있으면)',
+                  p.eval("document.getElementById('cons-undo-btn').disabled") is False and p.eval("document.getElementById('cons-resume-btn').disabled") is False)
+            p.eval('consolidateUndoNow()')
+            meta6, _ = wait_idle(p)
+            back = [x for x in tree(T) if not x.endswith('.hanishiki_consolidate.lock')]
+            check('회귀 5 runId 없이 되돌리기 — 4 의 복사가 되돌아가 모을 곳이 처음 그대로 · 받은 곳 그대로',
+                  meta6 == '되돌림' and back == t_orig and all(snapshot(R[x]) == before[x] for x in ('A', 'B', 'C'))
+                  and p.eval('consConf.last && consConf.last.runId') == run1 and p.eval('consConf.last.undone') is True,
+                  (meta6, sorted(set(back) ^ set(t_orig)), p.eval('consConf.last')))
+
+            # 7) 수집이 돌고 있으면 거절 — 진짜 수집 시작(계정 없음이라 곧 끝남) 바로 뒤에. 바쁨이 아니어도 받은 곳이 없어 아무것도 안 한다
+            (C.ISO / 'tmp' / 'cons_run').mkdir(parents=True, exist_ok=True)
+            p.eval("clearLog('consolidate');"
+                   "backend.startCollection(JSON.stringify({platform:'twitter', target:'nobody_demo', accounts:[], path:%s}));"
+                   "_consStart('run', {sources:[], target:%s, platforms:['twitter'], mode:'copy'})"
+                   % (json.dumps(str(C.ISO / 'tmp' / 'cons_run')), json.dumps(str(T2))))
+            meta5, _ = wait_idle(p, 30)
+            lt = log_text(p)
+            check('수집이 돌고 있으면 합치기를 거절(까닭: 수집 · twitter)', '수집이 돌고 있습니다(twitter' in lt and meta5 == '대기 중', (meta5, lt[-200:]))
+            time.sleep(3)   # 그 수집이 끝나기를
+            errs = C.page_errors(p)
+            check('화면 JS 오류 없음', not errs, errs[:2])
+    except Exception as e:  # noqa: BLE001 — 시험 도중의 어떤 실패도 판정 한 줄로
+        check('시험 진행 중 오류 없음', False, '%s: %s · 앱 살아 있음=%s' % (type(e).__name__, e, C.iso_alive()))
+    finally:
+        C.keep_log('consolidate_app.log')
+        C.iso_stop()
+    return check.summary()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

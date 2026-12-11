@@ -459,7 +459,10 @@ def root_state(path: str):
         if empty:
             res = (False, '%s — %s' % (NOT_ATTACHED, mp))
     if res[0] and not os.path.isdir(path):
-        res = (False, ('%s — %s' % (NOT_ATTACHED, path)) if mp else ('저장 경로가 없습니다 — %s (그 탭의 저장 경로를 확인하십시오)' % path))
+        # ★ 붙어 있는 외장 디스크(/Volumes/<이름> 이 마운트)에서 폴더만 없으면 '연결 안 됨' 이 아니라 '저장 경로가 없음' 이다
+        #   (끊긴 Mountain Duck · 클라우드 자리는 빈 폴더로 남아 아래 폴더가 사라진다 — 그쪽만 '연결 안 됨')
+        res = (False, ('%s — %s' % (NOT_ATTACHED, path)) if mp and kind != 'volume'
+               else ('저장 경로가 없습니다 — %s (그 탭의 저장 경로를 확인하십시오)' % path))
     _ROOT_STATE[path] = res
     return res
 
@@ -1029,6 +1032,34 @@ class Index:
         self.last_save = time.time()
 
 
+def numbered(name: str, k: int) -> str:
+    """같은 이름에 다른 내용이 있을 때의 k번째 이름 — 1 이면 그대로, 아니면 'name (k).ext'. 이름 하나 255바이트를 넘지 않게
+    확장자는 두고 앞부분을 줄인다. ★ 합치기(consolidate.py)도 이것을 불러 쓴다 — 두 기능의 '(2)' 이름이 같아야 한다."""
+    if k == 1:
+        return name
+    stem, dot, ext = name.rpartition('.')
+    if not dot or not stem:
+        stem, ext = name, ''
+    tail = ' (%d)%s' % (k, ('.' + ext) if ext else '')
+    return _trim_bytes(stem, NAME_MAX - len(tail.encode('utf-8'))) + tail
+
+
+def try_flock(f) -> str:
+    """flock(배타 · 기다리지 않음) — '' 잡음 · 'busy' 다른 쪽이 잡고 있음 · 'nolock' 이 디스크는 잠금을 지원하지 않음 ·
+    'readonly' 쓸 수 없음 · 그 밖은 까닭 글. ★ 정리하기 · 합치기가 같은 규칙으로 판정한다(아래 run_rule 의 머리말)."""
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return ''
+    except OSError as ex:
+        if ex.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            return 'busy'
+        if ex.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK):
+            return 'nolock'
+        if _cant_write(ex):
+            return 'readonly'
+        return str(ex.strerror or ex)
+
+
 def place(idx: Index, path: str, st, month_dir: str, counter: list) -> tuple:
     """원본 → 정리 폴더. 둔 바이트의 지문으로 중복을 판정한다. ('copied' | 'dup', 'clone' | 'copy' | '')."""
     counter[0] += 1
@@ -1040,14 +1071,9 @@ def place(idx: Index, path: str, st, month_dir: str, counter: list) -> tuple:
             os.unlink(tmp)
             return 'dup', h, ''
         name = safe_name(os.path.basename(path))
-        stem, dot, ext = name.rpartition('.')
-        if not dot:
-            stem, ext = name, ''
         k = 1
         while True:
-            cand = name if k == 1 else '%s (%d)%s' % (_trim_bytes(stem, NAME_MAX - len((' (%d).%s' % (k, ext)).encode('utf-8'))),
-                                                      k, ('.' + ext) if ext else '')
-            dst = os.path.join(month_dir, cand)
+            dst = os.path.join(month_dir, numbered(name, k))
             if publish(tmp, dst):
                 idx.add(os.path.relpath(dst, idx.folder), h)
                 return 'copied', h, how
@@ -1304,20 +1330,18 @@ def run_rule(i: int, rule: dict, captures: bool, dry: bool) -> dict:
             return fail('%s(읽기 전용 디스크 · 권한 없음) — %s' % (CANT_WRITE, ex.strerror or ex))
         raise
     try:
-        try:
-            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as ex:
-            # ★ 잠금이 '이미 잡혀 있음' 일 때만 다른 정리가 쓰는 것이다. 잠금을 못 거는 파일 시스템(exFAT · 일부 SMB/NAS — ENOTSUP ·
-            #   ENOLCK)까지 그렇게 알려 그 디스크에는 영영 정리가 안 됐다(검토 ORG-4). 그런 곳은 알리고 잠금 없이 한다 — 앱은 정리를
-            #   한 번에 하나만 돌린다(organizeRun 의 busy).
-            if ex.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
-                return fail('다른 정리가 같은 폴더를 쓰고 있습니다 — 건너뜁니다', 'warning')
-            if ex.errno in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK):
-                log('규칙 %d (%s): 이 디스크는 잠금을 지원하지 않아 잠금 없이 정리합니다(같은 폴더에 다른 정리를 함께 돌리지 마십시오)' % (i + 1, label), 'warning')
-            elif _cant_write(ex):
-                return fail('%s(읽기 전용 디스크 · 권한 없음) — %s' % (CANT_WRITE, folder))
-            else:
-                return fail('정리 폴더를 잠그지 못했습니다 — %s' % (ex.strerror or ex))
+        # ★ 잠금이 '이미 잡혀 있음' 일 때만 다른 정리가 쓰는 것이다. 잠금을 못 거는 파일 시스템(exFAT · 일부 SMB/NAS — ENOTSUP ·
+        #   ENOLCK)까지 그렇게 알려 그 디스크에는 영영 정리가 안 됐다(검토 ORG-4). 그런 곳은 알리고 잠금 없이 한다 — 앱은 정리를
+        #   한 번에 하나만 돌린다(organizeRun 의 busy).
+        lk = try_flock(lockf)
+        if lk == 'busy':
+            return fail('다른 정리가 같은 폴더를 쓰고 있습니다 — 건너뜁니다', 'warning')
+        if lk == 'nolock':
+            log('규칙 %d (%s): 이 디스크는 잠금을 지원하지 않아 잠금 없이 정리합니다(같은 폴더에 다른 정리를 함께 돌리지 마십시오)' % (i + 1, label), 'warning')
+        elif lk == 'readonly':
+            return fail('%s(읽기 전용 디스크 · 권한 없음) — %s' % (CANT_WRITE, folder))
+        elif lk:
+            return fail('정리 폴더를 잠그지 못했습니다 — %s' % lk)
         idx = Index(folder)
         idx.seen = set()
         me = owner_key(rule)

@@ -135,6 +135,16 @@ public slots:
     void organizeRun(const QString &rulesJson);
     void organizeStop();
     void organizeBrowse(const QString &fieldId);   // 폴더를 골라 화면의 그 칸에(setOrganizeField)
+    // 합치기 — 여러 곳에 나눠 받은 저장 폴더를 한 곳으로(tools/consolidate.py, 수집기 모양 그대로). 사용자 2026-12-10.
+    //   json = {sources:[{path,label}], target, platforms:[…], mode:'copy'|'move', runId?}. 진행은 화면 consolidateEvent(줄 JSON)로.
+    void consolidatePlan(const QString &json);     // 미리 보기 — 아무것도 바꾸지 않는다
+    void consolidateRun(const QString &json);
+    void consolidateResume(const QString &json);   // 끊긴 판을 기록(.hanishiki_consolidate/<runId>.jsonl)에서 이어 끝낸다
+    void consolidateUndo(const QString &json);     // 마지막 합치기 되돌리기
+    void consolidateStop();
+    void consolidateBrowse(const QString &fieldId);   // 폴더를 골라 화면의 그 칸에(setConsolidateField)
+    // 앱이 아는 저장 뿌리들(+ 화면이 함께 재 달라는 곳 extraJson=[{path,label,tab}]) → 화면 onConsolidateRoots(json)
+    void consolidateSuggestRoots(const QString &extraJson);
     // 대상 목록 '팔로잉에서 가져오기' — 한 사람의 팔로잉(아이디 · 이름)만 모아 화면 onFollowList(json)로.
     //   configJson = 그 탭의 수집 설정(buildBatchConfig) + target(누구의) + max. 받는 파일은 없다.
     void listFollowing(const QString &configJson);
@@ -344,9 +354,14 @@ public:   // ↓ 슬롯도 Q_INVOKABLE 도 아니다 — QWebChannel 은 이것�
     //   그리고 손으로 시작한 백업(지금 백업 · rclone · 원격, holdAwakeForBackup).
     //   이것이 도는 동안 MainWindow::releaseAwake 는 맥을 놓지 않는다(화면은 놓는다).
     bool isAfterWorkRunning() const {
-        return m_organizeRunning.load() || m_backupBusy.load() > 0 || m_manualBackupBusy.load() > 0;
+        return m_organizeRunning.load() || m_consolidateRunning.load() || m_backupBusy.load() > 0 || m_manualBackupBusy.load() > 0;
     }
+    // ★ 합치기가 이 플랫폼의 폴더를 옮기는 중인가 — 그동안 그 플랫폼의 수집 · 内閣会 차례 · 자동 정리를 막는다.
+    //   수집기는 '경로에 파일이 있나' 와 엑셀로 받은 것을 가리는데, 옮기는 도중에 받으면 같은 장부를 두 쪽이 고쳐 쓴다.
+    //   platform 은 'twitter#2' · 'x' · 'bsky' 도 받는다. 미리 보기(plan)는 아무것도 바꾸지 않으므로 막지 않는다.
+    bool consolidateBlocks(const QString &platform) const;
 private:
+    void consolidateStart(const QString &cmd, const QString &json);
     // 손으로 시작한 백업 스레드가 끝날 때까지 맥을 붙든다 — t->start() 바로 앞에서 메인 스레드가 부른다.
     void holdAwakeForBackup(QThread *t);
 
@@ -756,6 +771,12 @@ public:
     std::atomic<bool> m_organizeRunning{false};   // 정리하기는 한 번에 하나
     std::atomic<bool> m_organizeStop{false};
     QPointer<QThread> m_organizeThread;            // 끌 때 기다린다(aboutToQuit)
+    std::atomic<bool> m_consolidateRunning{false};   // 합치기도 한 번에 하나(미리 보기 포함 — 같은 도우미)
+    std::atomic<bool> m_consolidateStop{false};
+    QPointer<QThread> m_consolidateThread;            // 끌 때 기다린다(aboutToQuit)
+    mutable QMutex m_consolidateMutex;
+    QSet<QString> m_consolidatePlatforms;             // 지금 옮기는 플랫폼(미리 보기면 비어 있다)
+    QSet<QString> m_consolidateNoted;                 // 内閣会 차례를 미룬다고 이미 적은 플랫폼(15초마다 같은 줄을 쌓지 않게)
     std::atomic<bool> m_followListRunning{false};
     std::atomic<bool> m_followListRun{false};
     std::atomic<qint64> m_followListPid{0};       // 가져오기가 띄운 트위터 도우미 — 그만 · 끄기가 바로 끊는다

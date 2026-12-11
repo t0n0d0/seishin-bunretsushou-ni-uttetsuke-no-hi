@@ -152,6 +152,7 @@
         .nav-icon.asked { background: #7c3aed; }
         .nav-icon.crawl { background: #059669; }
         .nav-icon.organize { background: #0f766e; }
+        .nav-icon.consolidate { background: var(--accent); }
         /* 정리하기 — 규칙 카드 */
         .org-rule { border: 1px solid var(--border-light); border-radius: var(--radius); padding: 10px 12px; margin-bottom: 10px; background: var(--bg-secondary); }
         .org-row3 { display: grid; grid-template-columns: 130px 1fr 1fr; gap: 8px; }
@@ -197,6 +198,27 @@
         .org-acc-more .btn-row { margin-top: 6px; }
         .org-more { padding: 8px; text-align: center; }
         @media (max-width: 560px) { .org-acc-st { display: none; } .org-acc-more { padding-left: 10px; } }
+        /* 합치기 — 색은 토큰만(두 테마 대비는 graft 층이 맞춘다) */
+        .cons-list { border: 1px solid var(--border-light); border-radius: var(--radius); max-height: 40vh; overflow: auto; margin-bottom: 8px; }
+        .cons-src { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--border-light); font-size: 12.5px; min-width: 0; }
+        .cons-src:last-child { border-bottom: 0; }
+        .cons-src-main { flex: 1 1 auto; min-width: 0; }
+        .cons-src-label { color: var(--text-secondary); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .cons-src-path { word-break: break-all; }
+        .cons-src-st { flex: none; font-size: 11px; color: var(--text-tertiary); text-align: right; white-space: nowrap; }
+        .cons-src-st.cons-bad, .cons-warn, .cons-plan .cons-bad { color: var(--red); }
+        .cons-src-off .cons-src-main { opacity: .55; }
+        .cons-warn { font-size: 12px; line-height: 1.6; margin: 4px 0; word-break: break-all; }
+        .cons-note { font-size: 12px; line-height: 1.6; margin: 4px 0; color: var(--text-secondary); word-break: break-all; }
+        .cons-sum { font-size: 12.5px; color: var(--text-secondary); margin: 6px 0; line-height: 1.7; }
+        .cons-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+        .cons-table th, .cons-table td { padding: 3px 6px; border-bottom: 1px solid var(--border-light); text-align: right; white-space: nowrap; }
+        .cons-table th:first-child, .cons-table td:first-child { text-align: left; white-space: normal; word-break: break-all; }
+        .cons-table th { color: var(--text-tertiary); font-weight: 500; }
+        .cons-table tr.cons-plat td { font-weight: 600; background: var(--bg-secondary); }
+        .cons-tablewrap { max-height: 50vh; overflow: auto; border: 1px solid var(--border-light); border-radius: var(--radius); }
+        .cons-after { margin-top: 10px; font-size: 12.5px; color: var(--text-secondary); }
+        .cons-eta { font-size: 11.5px; color: var(--text-tertiary); margin-top: 4px; }
         /* Nav queue badge — shows queued target count per tab */
         .nav-badge {
             margin-left: auto; min-width: 16px; height: 15px; padding: 0 5px;
@@ -1141,6 +1163,10 @@
                 <!-- 정리하기 — 받은 파일을 대상마다 정한 곳으로 따로 모은다(사용자 2026-10-09). 원본은 그대로. -->
                 <div class="nav-item" onclick="switchTab('organize')">
                     <div class="nav-icon organize">整</div> 정리하기
+                </div>
+                <!-- 합치기 — 여러 곳에 나눠 받은 저장 폴더를 한 곳으로(사용자 2026-12-10). 수집기 모양 그대로, 장부는 줄을 합친다. -->
+                <div class="nav-item" onclick="switchTab('consolidate')">
+                    <div class="nav-icon consolidate">合</div> 합치기
                 </div>
                 <div class="nav-item" onclick="switchTab('naikakukai')">
                     <div class="nav-icon" style="background:#7c3aed">内</div> 内閣会
@@ -2790,6 +2816,105 @@
                         <div class="section fx-log" style="margin-top:16px;">
                             <div class="section-label">로그</div>
                             <div class="log-box" id="organize-log"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- ━━ 합치기 ━━ -->
+                <div class="tab-content fx" id="tab-consolidate">
+                    <!-- ★ 사용자(2026-12-10): "제가 습관적으로 다운받을때 여러곳에다가 나눠서 받는데 그거 통합하는거".
+                         <받은 곳>/<플랫폼>/… 을 <모을 곳>/<플랫폼>/… 로 모양 그대로 모은다(정리하기의 '따로 모은 보기' 와 다르다).
+                         덮지 않음 · 장부 합치기 · 확인 뒤 휴지통 · 되돌리기는 tools/consolidate.py 가 한다. -->
+                    <div class="fx-board" data-fx="consolidate">
+                        <div class="fx-frame">
+                            <div class="fx-title">받은 곳들</div>
+                            <div class="fx-body">
+                                <div class="section">
+                                    <div class="section-label">개요</div>
+                                    <div class="org-intro">
+                                        여러 곳에 나눠 받은 저장 폴더를 <b>모을 곳 하나</b>로 합칩니다. 수집기가 만든 모양(<code>&lt;플랫폼&gt;/&lt;계정&gt;/…</code>)은 그대로 두므로 다음 수집이 이어 받습니다.
+                                        같은 내용은 한 번만, 이름만 같고 내용이 다르면 <b>덮지 않고</b> <code>이름 (2)</code> 로 둡니다. 엑셀 장부는 줄을 합칩니다(붙이기 전에 원래 장부를 떠 둡니다).
+                                    </div>
+                                </div>
+                                <div class="section">
+                                    <div class="section-label">받은 곳 (켠 곳만 모읍니다)</div>
+                                    <div class="cons-list" id="cons-sources"></div>
+                                    <div class="btn-row">
+                                        <button class="btn btn-secondary btn-sm" id="cons-add-btn" onclick="consolidateBrowseField('cons-add')">찾아보기</button>
+                                        <button class="btn btn-secondary btn-sm" id="cons-suggest-btn" onclick="consolidateLoadSuggest()">앱이 아는 곳 불러오기</button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="fx-frame">
+                            <div class="fx-title">모을 곳</div>
+                            <div class="fx-body">
+                                <div class="section">
+                                    <div class="section-label">모을 곳 (없으면 하나 만듦)</div>
+                                    <div class="input-row"><input class="input" id="cons-target" placeholder="예: /Volumes/外付け/Downloads" onchange="consolidateSetTarget(this.value)"><button class="btn btn-secondary btn-sm" id="cons-target-btn" onclick="consolidateBrowseField('cons-target')">찾아보기</button></div>
+                                    <div class="org-preview" id="cons-target-info"></div>
+                                </div>
+                                <div class="section">
+                                    <div class="section-label">합칠 플랫폼</div>
+                                    <div class="option-row" id="cons-plats"></div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="fx-frame">
+                            <div class="fx-title">방식</div>
+                            <div class="fx-body">
+                                <div class="section">
+                                    <div class="option-row">
+                                        <label class="option-item"><input type="radio" name="cons-mode" id="cons-mode-copy" value="copy" checked onchange="consolidateSetMode('copy')"> 복사 (받은 곳은 그대로)</label>
+                                        <label class="option-item"><input type="radio" name="cons-mode" id="cons-mode-move" value="move" onchange="consolidateSetMode('move')"> 옮기기</label>
+                                    </div>
+                                    <div class="org-help" id="cons-mode-help">받은 곳의 파일은 건드리지 않습니다. 같은 디스크면 자리를 거의 먹지 않는 복제로 둡니다.</div>
+                                    <div class="cons-warn" id="cons-mode-warn" hidden>옮기기 — 모을 곳에 둔 파일의 내용(SHA-256)이 받은 곳과 같은지 확인한 <b>뒤에만</b> 받은 곳의 파일을 그 디스크의 <b>휴지통</b>으로 보냅니다(바로 지우지 않습니다). 빈 폴더는 마지막에 치웁니다. '마지막 합치기 되돌리기' 로 제자리로 돌릴 수 있습니다.</div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="fx-frame">
+                            <div class="fx-title">미리 보기</div>
+                            <div class="fx-body">
+                                <div class="section">
+                                    <div class="btn-row">
+                                        <button class="btn btn-secondary" id="cons-plan-btn" onclick="consolidatePlanNow()">미리 보기</button>
+                                    </div>
+                                    <div class="cons-plan" id="cons-plan"><div class="org-empty">미리 보기를 누르면 플랫폼 · 계정마다 무엇을 할지 보여 드립니다. 아무것도 바꾸지 않습니다.</div></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="fx-run">
+                        <div class="btn-row">
+                            <button class="btn btn-primary" id="cons-start-btn" onclick="consolidateRunNow()" disabled title="먼저 미리 보기를 누르십시오">합치기 시작</button>
+                            <button class="btn btn-secondary" id="cons-stop-btn" onclick="consolidateStopRun()" disabled>중지</button>
+                            <button class="btn btn-secondary" id="cons-resume-btn" onclick="consolidateResumeNow()" disabled title="멈춘 합치기를 이어서 끝냅니다">이어 하기</button>
+                            <button class="btn btn-secondary" id="cons-undo-btn" onclick="consolidateUndoNow()" disabled>마지막 합치기 되돌리기</button>
+                        </div>
+                        <div class="progress-bar" style="margin-top:12px;"><div class="progress-fill" id="cons-progress-fill" style="width:0%"></div></div>
+                        <div class="cons-eta" id="cons-eta"></div>
+                        <div class="data-panel" style="margin-top:12px;">
+                            <div class="data-panel-header">
+                                <span>합치기 요약</span>
+                                <span class="data-panel-meta" id="cons-meta">대기 중</span>
+                            </div>
+                            <div class="data-panel-body">
+                                <div class="data-kv"><div class="data-kv-label">새로 둔 파일</div><div class="data-kv-value" id="cons-kv-placed">0</div></div>
+                                <div class="data-kv"><div class="data-kv-label">같아서 건너뜀</div><div class="data-kv-value" id="cons-kv-same">0</div></div>
+                                <div class="data-kv"><div class="data-kv-label">이름 겹침 → (2)</div><div class="data-kv-value" id="cons-kv-conflict">0</div></div>
+                                <div class="data-kv"><div class="data-kv-label">합친 장부 (줄)</div><div class="data-kv-value" id="cons-kv-merged">0</div></div>
+                                <div class="data-kv"><div class="data-kv-label">휴지통으로</div><div class="data-kv-value" id="cons-kv-trashed">0</div></div>
+                                <div class="data-kv"><div class="data-kv-label">문제</div><div class="data-kv-value" id="cons-kv-errors">0</div></div>
+                            </div>
+                        </div>
+                        <div class="cons-after" id="cons-after" hidden>
+                            합쳤습니다. 앞으로 모을 곳에 받으려면 —
+                            <button class="btn btn-secondary btn-sm" id="cons-repath-btn" onclick="consolidateRepath()">각 탭의 저장 경로를 모을 곳으로 바꾸기</button>
+                        </div>
+                        <div class="section fx-log" style="margin-top:16px;">
+                            <div class="section-label">로그</div>
+                            <div class="log-box" id="consolidate-log"></div>
                         </div>
                     </div>
                 </div>
@@ -5179,11 +5304,12 @@
             document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
             const tabEl = document.getElementById('tab-' + tab);
             if (tabEl) tabEl.classList.add('active');
-            const names = {dashboard:'현황 대시보드',twitter:'Twitter',bluesky:'Bluesky',youtube:'YouTube',niconico:'ニコニコ',discord:'Discord',instagram:'Instagram',pixiv:'Pixiv',fanbox:'Pixiv Fanbox',tumblr:'Tumblr',spinspin:'SpinSpin',asked:'Asked',trad:'trad',organize:'정리하기',naikakukai:'内閣会',crawl:'経済産業省',settings:'설정',proxy:'프록시 (VPN)'};
+            const names = {dashboard:'현황 대시보드',twitter:'Twitter',bluesky:'Bluesky',youtube:'YouTube',niconico:'ニコニコ',discord:'Discord',instagram:'Instagram',pixiv:'Pixiv',fanbox:'Pixiv Fanbox',tumblr:'Tumblr',spinspin:'SpinSpin',asked:'Asked',trad:'trad',organize:'정리하기',consolidate:'합치기',naikakukai:'内閣会',crawl:'経済産業省',settings:'설정',proxy:'프록시 (VPN)'};
             document.getElementById('toolbar-title').textContent = names[tab] || tab;
             // Load system info when switching to settings
             if (tab === 'settings') { loadSystemInfo(); updateSettingsDiskPath(); if (backend && backend.getLlmStatus) backend.getLlmStatus(); if (window.loadScriptState) loadScriptState(); if (window.archiveRefresh) archiveRefresh(); if (backend && backend.getAiConfig) backend.getAiConfig(); if (backend && backend.getApiOverrides) backend.getApiOverrides(); if (backend && backend.getAppInfo) backend.getAppInfo(); }
             if (tab === 'proxy' && window.loadProxyProfiles) loadProxyProfiles();
+            if (tab === 'consolidate' && window.consolidateOnOpen) consolidateOnOpen();
             if (tab === 'organize' && window.renderOrganizeRules) { renderOrganizeRules(); renderOrganizeAccounts(); _orgFillFrame(); }   // 저장 경로가 복원된 뒤의 값으로 '자동' 안내   // 프록시 탭 — 목록을 새로 받는다
             if (tab === 'dashboard' && window.renderDashboard) renderDashboard();   // 캡처 콘솔 홈
             // 해당 플랫폼의 저장된 stats 복원
@@ -5370,6 +5496,7 @@
                     if (typeof config.organizeAuto === 'boolean') { const c = document.getElementById('organize-auto'); if (c) c.checked = config.organizeAuto; }
                     if (typeof config.organizeCaptures === 'boolean') { const c = document.getElementById('organize-captures'); if (c) c.checked = config.organizeCaptures; }
                 } catch (e) { try { console.warn('[정리하기] 규칙 복원 실패', e); } catch (_) {} }
+                try { consolidateRestore(config); } catch (e) { try { console.warn('[합치기] 설정 복원 실패', e); } catch (_) {} }   // 합치기 화면 상태(받은 곳들 · 모을 곳 …)
                 // ★ 내각회 감시 목록 + interval 복원
                 if (Array.isArray(config.naikakukaiWatches)) {
                     naikakukaiWatches = config.naikakukaiWatches;
@@ -7450,7 +7577,7 @@
             if (ev.ev === 'log') {
                 appendLog(_orgEsc(ev.msg), ev.level || 'info', 'organize');
             } else if (ev.ev === 'busy') {
-                appendLog('정리가 이미 돌고 있습니다 — 끝난 뒤 다시 하십시오', 'warning', 'organize');
+                appendLog(_orgEsc(ev.why || '정리가 이미 돌고 있습니다 — 끝난 뒤 다시 하십시오'), 'warning', 'organize');
                 _orgSetRunning(false);
                 document.getElementById('organize-meta').textContent = '대기 중';
             } else if (ev.ev === 'resolved') {
@@ -7496,6 +7623,434 @@
                 if (!ev.stopped && _orgPending.size) setTimeout(_orgNextPending, 300);
             }
         };
+
+        // ── 합치기 — 여러 곳에 나눠 받은 저장 폴더를 한 곳으로(tools/consolidate.py). 사용자 2026-12-10 ──
+        //   설정 파일의 consolidate — sources: [{path, label, on}] · target · platforms · mode('copy'|'move') ·
+        //   last: 마지막 합치기 {runId, target, mode, at, stopped, undone}(이어 하기 · 되돌리기가 그 판을 집는다).
+        // ★ '합치기 시작' 은 지금 칸과 같은 미리 보기가 통과했을 때만 눌린다 — 미리 본 것과 다른 일을 하지 않게.
+        //   받은 곳 · 모을 곳 · 플랫폼 · 방식을 바꾸면 미리 보기가 낡아 단추가 다시 잠긴다.
+        const CONS_PLATFORMS = ORG_PLATFORMS.filter(p => p[0] !== 'misskey').map(p => [p[0], p[1]]);
+        const CONS_TAB_PATHS = [['twitter-path', 'Twitter 탭'], ['bsky-path', 'Bluesky 탭'], ['youtube-path', 'YouTube 탭'],
+            ['niconico-path', 'ニコニコ 탭'], ['discord-path', 'Discord 탭'], ['instagram-path', 'Instagram 탭'], ['pixiv-path', 'Pixiv 탭'],
+            ['fanbox-path', 'Fanbox 탭'], ['tumblr-path', 'Tumblr 탭'], ['spinspin-path', 'SpinSpin 탭'], ['asked-path', 'Asked 탭'],
+            ['naikakukai-path', '内閣会 기본 경로']];
+        function _consBlank() { return { sources: [], target: '', platforms: CONS_PLATFORMS.map(p => p[0]), mode: 'copy', last: null }; }
+        let consConf = _consBlank();
+        let _consRunning = false, _consCmd = '', _consPlan = null, _consPlanKey = '', _consWantAdd = false;
+        let _consProg = null;          // {t0, b0} — 남은 시간(ETA)을 재는 기준
+        let _consPrevLast;             // 'start' 를 받기 전의 마지막 합치기 — 한 일이 없는 판(empty)이면 되돌린다
+        const CONS_NO_PLAT = '플랫폼을 하나 이상 고르십시오';   // 체크를 모두 끄면 '모든 플랫폼' 이 아니라 '없음'(검토 2026-12-11)
+        const _consInfo = {};          // 경로 → {present, exists, free}(백엔드가 잰 것)
+        let _consTargets = [];         // 모을 곳 후보(많이 쓰는 탭 저장 경로부터)
+        function _consNorm(p) { p = String(p || '').trim(); while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1); return p; }
+        function _consSame(a, b) { return _consNorm(a).normalize('NFC').toLowerCase() === _consNorm(b).normalize('NFC').toLowerCase(); }   // APFS 는 대소문자 · 정규화를 가리지 않는다
+        function _consGB(n) { n = Number(n) || 0; return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B'; }
+        function consolidateSave() {
+            if (!backend || !backend.saveConfig) return;
+            backend.saveConfig(JSON.stringify({ consolidate: consConf }));
+        }
+        window.consolidateRestore = function(config) {
+            const o = config && config.consolidate && typeof config.consolidate === 'object' && !Array.isArray(config.consolidate) ? config.consolidate : {};
+            consConf = Object.assign(_consBlank(), o);
+            consConf.sources = (Array.isArray(consConf.sources) ? consConf.sources : []).filter(s => s && typeof s === 'object' && String(s.path || '').trim())
+                .map(s => ({ path: _consNorm(s.path), label: String(s.label || ''), on: s.on !== false }));
+            if (!Array.isArray(consConf.platforms)) consConf.platforms = CONS_PLATFORMS.map(p => p[0]);
+            consConf.mode = consConf.mode === 'move' ? 'move' : 'copy';
+            if (!consConf.last || typeof consConf.last !== 'object') consConf.last = null;
+            _consRender();
+        };
+        // 미리 보기 · 합치기에 넘길 것 — 모을 곳과 같은 받은 곳은 뺀다(겹침으로 막히지 않게. 그 자리의 것은 이미 모을 곳에 있다)
+        function _consRequest() {
+            const target = _consNorm(consConf.target);
+            const sources = consConf.sources.filter(s => s.on && !_consSame(s.path, target)).map(s => ({ path: s.path, label: s.label || s.path }));
+            return { sources: sources, target: target, platforms: consConf.platforms.slice(), mode: consConf.mode };
+        }
+        function _consKey(req) { return JSON.stringify(req || _consRequest()); }
+        function _consStale() {   // 칸이 바뀌었다 — 미리 보기를 낡은 것으로
+            if (_consPlan && _consPlanKey !== _consKey()) { _consPlan = null; _consRenderPlan(); }
+            _consButtons();
+        }
+        function _consButtons() {
+            const req = _consRequest();
+            const noPlat = !req.platforms.length;
+            const ready = !noPlat && !!_consPlan && _consPlan.ok && _consPlanKey === _consKey(req) && req.sources.length > 0;
+            const b = document.getElementById('cons-start-btn');
+            if (b) {
+                b.disabled = _consRunning || !ready;
+                b.title = ready ? '' : noPlat ? CONS_NO_PLAT : (_consPlan && !_consPlan.ok ? '미리 보기에서 막힌 까닭을 먼저 푸십시오' : '먼저 미리 보기를 누르십시오');
+            }
+            const set = (id, v) => { const e = document.getElementById(id); if (e) e.disabled = v; };
+            set('cons-stop-btn', !_consRunning);
+            set('cons-plan-btn', _consRunning || noPlat);
+            const pb = document.getElementById('cons-plan-btn');
+            if (pb) pb.title = noPlat ? CONS_NO_PLAT : '';
+            set('cons-add-btn', _consRunning);
+            set('cons-suggest-btn', _consRunning);
+            set('cons-target-btn', _consRunning);
+            const last = consConf.last;
+            // 마지막 합치기를 모르면(설정이 없음 · 옛 판) 도우미에게 맡긴다 — runId 없이 보내면 가장 새 '끝나지 않은' · '되돌리지 않은' 기록을 고른다
+            const unknown = !(last && last.runId) && !!_consNorm(consConf.target);
+            set('cons-resume-btn', _consRunning || !(unknown || (last && last.runId && last.stopped && !last.undone)));
+            set('cons-undo-btn', _consRunning || !(unknown || (last && last.runId && !last.undone)));
+        }
+        function _consRender() {
+            const t = document.getElementById('cons-target');
+            if (t && document.activeElement !== t) t.value = consConf.target || '';
+            const mc = document.getElementById('cons-mode-copy'), mm = document.getElementById('cons-mode-move');
+            if (mc) mc.checked = consConf.mode !== 'move';
+            if (mm) mm.checked = consConf.mode === 'move';
+            const warn = document.getElementById('cons-mode-warn'), help = document.getElementById('cons-mode-help');
+            if (warn) warn.hidden = consConf.mode !== 'move';
+            if (help) help.hidden = consConf.mode === 'move';
+            _consRenderSources();
+            _consRenderTarget();
+            _consRenderPlats();
+            _consButtons();
+        }
+        function _consInfoText(p) {
+            const i = _consInfo[_consNorm(p)];
+            if (!i) return ['', ''];
+            if (!i.present) return ['연결 안 됨', 'cons-bad'];
+            if (!i.exists) return ['폴더 없음', 'cons-bad'];
+            return ['남은 ' + _consGB(i.free), ''];
+        }
+        function _consRenderSources() {
+            const el = document.getElementById('cons-sources');
+            if (!el) return;
+            if (!consConf.sources.length) {
+                el.innerHTML = '<div class="org-empty">받은 곳이 없습니다 — <b>찾아보기</b> 로 고르거나 <b>앱이 아는 곳 불러오기</b> 를 누르십시오.</div>';
+                return;
+            }
+            const dis = _consRunning ? ' disabled' : '';
+            el.innerHTML = consConf.sources.map((s, i) => {
+                const st = _consInfoText(s.path), isT = _consSame(s.path, consConf.target);
+                return '<div class="cons-src' + (s.on && !isT ? '' : ' cons-src-off') + '" data-path="' + _orgEsc(s.path) + '">'
+                    + '<input type="checkbox"' + (s.on ? ' checked' : '') + dis + ' onchange="consolidateToggleSource(' + i + ',this.checked)">'
+                    + '<div class="cons-src-main"><div class="cons-src-label">' + _orgEsc(s.label || '직접 고른 곳') + (isT ? ' · 모을 곳과 같아 뺍니다' : '') + '</div>'
+                    + '<div class="cons-src-path">' + _orgEsc(s.path) + '</div></div>'
+                    + '<span class="cons-src-st ' + st[1] + '">' + _orgEsc(st[0]) + '</span>'
+                    + '<button class="org-acc-x" title="목록에서 빼기(폴더는 그대로)"' + dis + ' onclick="consolidateRemoveSource(' + i + ')">✕</button></div>';
+            }).join('');
+        }
+        function _consRenderTarget() {
+            const el = document.getElementById('cons-target-info');
+            if (!el) return;
+            const t = _consNorm(consConf.target);
+            if (!t) {
+                const c = _consTargets[0];
+                el.innerHTML = c ? '후보: <a href="#" onclick="consolidateSetTarget(' + _orgEsc(JSON.stringify(c.path)) + ');return false">' + _orgEsc(c.path) + '</a> (' + _orgEsc(c.label) + ')'
+                                 : '모을 곳을 고르십시오 — 보통은 가장 많은 탭이 쓰는 저장 경로입니다';
+                el.className = 'org-preview';
+                return;
+            }
+            const st = _consInfoText(t);
+            el.textContent = st[0] ? st[0] : '';
+            el.className = 'org-preview' + (st[1] ? ' org-bad' : '');
+        }
+        function _consRenderPlats() {
+            const el = document.getElementById('cons-plats');
+            if (!el) return;
+            const on = new Set(consConf.platforms), dis = _consRunning ? ' disabled' : '';
+            el.innerHTML = CONS_PLATFORMS.map(p => '<label class="option-item"><input type="checkbox" data-plat="' + p[0] + '"' + (on.has(p[0]) ? ' checked' : '') + dis
+                + ' onchange="consolidateSetPlat(\'' + p[0] + '\',this.checked)"> ' + _orgEsc(p[1]) + '</label>').join('');
+        }
+        window.consolidateOnOpen = function() {
+            _consRender();
+            _consProbe(false);   // 붙어 있나 · 빈 공간을 새로 잰다(목록은 바꾸지 않는다)
+        };
+        // 백엔드에 잴 곳을 보낸다 — 지금 목록 · 모을 곳 · 화면의 각 탭 저장 경로(아직 저장되지 않은 값도)
+        function _consProbe(add) {
+            if (!backend || !backend.consolidateSuggestRoots) return;
+            _consWantAdd = !!add;
+            const extra = consConf.sources.map(s => ({ path: s.path, label: s.label || '직접 고른 곳' }));
+            if (consConf.target) extra.push({ path: consConf.target, label: '모을 곳' });
+            CONS_TAB_PATHS.forEach(kv => { const e = document.getElementById(kv[0]); if (e && e.value.trim()) extra.push({ path: e.value.trim(), label: kv[1], tab: true }); });
+            if (window._secondaryPath) extra.push({ path: String(window._secondaryPath), label: '보조 경로(설정)' });
+            backend.consolidateSuggestRoots(JSON.stringify(extra));
+        }
+        function consolidateLoadSuggest() { if (!_consRunning) _consProbe(true); }
+        window.onConsolidateRoots = function(raw) {
+            let r; try { r = JSON.parse(raw); } catch (e) { return; }
+            (r.roots || []).forEach(x => { _consInfo[_consNorm(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0 }; });
+            _consTargets = (r.targets || []).filter(x => x.exists);
+            if (_consWantAdd) {
+                _consWantAdd = false;
+                let added = 0;
+                // 모을 곳을 먼저 정한다 — 그 자리는 받은 곳 목록에 꺼서 넣는다(켜 두면 겹침으로 막힌다)
+                if (!consConf.target && _consTargets[0]) consConf.target = _consNorm(_consTargets[0].path);
+                (r.roots || []).forEach(x => {
+                    // 폴더가 없는 곳(한 번도 받지 않은 탭 경로)은 넣지 않는다. 빠진 디스크는 넣되 꺼 둔다(붙인 뒤 켜면 된다)
+                    if (!x.exists && x.present) return;
+                    const p = _consNorm(x.path);
+                    const have = consConf.sources.find(s => _consSame(s.path, p));
+                    if (have) { if (!have.label) have.label = x.label; return; }
+                    consConf.sources.push({ path: p, label: x.label || '', on: !!x.exists && !_consSame(p, consConf.target) });
+                    added++;
+                });
+                appendLog('앱이 아는 곳 ' + (r.roots || []).length + '곳을 살폈습니다 — 새로 넣은 곳 ' + added + '곳', 'info', 'consolidate');
+                consolidateSave();
+                _consStale();
+            }
+            _consRender();
+        };
+        function consolidateBrowseField(fieldId) { if (backend && backend.consolidateBrowse && !_consRunning) backend.consolidateBrowse(fieldId); }
+        window.setConsolidateField = function(fieldId, folder) {
+            if (fieldId === 'cons-add') { consolidateAddSource(folder); return; }
+            const el = document.getElementById(fieldId);
+            if (!el) return;
+            el.value = folder;
+            el.dispatchEvent(new Event('change'));
+        };
+        function consolidateAddSource(path, label) {
+            const p = _consNorm(path);
+            if (!p || _consRunning) return;
+            if (consConf.sources.some(s => _consSame(s.path, p))) { appendLog('이미 목록에 있는 곳입니다 — ' + _orgEsc(p), 'info', 'consolidate'); return; }
+            consConf.sources.push({ path: p, label: String(label || ''), on: true });
+            consolidateSave(); _consStale(); _consRender(); _consProbe(false);
+        }
+        function consolidateRemoveSource(i) {
+            if (_consRunning || !consConf.sources[i]) return;
+            consConf.sources.splice(i, 1);
+            consolidateSave(); _consStale(); _consRender();
+        }
+        function consolidateToggleSource(i, on) {
+            if (_consRunning || !consConf.sources[i]) return;
+            consConf.sources[i].on = !!on;
+            consolidateSave(); _consStale(); _consRender();
+        }
+        function consolidateSetTarget(v) {
+            if (_consRunning) { _consRender(); return; }
+            consConf.target = _consNorm(v);
+            consolidateSave(); _consStale(); _consRender(); _consProbe(false);
+        }
+        function consolidateSetPlat(plat, on) {
+            if (_consRunning) return;
+            const s = new Set(consConf.platforms);
+            if (on) s.add(plat); else s.delete(plat);
+            consConf.platforms = CONS_PLATFORMS.map(p => p[0]).filter(p => s.has(p));
+            if (!consConf.platforms.length) appendLog(CONS_NO_PLAT + ' — 하나도 고르지 않으면 미리 보기 · 합치기를 하지 않습니다', 'warning', 'consolidate');
+            consolidateSave(); _consStale();
+        }
+        function consolidateSetMode(m) {
+            if (_consRunning) { _consRender(); return; }
+            consConf.mode = m === 'move' ? 'move' : 'copy';
+            consolidateSave(); _consStale(); _consRender();
+        }
+        function _consSetRunning(on, cmd) {
+            _consRunning = on;
+            _consCmd = on ? cmd : '';
+            _consRender();
+        }
+        function _consStart(cmd, req) {
+            if (_consRunning) { appendLog('합치기가 이미 돌고 있습니다 — 끝난 뒤 다시 하십시오', 'warning', 'consolidate'); return false; }
+            const fn = { plan: 'consolidatePlan', run: 'consolidateRun', resume: 'consolidateResume', undo: 'consolidateUndo' }[cmd];
+            if (!backend || !backend[fn]) return false;
+            _consSetRunning(true, cmd);
+            _consProg = null;
+            document.getElementById('cons-meta').textContent = { plan: '살피는 중', run: '합치는 중', resume: '이어 하는 중', undo: '되돌리는 중' }[cmd];
+            if (cmd !== 'plan') {
+                document.getElementById('cons-progress-fill').style.width = '0%';
+                document.getElementById('cons-eta').textContent = '';
+                document.getElementById('cons-after').hidden = true;
+                ['placed', 'same', 'conflict', 'merged', 'trashed', 'errors'].forEach(k => { const e = document.getElementById('cons-kv-' + k); if (e) e.textContent = '0'; });
+            }
+            backend[fn](JSON.stringify(req));
+            return true;
+        }
+        function consolidatePlanNow() {
+            const req = _consRequest();
+            if (!req.target) { appendLog('모을 곳을 먼저 고르십시오', 'warning', 'consolidate'); return; }
+            if (!req.sources.length) { appendLog('켠 받은 곳이 없습니다(모을 곳과 같은 곳은 뺍니다)', 'warning', 'consolidate'); return; }
+            if (!req.platforms.length) { appendLog(CONS_NO_PLAT, 'warning', 'consolidate'); _consButtons(); return; }
+            _consPlan = null;
+            _consPlanKey = _consKey(req);
+            _consRenderPlan('살피는 중…');
+            _consStart('plan', req);
+        }
+        function consolidateRunNow() {
+            const req = _consRequest();
+            if (!req.platforms.length) { appendLog(CONS_NO_PLAT, 'warning', 'consolidate'); _consButtons(); return; }
+            if (!_consPlan || !_consPlan.ok || _consPlanKey !== _consKey(req)) { appendLog('먼저 미리 보기를 누르십시오 — 미리 본 뒤 칸이 바뀌었습니다', 'warning', 'consolidate'); _consButtons(); return; }
+            if (req.mode === 'move' && !confirm('옮기기 — 확인을 마친 받은 곳의 파일은 그 디스크의 휴지통으로 갑니다. 시작할까요?')) return;
+            appendLog('합치기 시작 — 받은 곳 ' + req.sources.length + '곳 → ' + _orgEsc(req.target) + ' (' + (req.mode === 'move' ? '옮기기' : '복사') + ')', 'info', 'consolidate');
+            _consStart('run', req);
+        }
+        // ★ 이어 하기 · 되돌리기 — 마지막 합치기의 runId 를 알면 그 판을, 모르면 runId 없이(도우미가 모을 곳의 가장 새 '끝나지 않은' ·
+        //   '되돌리지 않은' 기록을 고른다). 플랫폼 칸은 보내지 않는다(기록이 정한다)
+        function _consLastReq() {
+            const last = consConf.last;
+            const known = !!(last && last.runId);
+            const req = { target: _consNorm((known && last.target) || consConf.target), sources: [] };
+            if (known) req.runId = last.runId;
+            return [req, known ? last : null];
+        }
+        function consolidateResumeNow() {
+            const [req] = _consLastReq();
+            if (!req.target) return;
+            _consStart('resume', req);
+        }
+        function consolidateUndoNow() {
+            const [req, last] = _consLastReq();
+            if (!req.target) return;
+            const what = last ? '마지막 합치기(' + (last.mode === 'move' ? '옮기기' : '복사') + ')' : '모을 곳의 가장 최근 합치기';
+            if (!confirm(what + '를 되돌릴까요? 합친 뒤 바뀐 파일 · 받은 곳에 원본이 없는 사본은 건드리지 않고 알려 드립니다.')) return;
+            _consStart('undo', req);
+        }
+        function consolidateStopRun() { if (backend && backend.consolidateStop) backend.consolidateStop(); }
+        // 합친 뒤 — 앞으로 모을 곳에 받도록 각 탭의 저장 경로를 바꾼다(누를 때만. 설정을 바꾸는 일이다)
+        function consolidateRepath() {
+            const t = _consNorm(consConf.target);
+            if (!t) return;
+            const ids = consConf.platforms.map(p => (typeof pathIdMap !== 'undefined' && pathIdMap[p]) || (p + '-path'));
+            const els = ids.map(id => document.getElementById(id)).filter(Boolean);
+            if (!els.length || !confirm('합친 플랫폼 ' + els.length + '개 탭의 저장 경로를 ' + t + ' 로 바꿀까요?')) return;
+            els.forEach(el => { el.value = t; el.dispatchEvent(new Event('change')); });
+            appendLog('저장 경로를 모을 곳으로 바꿨습니다 — ' + els.length + '개 탭 → ' + _orgEsc(t), 'success', 'consolidate');
+            document.getElementById('cons-after').hidden = true;
+        }
+        function _consRenderPlan(msg) {
+            const el = document.getElementById('cons-plan');
+            if (!el) return;
+            const P = _consPlan;
+            if (!P) { el.innerHTML = '<div class="org-empty">' + _orgEsc(msg || '미리 보기를 누르면 플랫폼 · 계정마다 무엇을 할지 보여 드립니다. 아무것도 바꾸지 않습니다.') + '</div>'; return; }
+            const T = P.totals || {}, F = P.flags || {}, S = P.space || {};
+            const w = [];   // 붉은 경고 — 막히는 것
+            const n = [];   // 알림 — 막히지 않는 것
+            if (!P.ok && P.why) w.push(P.why);
+            if (S.ok === false) w.push('모을 곳의 빈 공간이 모자랍니다 — 다른 디스크에서 복사할 ' + _consGB(S.need) + ' + 여유 10 GB 가 필요한데 남은 것은 ' + _consGB(S.free) + ' 입니다');
+            (F.dead || []).forEach(d => w.push('연결 안 됨 · 살피지 않음 — ' + (d.label || '') + ' ' + d.path + (d.why ? ' (' + d.why + ')' : '')));
+            (F.overlap || []).forEach(d => w.push('겹침 — ' + d.a + ' ↔ ' + d.b + ' · ' + (d.why || '')));
+            (F.denied || []).forEach(d => w.push('읽지 못함 — ' + d.path + ' (' + d.why + ')'));
+            (F.errors || []).slice(0, 5).forEach(e => w.push('읽는 중 문제 — ' + e));
+            if ((F.unknown || []).length) n.push('플랫폼 폴더가 아닌 것은 그대로 둡니다 — ' + F.unknown.slice(0, 8).map(u => u.label + ': ' + u.name).join(' · ') + (F.unknown.length > 8 ? ' 외 ' + (F.unknown.length - 8) + '개' : ''));
+            if ((F.target_alias || []).length) n.push('모을 곳에 옛 이름의 플랫폼 폴더가 있습니다(' + F.target_alias.join(' · ') + ') — 새 파일은 지금 이름의 폴더로 갑니다');
+            if (F.links) n.push('링크 ' + F.links + '개는 따라가지 않습니다');
+            if ((P.kept_as || []).length) n.push('합치지 못해 옆에 둘 장부 ' + P.kept_as.length + '개 — ' + P.kept_as.slice(0, 3).map(k => k.kept_as.split('/').pop() + ' (' + k.why + ')').join(' · '));
+            let h = '<div class="cons-sum" id="cons-plan-sum">파일 ' + (T.files || 0) + '개 — 새로 <b data-k="new">' + (T.new || 0) + '</b> · 같음 <b data-k="same">' + (T.same || 0)
+                + '</b> · 이름 겹침 <b data-k="conflict">' + (T.conflict || 0) + '</b> · 장부 합침 <b data-k="xlsx">' + (T.xlsx || 0) + '</b> · 표시 · 기록 <b data-k="state">' + (T.state || 0)
+                + '</b> · 건너뜀 <b data-k="skipped">' + (T.skipped || 0) + '</b><br>둘 크기 ' + _consGB(T.bytes) + ' (다른 디스크에서 복사 ' + _consGB(T.copy_bytes) + ') · 모을 곳 남은 공간 ' + _consGB(S.free)
+                + ' · ' + (P.mode === 'move' ? '옮기기' : '복사') + '</div>';
+            h += w.map(x => '<div class="cons-warn">⚠ ' + _orgEsc(x) + '</div>').join('') + n.map(x => '<div class="cons-note">' + _orgEsc(x) + '</div>').join('');
+            const plats = Object.keys(P.platforms || {});
+            if (plats.length) {
+                let rows = 0;
+                h += '<div class="cons-tablewrap"><table class="cons-table" id="cons-plan-table"><thead><tr><th>플랫폼 / 계정</th><th>새로</th><th>같음</th><th>겹침</th><th>장부</th><th>크기</th></tr></thead><tbody>';
+                const row = (cls, name, t, key) => '<tr class="' + cls + '"' + (key ? ' data-key="' + _orgEsc(key) + '"' : '') + '><td>' + _orgEsc(name) + '</td><td>' + (t.new || 0) + '</td><td>' + (t.same || 0)
+                    + '</td><td' + (t.conflict ? ' class="cons-bad"' : '') + '>' + (t.conflict || 0) + '</td><td>' + (t.xlsx || 0) + '</td><td>' + _consGB(t.bytes) + '</td></tr>';
+                plats.forEach(pl => {
+                    const pp = P.platforms[pl];
+                    h += row('cons-plat', _orgPlat(pl)[1], pp.totals || {}, pl);
+                    const accs = Object.keys(pp.accounts || {}).sort((a, b) => ((pp.accounts[b].bytes || 0) - (pp.accounts[a].bytes || 0)));
+                    accs.forEach(a => { if (rows++ < 400) h += row('cons-acc', '　' + (a || '(플랫폼 폴더 바로 아래)'), pp.accounts[a], pl + '/' + a); });
+                });
+                h += '</tbody></table></div>';
+                if (rows > 400) h += '<div class="org-dim">계정이 많아 400줄까지만 보입니다(합치기는 모두 합니다)</div>';
+            }
+            if ((P.conflicts || []).length) h += '<div class="cons-note">이름 겹침 — ' + P.conflicts.slice(0, 5).map(c => _orgEsc(c.dst.split('/').pop())).join(' · ') + (P.conflicts.length > 5 ? ' 외' : '') + ' (덮지 않고 이렇게 둡니다)</div>';
+            el.innerHTML = h;
+        }
+        function _consKv(c) {
+            const set = (k, v) => { const e = document.getElementById('cons-kv-' + k); if (e) e.textContent = v; };
+            set('placed', c.placed || 0);
+            set('same', (_consPlan && _consPlan.totals ? _consPlan.totals.same : 0) || c.same || 0);
+            set('conflict', c.conflict || 0);
+            set('merged', (c.merged || 0) + (c.merged_rows ? ' (' + c.merged_rows + '줄)' : ''));
+            set('trashed', c.trashed || 0);
+            set('errors', c.errors || 0);
+        }
+        window.consolidateEvent = function(raw) {
+            let ev; try { ev = JSON.parse(raw); } catch (e) { return; }
+            if (!_consRunning) return;   // 백엔드는 모든 창에 보낸다 — 이 창이 시작한 일이 아니면 손대지 않는다
+            const meta = document.getElementById('cons-meta');
+            if (ev.ev === 'log') {
+                appendLog(_orgEsc(ev.msg), ev.level || 'info', 'consolidate');
+            } else if (ev.ev === 'busy') {
+                appendLog(_orgEsc(ev.why || '합치기가 이미 돌고 있습니다 — 끝난 뒤 다시 하십시오'), 'warning', 'consolidate');
+                if (_consCmd === 'plan') { _consPlan = null; _consRenderPlan('하지 못했습니다 — ' + (ev.why || '')); }
+                _consSetRunning(false);
+                meta.textContent = '대기 중';
+            } else if (ev.ev === 'start') {
+                // ★ 도우미가 기록을 만들었다 — 'done' 이 오지 않아도(앱이 끝남 · 멈춤이 늦어 내림 · 도우미가 죽음) 이 판을 '멈춘 마지막
+                //   합치기' 로 바로 적어 둔다. 끝나면 done 이 stopped 를 고친다(한 일이 없는 판이면 앞의 것으로 되돌린다)
+                if (ev.runId && (_consCmd === 'run' || _consCmd === 'resume')) {
+                    const prev = consConf.last;
+                    _consPrevLast = prev ? Object.assign({}, prev) : null;
+                    const keep = _consCmd === 'resume' && prev && prev.runId === ev.runId;
+                    consConf.last = { runId: ev.runId, target: _consNorm(ev.target || (keep ? prev.target : consConf.target)),
+                        mode: ev.mode || (keep ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode)), at: Date.now(), stopped: true, undone: false };
+                    consolidateSave();
+                    _consButtons();
+                }
+            } else if (ev.ev === 'plan') {
+                if (_consCmd === 'plan') { _consPlan = ev; _consRenderPlan(); }
+                else if (!ev.ok) appendLog('시작하지 못했습니다 — ' + _orgEsc(ev.why || ''), 'error', 'consolidate');
+            } else if (ev.ev === 'progress') {
+                if (ev.phase === 'plan') { meta.textContent = '살피는 중 — ' + (ev.files_done || 0) + '개'; return; }
+                const tot = ev.bytes_total || 0, done = ev.bytes_done || 0;
+                const frac = tot > 0 ? done / tot : (ev.files_total ? (ev.files_done || 0) / ev.files_total : 0);
+                document.getElementById('cons-progress-fill').style.width = Math.min(100, Math.round(frac * 1000) / 10) + '%';
+                meta.textContent = { run: '합치는 중', resume: '이어 하는 중', undo: '되돌리는 중' }[_consCmd] + ' — ' + (ev.files_done || 0) + '/' + (ev.files_total || 0) + '개 · ' + _consGB(done) + '/' + _consGB(tot);
+                const now = Date.now();
+                if (!_consProg) _consProg = { t0: now, f0: frac };
+                const el = (now - _consProg.t0) / 1000, gained = frac - _consProg.f0;
+                document.getElementById('cons-eta').textContent = (el > 3 && gained > 0 && frac < 1) ? '남은 시간 약 ' + _consEta(el / gained * (1 - frac)) : '';
+            } else if (ev.ev === 'conflict') {
+                if (ev.why) return;   // 되돌리기의 '못 함' 은 도우미가 로그로도 적는다(20개까지)
+                appendLog('이름 겹침 — 덮지 않고 ' + _orgEsc(String(ev.dst || '').split('/').pop()) + ' 로 둡니다', 'info', 'consolidate');
+            } else if (ev.ev === 'xlsx') {
+                if (ev.kept_as) appendLog('장부를 합치지 못해 옆에 둡니다 — ' + _orgEsc(String(ev.kept_as).split('/').pop()) + (ev.why ? ' (' + _orgEsc(ev.why) + ')' : ''), 'warning', 'consolidate');
+                else appendLog('장부 합침 — ' + _orgEsc(String(ev.target || '').split('/').pop()) + ' 에 ' + (ev.merged_rows || 0) + '줄' + (ev.filled ? ' · 빈칸 ' + ev.filled + '개 채움' : '')
+                    + ((ev.added_cols || []).length ? ' · 받은 곳에만 있던 칸을 끝에 붙임(' + _orgEsc(ev.added_cols.join(', ')) + ')' : '')
+                    + ((ev.dropped_cols || []).length ? ' · 붙이지 못한 칸(' + _orgEsc(ev.dropped_cols.join(', ')) + ') — 받은 곳 장부는 그대로 두고 옆에도 둡니다' : ''), 'success', 'consolidate');
+            } else if (ev.ev === 'done') {
+                const cmd = _consCmd, c = ev.counts || {};
+                _consSetRunning(false);
+                if (cmd === 'plan') {
+                    meta.textContent = ev.ok ? '미리 봄' : '막힘';
+                    if (!_consPlan) _consRenderPlan('하지 못했습니다 — ' + (ev.why || ''));
+                    if (ev.ok) appendLog('미리 보기 — 새로 ' + (c.new || 0) + ' · 같음 ' + (c.same || 0) + ' · 이름 겹침 ' + (c.conflict || 0) + ' · 장부 ' + (c.xlsx || 0), 'info', 'consolidate');
+                    else appendLog('미리 보기에서 막혔습니다 — ' + _orgEsc(ev.why || ''), 'error', 'consolidate');
+                    _consButtons();
+                    return;
+                }
+                if (cmd === 'undo') {
+                    meta.textContent = ev.ok ? '되돌림' : '일부만 되돌림';
+                    if (ev.runId && consConf.last && consConf.last.runId === ev.runId) consConf.last.undone = true;
+                    else if (ev.runId && !(consConf.last && consConf.last.runId))   // 모르던 판을 도우미가 골라 되돌렸다 — 그 판으로 적는다
+                        consConf.last = { runId: ev.runId, target: _consNorm(consConf.target), mode: '', at: Date.now(), stopped: false, undone: true };
+                    appendLog('되돌리기 — 제자리로 ' + (c.restored || 0) + '개 · 지운 사본 ' + (c.removed || 0) + '개' + (c.conflicts ? ' · 두고 알린 것 ' + c.conflicts + '개' : '')
+                        + (ev.why ? ' — ' + _orgEsc(ev.why) : ''), ev.ok ? 'success' : 'warning', 'consolidate');
+                } else {
+                    _consKv(c);
+                    document.getElementById('cons-progress-fill').style.width = ev.stopped ? document.getElementById('cons-progress-fill').style.width : '100%';
+                    document.getElementById('cons-eta').textContent = '';
+                    meta.textContent = ev.stopped ? '멈춤' : ev.failed ? '실패' : ev.ok ? '끝' : '끝(문제 있음)';
+                    if (ev.empty) {
+                        // 한 일이 없는 판 — 도우미가 기록을 지웠다. 'start' 에서 적어 둔 것을 거두고 앞의 마지막 합치기를 그대로 둔다
+                        if (_consPrevLast !== undefined) consConf.last = _consPrevLast;
+                    } else if (ev.runId) {
+                        const prev = consConf.last && consConf.last.runId === ev.runId ? consConf.last : null;
+                        consConf.last = { runId: ev.runId, target: prev ? prev.target : _consNorm(consConf.target),
+                            mode: prev ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode), at: Date.now(), stopped: !!ev.stopped, undone: false };
+                    }   // runId 없는 끝(내림 · 실패) — 'start' 가 적은 '멈춤' 을 그대로 둔다(이어 하기로 마저)
+                    _consPrevLast = undefined;
+                    if (ev.stopped) appendLog('합치기를 멈췄습니다 — <b>이어 하기</b> 로 마저 끝낼 수 있습니다' + (ev.why ? ' (' + _orgEsc(ev.why) + ')' : ''), 'warning', 'consolidate');
+                    else if (ev.failed || (!ev.ok && !c.placed)) appendLog('합치지 못했습니다 — ' + _orgEsc(ev.why || '위 로그를 보십시오'), 'error', 'consolidate');
+                    else {
+                        appendLog('합치기 끝 — 새로 ' + (c.placed || 0) + '개 · 이름 겹침 ' + (c.conflict || 0) + '개 · 장부 ' + (c.merged || 0) + '개(' + (c.merged_rows || 0) + '줄)'
+                            + (c.trashed ? ' · 휴지통으로 ' + c.trashed + '개' : '') + (c.kept_source ? ' · 확인이 맞지 않아 받은 곳에 둔 것 ' + c.kept_source + '개' : '')
+                            + (c.errors ? ' · 문제 ' + c.errors + '개' : ''), c.errors ? 'warning' : 'success', 'consolidate');
+                        document.getElementById('cons-after').hidden = !ev.ok;
+                    }
+                    // 미리 보기는 이제 낡았다 — 다시 보면 남은 것(보통 0)이 보인다
+                    _consPlan = null;
+                    _consRenderPlan('합친 뒤입니다 — 다시 미리 보기를 누르면 남은 것이 보입니다.');
+                }
+                consolidateSave();
+                _consButtons();
+            }
+        };
+        function _consEta(sec) { sec = Math.max(1, Math.round(sec)); return sec < 60 ? sec + '초' : sec < 3600 ? Math.round(sec / 60) + '분' : (sec / 3600).toFixed(1) + '시간'; }
 
         // ── 크롤링 ──
         function startCrawl() {

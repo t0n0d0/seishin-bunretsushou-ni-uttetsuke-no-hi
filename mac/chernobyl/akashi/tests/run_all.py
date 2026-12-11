@@ -22,6 +22,8 @@
   unit_intel_src   인텔 소스 — objc_msgSend_stret 가드 · 런타임 내려받기 arch · pip 제약(앱 없이)
   unit_arch        판 게이트 — 번들의 모든 Mach-O 가 고른 arch 를 담고 minos 가 바닥 아래인지(앱 없이)
   unit_organize    정리 단위 — 수집기마다 저장 모양(트위터 · 블루스카이 · 디스코드 · 픽시브 · 팬박스 · 인스타)을 찾는가 · 까닭(why)(앱 없이)
+  unit_consolidate 합치기 단위 — 분류(새것 · 같음 · 겹침 · 장부 · 표시) · 덮지 않음 · 장부 줄 합치기 · 옮기기 확인 · 이어 하기 · 되돌리기(앱 없이)
+  consolidate      합치기 탭 — 앱이 아는 곳 불러오기 · 미리 보기 숫자 · 복사 · 장부 합침 · 다시 하면 0 · 옮기기(확인 뒤 휴지통) · 되돌리기 · 수집 중 거절
   early_stop       일찍 멈춤 · 엑셀 칸 — 트위터 수집기를 가짜 X 에 대고(표시 · top · 두 줄 · 대화 묶음 · 최대 수 · 좋아요 · 북마크)
   period_walk      기간 수집 — 한 달을 빠짐없이(바쁜 날 · 기간 안의 공백 · 리포스트) · 새 글만 · 정지 계정(가짜 X)
   media_coverage   글 갈래 — 대체 글 · 카드 · 아티클 · 인용 안 그림 · HLS 영상 · 실패한 그림 다시 받기 · 팔로워 목록 보존(가짜 X)
@@ -56,8 +58,8 @@ sys.path.insert(0, str(HERE))
 import _common as C  # noqa: E402
 from lib import arch, paths  # noqa: E402
 
-TESTS = ["unit_common", "unit_daemon", "unit_xweb", "unit_organize", "unit_intel_build", "unit_intel_src", "unit_arch", "cookie_refresh", "capture_cleanup", "quit_during_hotfix", "viewer", "resume", "youtube_layout", "youtube_complete", "crawl", "crawl_record", "organize", "targets", "early_stop", "deep_walk", "period_walk", "media_coverage", "naikakukai", "proxy_exit", "jst_time", "python_swap", "singlefile"]
-LABEL = {"unit_common": "공통 단위", "unit_daemon": "데몬 단위", "unit_xweb": "X 웹규격", "unit_organize": "정리 단위", "unit_intel_build": "인텔 빌드", "unit_intel_src": "인텔 소스", "unit_arch": "판 게이트", "cookie_refresh": "쿠키 갱신", "capture_cleanup": "캡처 정리", "quit_during_hotfix": "끄기", "viewer": "옛 트위터", "resume": "이어받기", "youtube_layout": "저장 방식", "youtube_complete": "_complete 만", "crawl": "크롤러", "crawl_record": "끝까지 기록", "organize": "정리하기", "targets": "대상 목록", "early_stop": "일찍 멈춤", "deep_walk": "창립일까지", "period_walk": "기간 수집", "media_coverage": "글 갈래", "naikakukai": "内閣会 옵션", "proxy_exit": "프록시 출구", "jst_time": "일본 시간", "python_swap": "파이썬 교체", "singlefile": "SingleFile"}
+TESTS = ["unit_common", "unit_daemon", "unit_xweb", "unit_organize", "unit_consolidate", "unit_intel_build", "unit_intel_src", "unit_arch", "cookie_refresh", "capture_cleanup", "quit_during_hotfix", "viewer", "resume", "youtube_layout", "youtube_complete", "crawl", "crawl_record", "organize", "consolidate", "targets", "early_stop", "deep_walk", "period_walk", "media_coverage", "naikakukai", "proxy_exit", "jst_time", "python_swap", "singlefile"]
+LABEL = {"unit_common": "공통 단위", "unit_daemon": "데몬 단위", "unit_xweb": "X 웹규격", "unit_organize": "정리 단위", "unit_consolidate": "합치기 단위", "unit_intel_build": "인텔 빌드", "unit_intel_src": "인텔 소스", "unit_arch": "판 게이트", "cookie_refresh": "쿠키 갱신", "capture_cleanup": "캡처 정리", "quit_during_hotfix": "끄기", "viewer": "옛 트위터", "resume": "이어받기", "youtube_layout": "저장 방식", "youtube_complete": "_complete 만", "crawl": "크롤러", "crawl_record": "끝까지 기록", "organize": "정리하기", "consolidate": "합치기", "targets": "대상 목록", "early_stop": "일찍 멈춤", "deep_walk": "창립일까지", "period_walk": "기간 수집", "media_coverage": "글 갈래", "naikakukai": "内閣会 옵션", "proxy_exit": "프록시 출구", "jst_time": "일본 시간", "python_swap": "파이썬 교체", "singlefile": "SingleFile"}
 
 
 def run(name: str, verbose: bool, env: dict, timeout: int = 1200):

@@ -448,6 +448,10 @@ HanishikiBackend::HanishikiBackend(MainWindow *window, QObject *parent)
         if (m_organizeThread && m_organizeThread->isRunning()
             && !m_organizeThread->wait(qMax(100, 3000 - int(quitWait.elapsed()))))
             qWarning() << "[정리] 정리 스레드가 제때 끝나지 않았습니다";
+        // 합치기 스레드도 같다 — 끄는 중이면 도우미를 곧바로 내린다(한 일은 기록에 남아 다음에 '이어 하기' 로 끝난다)
+        if (m_consolidateThread && m_consolidateThread->isRunning()
+            && !m_consolidateThread->wait(qMax(100, 3000 - int(quitWait.elapsed()))))
+            qWarning() << "[합치기] 합치기 스레드가 제때 끝나지 않았습니다";
         if (m_followListThread && m_followListThread->isRunning()
             && !m_followListThread->wait(qMax(100, 3000 - int(quitWait.elapsed()))))
             qWarning() << "[가져오기] 팔로잉 가져오기 스레드가 제때 끝나지 않았습니다";
@@ -3620,6 +3624,17 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
 {
     QString platform = watch["platform"].toString();
     QString target = watch["target"].toString();
+    // ★ 합치기가 이 플랫폼의 폴더를 옮기는 중이면 차례를 미룬다 — 고른 순간을 적지 않아 합치기가 끝나면 다음 틱에 곧 받는다.
+    //   15초마다 같은 줄이 쌓이지 않게 플랫폼마다 한 번만 적는다.
+    if (consolidateBlocks(platform)) {
+        bool first = false;
+        {
+            QMutexLocker lk(&m_consolidateMutex);
+            if (!m_consolidateNoted.contains(platform)) { m_consolidateNoted.insert(platform); first = true; }
+        }
+        if (first) log(QString("内閣会: 합치기가 %1 폴더를 옮기는 중이라 그 차례를 합치기 뒤로 미룹니다").arg(platform), "info", "naikakukai");
+        return;
+    }
     // 직접 받는 니코동 판(중지한 판의 마무리 · 남은 스크립트 포함)이 있으면 차례를 쓰지 않고 다음 틱에 — 아래에서 고른 순간을 적으면 그 대상은
     //   한 주기를 통째로 건너뛰었다(검토)
     if (platform == QLatin1String("niconico") && (ytWorkerBusy(platform) || ytBatchAlive(platform))) return;
@@ -5980,6 +5995,14 @@ void HanishikiBackend::startCollection(const QString &configJson)
         if (!isParallel) runJs(QString("window.onCollectionRefused && onCollectionRefused('%1')").arg(platformName));
     };
 
+    // ★ 합치기가 이 플랫폼의 폴더를 옮기는 중이면 받지 않는다 — 같은 장부(엑셀)를 두 쪽이 고쳐 쓰고, 옮기는 자리에 새 파일이 생긴다
+    if (consolidateBlocks(platformName)) {
+        dbg("EARLY RETURN: 합치기 중", platformName);
+        log("합치기가 이 플랫폼의 폴더를 옮기는 중입니다 — 합치기가 끝난 뒤 다시 시작하십시오", "warning", platformName);
+        refuseRun();
+        return;
+    }
+
     // 디스크 설정 필수 체크 + 경로 존재 여부
     {
         QString td = m_config->tempDir();
@@ -7582,6 +7605,10 @@ void HanishikiBackend::startYoutube(const QString &configJson)
     if (doc.isNull()) return;
 
     QJsonObject config = doc.object();
+    if (consolidateBlocks(QStringLiteral("youtube"))) {   // 합치기가 youtube 폴더를 옮기는 중 — 장부(.yt_archive)를 두 쪽이 고쳐 쓴다
+        ytRefuseStart("youtube", "합치기가 이 플랫폼의 폴더를 옮기는 중입니다 — 합치기가 끝난 뒤 다시 시작하십시오");
+        return;
+    }
     // ★ 받는 중(중지한 판의 마무리 포함)이면 새 판을 띄우지 않는다 — 두 판이 같은 상태 파일을 써서, 먼저 끝난 판의 DONE 이 다른 판의
     //   뒤처리를 그 판의 yt-dlp 가 아직 쓰는 중에 돌렸다('분석' 단추는 받는 중에도 눌린다). 깃발도 건드리지 않는다 — 앞 판이 아직
     //   돌고 있으므로, 여기서 내리면 앞 판이 '중지됨' 으로 끊긴다.
@@ -7679,6 +7706,10 @@ void HanishikiBackend::startNiconico(const QString &configJson)
     if (doc.isNull()) return;
     QJsonObject config = doc.object();
     config["platform"] = "niconico";          // runYoutubeDownload 가 <path>/niconico 로 저장 + 로그/게이지 키
+    if (consolidateBlocks(QStringLiteral("niconico"))) {   // 유튜브와 같다 — 합치기가 끝난 뒤에
+        ytRefuseStart("niconico", "합치기가 이 플랫폼의 폴더를 옮기는 중입니다 — 합치기가 끝난 뒤 다시 시작하십시오");
+        return;
+    }
     // ★ 유튜브와 같다 — 받는 중(内閣会의 니코동 감시 · 중지한 판의 마무리 포함)이면 새 판을 띄우지 않는다
     if (ytBatchAlive("niconico") || !ytWorkerBegin("niconico")) {
         ytRefuseStart("niconico", "이미 받는 중입니다(内閣会의 니코동 감시일 수 있습니다) — 지금 판이 끝난 뒤에 다시 시작하십시오");
@@ -23736,6 +23767,18 @@ void HanishikiBackend::organizeRun(const QString &rulesJson)
         finish("{\"ev\":\"done\",\"rules\":0,\"copied\":0,\"dup\":0,\"errors\":0}");
         return;
     }
+    // ★ 합치기가 옮기는 플랫폼의 규칙이 하나라도 있으면 정리하지 않는다 — 반쯤 옮긴 받은 곳을 읽고 지문 장부를 쓴다
+    if (m_consolidateRunning.load()) {
+        for (const QJsonValue &v : doc.object()["rules"].toArray()) {
+            if (consolidateBlocks(v.toObject()["platform"].toString())) {
+                log("합치기가 도는 중이라 정리를 미룹니다 — 합치기가 끝난 뒤 다시 하십시오", "warning", "organize");
+                runJsAll(QStringLiteral("window.organizeEvent && organizeEvent(%1)").arg(Common::jsStringLiteral(
+                    QString::fromUtf8(QJsonDocument(QJsonObject{{"ev", "busy"}, {"why", QStringLiteral("합치기가 도는 중입니다 — 합치기가 끝난 뒤 다시 하십시오")}})
+                                          .toJson(QJsonDocument::Compact)))));
+                return;
+            }
+        }
+    }
     if (m_organizeRunning.exchange(true)) {
         // 화면이 먼저 '정리 중' 으로 바꿔 놓았으면 되돌리게 알린다 — 조용히 거절하면 화면 상태가 엉켰다
         finish("{\"ev\":\"busy\"}");
@@ -23850,6 +23893,331 @@ void HanishikiBackend::organizeBrowse(const QString &fieldId)
     // 경로는 JS 문자열로 안전하게 — 따옴표 · 역슬래시가 든 폴더 이름도 깨지지 않게
     runJs(QStringLiteral("window.setOrganizeField && setOrganizeField(%1, %2)")
               .arg(Common::jsStringLiteral(fieldId), Common::jsStringLiteral(folder)));
+}
+
+
+// ═════════════════════════════════════════════════════════════════════════
+// 합치기 — 여러 곳에 나눠 받은 저장 폴더들을 한 곳으로(tools/consolidate.py). 수집기가 만든 모양 그대로.
+// ═════════════════════════════════════════════════════════════════════════
+//   사용자(2026-12-10): "습관적으로 다운받을 때 여러 곳에다가 나눠서 받는데 그거 통합하는 것". 정리하기(따로 모은 보기)와 달리
+//   <받은 곳>/<플랫폼>/… 을 <모을 곳>/<플랫폼>/… 로 그대로 모으고, 엑셀 장부는 줄을 합친다. 덮지 않음 · 확인 뒤 휴지통 · 되돌리기는
+//   모두 도우미가 한다 — 앱은 일을 넘기고, 그동안 같은 플랫폼의 수집을 막고, 진행을 화면에 옮길 뿐이다.
+
+// 도우미가 아는 플랫폼 폴더(consolidate.CANON) — 옛 이름(x · bsky)은 지금 이름으로
+static const QStringList kConsPlatforms = {
+    QStringLiteral("twitter"), QStringLiteral("bluesky"), QStringLiteral("instagram"), QStringLiteral("pixiv"),
+    QStringLiteral("fanbox"), QStringLiteral("tumblr"), QStringLiteral("youtube"), QStringLiteral("niconico"),
+    QStringLiteral("discord"), QStringLiteral("spinspin"), QStringLiteral("asked")};
+
+static QString consCanon(const QString &platform)
+{
+    const QString p = platform.section(QLatin1Char('#'), 0, 0).trimmed().toLower();   // 병렬 키 'twitter#2'
+    if (p == QLatin1String("x")) return QStringLiteral("twitter");
+    if (p == QLatin1String("bsky")) return QStringLiteral("bluesky");
+    return p;
+}
+
+bool HanishikiBackend::consolidateBlocks(const QString &platform) const
+{
+    if (!m_consolidateRunning.load()) return false;
+    QMutexLocker lk(&m_consolidateMutex);
+    return m_consolidatePlatforms.contains(consCanon(platform));
+}
+
+void HanishikiBackend::consolidatePlan(const QString &json)   { consolidateStart(QStringLiteral("plan"), json); }
+void HanishikiBackend::consolidateRun(const QString &json)    { consolidateStart(QStringLiteral("run"), json); }
+void HanishikiBackend::consolidateResume(const QString &json) { consolidateStart(QStringLiteral("resume"), json); }
+void HanishikiBackend::consolidateUndo(const QString &json)   { consolidateStart(QStringLiteral("undo"), json); }
+
+void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
+{
+    auto send = [this](const QJsonObject &o) {
+        runJsAll(QStringLiteral("window.consolidateEvent && consolidateEvent(%1)")
+                     .arg(Common::jsStringLiteral(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)))));
+    };
+    auto failDone = [cmd](const QString &why) {
+        return QJsonObject{{"ev", "done"}, {"ok", false}, {"cmd", cmd}, {"counts", QJsonObject()}, {"why", why}, {"failed", true}};
+    };
+    QJsonObject req = QJsonDocument::fromJson(json.toUtf8()).object();
+    req["cmd"] = cmd;
+    if (m_consolidateRunning.exchange(true)) {
+        // 화면이 먼저 '도는 중' 으로 바꿔 놓았으면 되돌리게 알린다(정리하기와 같다)
+        send(QJsonObject{{"ev", "busy"}, {"cmd", cmd}, {"why", QStringLiteral("합치기가 이미 돌고 있습니다 — 끝난 뒤 다시 하십시오")}});
+        return;
+    }
+    if (m_organizeRunning.load()) {
+        // ★ 정리하기는 받은 곳을 읽으며 지문 장부를 쓴다 — 옮기는 도중이면 반쯤 옮긴 나무를 읽는다
+        m_consolidateRunning = false;
+        send(QJsonObject{{"ev", "busy"}, {"cmd", cmd}, {"why", QStringLiteral("정리하기가 돌고 있습니다 — 정리가 끝난 뒤 다시 하십시오")}});
+        return;
+    }
+    // 이번에 건드릴 플랫폼 — 미리 보기는 아무것도 바꾸지 않으므로 막지 않는다. 이어 하기 · 되돌리기는 기록이 정한 플랫폼을
+    //   화면이 모를 수 있어(다른 날의 판) 전부를 막는다.
+    QSet<QString> plats;
+    if (cmd == QLatin1String("run") || cmd == QLatin1String("plan")) {
+        QSet<QString> picked;
+        for (const QJsonValue &v : req["platforms"].toArray()) {
+            const QString c = consCanon(v.toString());
+            if (kConsPlatforms.contains(c)) picked.insert(c);
+        }
+        // ★ 화면이 보낸 빈 목록(체크를 모두 끔)은 '모든 플랫폼' 이 아니라 '없음' — 도우미도 거절하지만 여기서 먼저 막는다
+        //   (검토 2026-12-11). '모두' 는 칸이 아예 없을 때(손으로 부름)만 — 앱 화면은 늘 칸을 보낸다.
+        if (req.contains(QStringLiteral("platforms")) && picked.isEmpty()) {
+            m_consolidateRunning = false;
+            send(failDone(QStringLiteral("플랫폼을 하나 이상 고르십시오")));
+            return;
+        }
+        if (cmd == QLatin1String("run")) plats = picked;
+    }
+    if (cmd != QLatin1String("plan") && plats.isEmpty())
+        for (const QString &p : kConsPlatforms) plats.insert(p);
+    if (!plats.isEmpty()) {
+        // ★ 그 플랫폼을 받는 중이면 하지 않는다 — 수집기가 같은 장부(엑셀)를 통째로 다시 쓰고 같은 폴더에 파일을 둔다.
+        //   깃발(platformRunning)만이 아니라 중지한 판의 마무리(살아 있는 일꾼 · yt-dlp 스크립트)까지 본다.
+        QStringList busy;
+        const auto threads = m_collectionThreads;
+        for (const QString &p : std::as_const(plats)) {
+            bool on = anyRunningFor(p);
+            for (auto it = threads.constBegin(); !on && it != threads.constEnd(); ++it)
+                if ((it.key() == p || it.key().startsWith(p + "#")) && it.value() && !it.value()->isFinished()) on = true;
+            if (!on && (p == QLatin1String("youtube") || p == QLatin1String("niconico")))
+                on = ytWorkerBusy(p) || ytBatchAlive(p);
+            if (on) busy << p;
+        }
+        if (!busy.isEmpty()) {
+            m_consolidateRunning = false;
+            send(QJsonObject{{"ev", "busy"}, {"cmd", cmd},
+                             {"why", QString("수집이 돌고 있습니다(%1) — 수집이 끝난 뒤 다시 하십시오").arg(busy.join(" · "))}});
+            return;
+        }
+    }
+    {
+        QMutexLocker lk(&m_consolidateMutex);
+        m_consolidatePlatforms = plats;
+        m_consolidateNoted.clear();
+    }
+    m_consolidateStop = false;
+    auto release = [this]() {
+        {
+            QMutexLocker lk(&m_consolidateMutex);
+            m_consolidatePlatforms.clear();
+        }
+        m_consolidateRunning = false;
+    };
+    const QString script = Common::activeToolScriptPath(QStringLiteral("consolidate.py"));
+    // ★ 도우미가 불러 쓰는 organize.py 의 자리 — 고침 꾸러미가 둘 중 하나만 고쳤어도 '지금 쓰는' organize 를 집게 한다
+    //   (파이썬은 스크립트 폴더를 먼저 본다: 고친 consolidate 옆엔 organize 가 없고, 번들 consolidate 옆엔 옛 organize 가 있다).
+    const QString orgDir = QFileInfo(Common::activeToolScriptPath(QStringLiteral("organize.py"))).absolutePath();
+    QString python = Common::bundledPythonPath();
+    if (!QFileInfo::exists(python)) python = QStringLiteral("/usr/bin/python3");   // openpyxl 이 없으면 장부를 합치지 않고 옆에 둔다
+    if (!QFileInfo::exists(script)) {
+        log("합치기 도우미(consolidate.py)가 없습니다", "error", "consolidate");
+        release();
+        send(failDone(QStringLiteral("합치기 도우미가 없습니다")));
+        return;
+    }
+    if (cmd != QLatin1String("plan"))
+        log(QString("합치기(%1) — 끝날 때까지 %2 의 수집 · 内閣会 차례 · 자동 정리를 미룹니다")
+                .arg(cmd, QStringList(plats.values()).join(" · ")), "info", "consolidate");
+    const QByteArray init = QJsonDocument(req).toJson(QJsonDocument::Compact);
+    // ★ 끝날 때까지 맥을 붙든다(정리하기와 같다) — 스레드가 끝나면 releaseAwake 가 다른 일이 남았는지 보고 놓는다
+    if (m_window) m_window->holdAwake(false);
+    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, release]() {
+        auto forward = [this](const QByteArray &line) {
+            const QByteArray l = line.trimmed();
+            if (l.isEmpty() || !l.startsWith('{') || Common::appQuitting()) return;
+            runJsAll(QStringLiteral("window.consolidateEvent && consolidateEvent(%1)")
+                         .arg(Common::jsStringLiteral(QString::fromUtf8(l))));
+        };
+        auto isDone = [](const QByteArray &l) { return l.contains("\"ev\": \"done\"") || l.contains("\"ev\":\"done\""); };
+        QProcess p;
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(QStringLiteral("HANISHIKI_ORGANIZE_DIR"), orgDir);
+        p.setProcessEnvironment(env);
+        p.start(python, {script, QStringLiteral("--stdin-args")});
+        if (!p.waitForStarted(15000)) {
+            log("합치기 도우미를 띄우지 못했습니다", "error", "consolidate");
+            release();
+            send(failDone(QStringLiteral("합치기 도우미를 띄우지 못했습니다")));
+            return;
+        }
+        p.write(init);
+        p.write("\n");
+        p.waitForBytesWritten(5000);
+        // stdin 은 끝까지 열어 둔다 — 닫으면 도우미가 하던 파일까지 끝내고 멈춘다(중지 단추가 그렇게 한다)
+        QByteArray out, err, doneLine;
+        bool closed = false;
+        QElapsedTimer stopWait;
+        auto take = [&](const QByteArray &line) {
+            if (isDone(line)) doneLine = line;   // 끝 신호는 실행 표시를 내린 뒤에(바로 다음 일이 '바쁨' 에 걸리지 않게)
+            else forward(line);
+        };
+        while (p.state() != QProcess::NotRunning) {
+            p.waitForReadyRead(300);
+            out += p.readAllStandardOutput();
+            err += p.readAllStandardError();
+            if (err.size() > 8192) err = err.right(4096);
+            int nl;
+            while ((nl = out.indexOf('\n')) >= 0) {
+                const QByteArray line = out.left(nl);
+                out.remove(0, nl + 1);
+                take(line);
+            }
+            if (Common::appQuitting()) {
+                // 앱이 끝나는 중 — 기다리지 않는다. 도우미는 숨은 임시 이름으로 쓰고 '없을 때만' 이름을 달며, 한 일은 기록에
+                //   적혀 있다 — 다음에 '이어 하기' 가 마저 끝낸다(반쪽 파일이 보이는 이름으로 남지 않는다).
+                p.kill();
+                p.waitForFinished(2000);
+                release();
+                return;
+            }
+            if (!closed && m_consolidateStop) {
+                closed = true;
+                p.closeWriteChannel();
+                stopWait.start();
+            }
+            if (closed && stopWait.elapsed() > 15000) {
+                p.kill();
+                p.waitForFinished(3000);
+                break;
+            }
+        }
+        out += p.readAllStandardOutput();
+        for (const QByteArray &line : out.split('\n')) take(line);
+        const bool userStop = m_consolidateStop;
+        release();
+        if (!doneLine.isEmpty()) {
+            forward(doneLine);
+        } else if (userStop) {
+            log("합치기를 멈췄습니다(도우미가 제때 끝나지 않아 내림) — '이어 하기' 로 마저 끝낼 수 있습니다", "warning", "consolidate");
+            QJsonObject d = failDone(QStringLiteral("멈췄습니다"));
+            d.remove("failed");
+            d["stopped"] = true;
+            send(d);
+        } else {
+            const QString tail = QString::fromUtf8(err).trimmed().right(300);
+            log(QString("합치기가 끝을 알리지 못하고 멈췄습니다%1").arg(tail.isEmpty() ? QString() : " — " + tail), "error", "consolidate");
+            send(failDone(QStringLiteral("도우미가 끝을 알리지 못했습니다")));
+        }
+    });
+    m_consolidateThread = t;
+    connect(t, &QThread::finished, t, &QThread::deleteLater);
+    connect(t, &QThread::finished, this, [this]() {
+        if (m_window && !Common::appQuitting()) m_window->releaseAwake();
+    });
+    t->start();
+}
+
+void HanishikiBackend::consolidateStop()
+{
+    if (m_consolidateRunning) {
+        m_consolidateStop = true;
+        log("합치기 멈추는 중 — 하던 파일까지 끝냅니다", "warning", "consolidate");
+    }
+}
+
+void HanishikiBackend::consolidateBrowse(const QString &fieldId)
+{
+    const QString startDir = QDir("/Volumes").exists() ? QStringLiteral("/Volumes") : QDir::homePath();
+    const QString folder = QFileDialog::getExistingDirectory(m_window, "폴더 선택", startDir);
+    if (folder.isEmpty()) return;
+    runJs(QStringLiteral("window.setConsolidateField && setConsolidateField(%1, %2)")
+              .arg(Common::jsStringLiteral(fieldId), Common::jsStringLiteral(folder)));
+}
+
+// 정리하기의 '받은 곳'(계정 폴더 <뿌리>/<플랫폼>/<계정>/…) → 그 뿌리. 플랫폼 폴더가 없으면 바로 위 폴더.
+static QString consRootOfSource(const QString &source)
+{
+    static const QStringList dirs = kConsPlatforms + QStringList{QStringLiteral("x"), QStringLiteral("bsky")};
+    const QString clean = QDir::cleanPath(source);
+    const QStringList parts = clean.split(QLatin1Char('/'));
+    for (int i = parts.size() - 1; i > 0; --i)
+        if (dirs.contains(parts.at(i).toLower())) return parts.mid(0, i).join(QLatin1Char('/'));
+    return QFileInfo(clean).absolutePath();
+}
+
+void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
+{
+    // 앱이 아는 저장 뿌리 — 각 탭의 저장 경로 · 보조 경로 · 内閣会 감시마다의 경로 · 정리하기가 받은 곳으로 적어 둔 폴더.
+    //   설정 값만 모으고(메인 스레드), 붙어 있나 · 빈 공간은 따로 잰다 — 끊긴 NAS 를 재다 화면이 멈추지 않게.
+    struct Item { QString path; QStringList labels; bool tab = false; int uses = 0; };
+    QList<Item> items;
+    auto expand = [](QString p) {
+        p = p.trimmed();
+        if (p.startsWith(QLatin1Char('~'))) p.replace(0, 1, QDir::homePath());
+        return p.isEmpty() ? p : QDir::cleanPath(p);
+    };
+    auto add = [&](const QString &raw, const QString &label, bool tab) {
+        const QString p = expand(raw);
+        if (p.isEmpty() || !p.startsWith(QLatin1Char('/'))) return;
+        for (Item &it : items) {
+            if (it.path.compare(p, Qt::CaseInsensitive) == 0) {   // APFS 는 대소문자를 가리지 않는다
+                // 같은 탭이 설정과 화면 양쪽에서 오면 한 번만 센다(많이 쓰는 저장 경로를 모을 곳 후보 맨 앞에)
+                if (!label.isEmpty() && !it.labels.contains(label)) { it.labels << label; it.uses += tab ? 1 : 0; }
+                it.tab = it.tab || tab;
+                return;
+            }
+        }
+        items.append(Item{p, label.isEmpty() ? QStringList() : QStringList{label}, tab, tab ? 1 : 0});
+    };
+    static const QList<QPair<QString, QString>> tabLabels = {
+        {"twitter-path", "Twitter 탭"}, {"bsky-path", "Bluesky 탭"}, {"youtube-path", "YouTube 탭"},
+        {"niconico-path", "ニコニコ 탭"}, {"discord-path", "Discord 탭"}, {"instagram-path", "Instagram 탭"},
+        {"pixiv-path", "Pixiv 탭"}, {"fanbox-path", "Fanbox 탭"}, {"tumblr-path", "Tumblr 탭"},
+        {"spinspin-path", "SpinSpin 탭"}, {"asked-path", "Asked 탭"}, {"naikakukai-path", "内閣会 기본 경로"},
+        {"crawl-path", "経済産業省 탭"}, {"trad-path", "trad 탭"}};
+    const QJsonObject form = m_config->formData();
+    QSet<QString> seenKeys;
+    for (const auto &kv : tabLabels) {
+        seenKeys.insert(kv.first);
+        // 크롤 · trad 는 플랫폼 폴더를 만들지 않는다 — 받은 곳 후보로만(모을 곳 후보로는 내지 않는다)
+        const bool collector = kv.first != QLatin1String("crawl-path") && kv.first != QLatin1String("trad-path");
+        add(form.value(kv.first).toString(), kv.second, collector);
+    }
+    for (auto it = form.constBegin(); it != form.constEnd(); ++it)
+        if (it.key().endsWith(QLatin1String("-path")) && !seenKeys.contains(it.key()))
+            add(it.value().toString(), it.key(), false);
+    add(m_config->secondaryPath(), QStringLiteral("보조 경로(설정)"), false);
+    for (const QJsonValue &v : m_config->naikakukaiWatches()) {
+        const QJsonObject w = v.toObject();
+        add(w.value("path").toString(), QString("内閣会 감시 (%1 @%2)").arg(w.value("platform").toString(), w.value("target").toString()), false);
+    }
+    const QJsonObject ov = m_config->organize().value("overrides").toObject();
+    for (auto it = ov.constBegin(); it != ov.constEnd(); ++it) {
+        const QString src = it.value().toObject().value("source").toString().trimmed();
+        if (!src.isEmpty()) add(consRootOfSource(expand(src)), QString("정리하기 받은 곳 (%1)").arg(it.key()), false);
+    }
+    for (const QJsonValue &v : m_config->organizeRules()) {
+        const QJsonObject r = v.toObject();
+        const QString src = r.value("source").toString().trimmed();
+        if (!src.isEmpty())
+            add(consRootOfSource(expand(src)), QString("정리하기 규칙 (%1)").arg(r.value("target").toString().isEmpty()
+                                                                         ? r.value("name").toString() : r.value("target").toString()), false);
+    }
+    // 화면이 함께 보낸 곳 — 지금 목록 · 모을 곳 · 아직 저장되지 않은 탭 경로(칸에 막 친 값)
+    for (const QJsonValue &v : QJsonDocument::fromJson(extraJson.toUtf8()).array()) {
+        const QJsonObject o = v.toObject();
+        add(o.value("path").toString(), o.value("label").toString().left(80), o.value("tab").toBool());
+    }
+    QThread *t = QThread::create([this, items]() {
+        QJsonArray roots, targets;
+        QList<Item> byUse = items;
+        std::stable_sort(byUse.begin(), byUse.end(), [](const Item &a, const Item &b) { return a.uses > b.uses; });
+        for (const Item &it : byUse) {
+            if (Common::appQuitting()) return;
+            const bool present = Common::saveVolumePresent(it.path);
+            const bool exists = present && QFileInfo(it.path).isDir();
+            QJsonObject o{{"path", it.path}, {"label", it.labels.join(" · ")}, {"present", present}, {"exists", exists},
+                          {"free", double(present ? Common::freeSpace(it.path) : 0)}};
+            roots.append(o);
+            if (it.tab) targets.append(o);   // 모을 곳 후보 — 수집 탭이 쓰는 저장 경로(많이 쓰는 것부터)
+        }
+        const QJsonObject res{{"roots", roots}, {"targets", targets}};
+        runJs(QStringLiteral("window.onConsolidateRoots && onConsolidateRoots(%1)")
+                  .arg(Common::jsStringLiteral(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact)))));
+    });
+    connect(t, &QThread::finished, t, &QThread::deleteLater);
+    t->start();
 }
 
 

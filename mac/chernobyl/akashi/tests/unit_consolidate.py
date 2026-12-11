@@ -1,0 +1,742 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""합치기 도우미 단위 시험 — resources/tools/consolidate.py 를 불러, 여러 곳에 나눠 받은 가짜 저장 폴더(받은 곳 셋)를 한 곳으로
+모으며 미리 보기 갈래 · 복사 · 옮기기 · 장부 합치기 · 이어 하기 · 되돌리기 · 안전장치를 본다(앱 · 네트워크 없음, 몇 초).
+
+    python3 -B akashi/tests/unit_consolidate.py
+
+★ 왜 받은 곳이 셋인가 — 사용자(2026-12-10)는 '습관적으로 여러 곳에 나눠' 받는다. 같은 계정이 셋 모두에 있고(twitter/alice ·
+  옛 이름 x/alice), 블루스카이는 bluesky/bob 과 옛 이름 bsky/bob, pixiv 는 <ID>_<이름>, 유튜브는 플랫폼 폴더의 yt-dlp 장부.
+  같은 파일 · 같은 이름에 다른 내용 · NFC/NFD 이름 · 링크 · 임시 파일 · 걸음 표시 · 다시 받을 목록 · 엑셀 장부를 섞어 둔다.
+★ openpyxl — 엑셀 합치기는 openpyxl 을 쓴다(번들 파이썬에 있음). 이 파이썬에 없으면 번들 파이썬으로 다시 띄우고, 그것도 없으면
+  엑셀 갈래만 건너뛴다고 알리고 나머지를 본다.
+모든 자료는 지어낸 것이다.
+"""
+from __future__ import annotations
+
+import errno
+import importlib.util
+import json
+import os
+import shutil
+import sys
+import unicodedata
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CHERNOBYL = HERE.parent.parent
+BUNDLED_PY = CHERNOBYL / 'build' / 'ハンイシキ.app' / 'Contents' / 'Resources' / 'python_env' / 'bin' / 'python3'
+try:
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+    XL = True
+except ImportError:
+    if BUNDLED_PY.exists() and not os.environ.get('UNIT_CONSOLIDATE_REEXEC'):
+        os.environ['UNIT_CONSOLIDATE_REEXEC'] = '1'
+        os.execv(str(BUNDLED_PY), [str(BUNDLED_PY), '-B', str(Path(__file__).resolve())])
+    XL = False
+
+sys.path.insert(0, str(HERE))
+import _common as C  # noqa: E402
+
+TOOLS = CHERNOBYL / 'resources' / 'tools'
+sys.path.insert(0, str(TOOLS))   # 앱처럼 — consolidate 가 옆의 organize 를 불러 쓴다
+spec = importlib.util.spec_from_file_location('consolidate_tool', str(TOOLS / 'consolidate.py'))
+cons = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cons)
+org = cons.org
+
+EVENTS: list = []
+cons.emit = org.emit = lambda ev, **kw: EVENTS.append(dict(kw, ev=ev))   # 줄마다 JSON 을 stdout 에 쓰는 대신 모은다
+
+NFC_GA = unicodedata.normalize('NFC', 'ガ.jpg')
+NFD_GA = unicodedata.normalize('NFD', 'ガ.jpg')
+TW_HDR = ['id', 'tweet_url', 'text', 'bookmark_count', 'created_at']
+BS_HDR = ['type', 'uri', 'post_url', 'text', 'language', 'created_at']
+
+
+def mk(p: Path, data: bytes = b'x') -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    return p
+
+
+def wb_write(p: Path, header: list, rows: list, fill: str = '0070C0') -> Path:
+    """앱의 장부 꼴 — 머리 줄은 굵게 · 색, 칸 너비. '=' 로 시작하는 글은 QXlsx 처럼 수식으로 들어간다(append 가 그렇게 한다)."""
+    p.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(header)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+        c.fill = PatternFill('solid', fgColor=fill)
+    for r in rows:
+        ws.append(r)
+    ws.column_dimensions['C'].width = 55
+    wb.save(p)
+    return p
+
+
+def wb_rows(p: Path) -> list:
+    wb = openpyxl.load_workbook(p)
+    ws = wb.active
+    out = [[(c.value, c.data_type) for c in row] for row in ws.iter_rows(min_row=2)]
+    return out
+
+
+def snap(d: Path) -> dict:
+    """폴더의 모든 것 — 파일(내용 · 시각) · 폴더 · 링크. 모을 곳의 .hanishiki_consolidate(기록)는 뺀다."""
+    out = {}
+    if not d.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(d):
+        dirnames[:] = [x for x in dirnames if x != cons.WORK_DIR]
+        for x in dirnames + filenames:
+            p = Path(dirpath) / x
+            rel = unicodedata.normalize('NFC', str(p.relative_to(d)))
+            if p.is_symlink():
+                out[rel] = ('L', os.readlink(p))
+            elif p.is_dir():
+                out[rel] = 'D'
+            else:
+                out[rel] = (p.read_bytes(), p.stat().st_mtime_ns)
+    return out
+
+
+def files(d: Path) -> list:
+    """파일들 — 합치기의 잠금 파일(<플랫폼>/.hanishiki_consolidate.lock)은 뺀다."""
+    return sorted(k for k, v in snap(d).items() if v != 'D' and not k.endswith(cons.LOCK_NAME))
+
+
+def temps(d: Path) -> list:
+    return [str(p) for p in d.rglob('.cons-*')]
+
+
+def go(cmd: str, sources, target, **kw) -> tuple:
+    EVENTS.clear()
+    raw = dict(cmd=cmd, target=str(target), sources=[{'path': str(p), 'label': lab} for p, lab in sources], **kw)
+    done = cons.handle(raw)
+    plan = next((e for e in EVENTS if e['ev'] == 'plan'), None)
+    return done, plan
+
+
+def logs(level=None) -> list:
+    return [e['msg'] for e in EVENTS if e.get('ev') == 'log' and (level is None or e.get('level') == level)]
+
+
+def build3(W: Path):
+    """받은 곳 셋(A · B · C) + 이미 무엇이 있는 모을 곳 T."""
+    A, B, Cc, T = W / 'A', W / 'B', W / 'C', W / 'T'
+    out = W / 'outside'
+    mk(out / 'secret.jpg', b'OUTSIDE')
+    # A — twitter/alice · bluesky/bob · pixiv/123_Name · youtube 장부 · 모르는 폴더 · 링크 · 임시
+    tw = A / 'twitter' / 'alice'
+    mk(tw / 'media' / 'tweets' / '20251103_1420_hi-1(k1).jpg', b'TW-1')
+    mk(tw / 'media' / 'tweets' / '20251104_0000_conf-2(k2).jpg', b'TW-2-A')
+    mk(tw / 'media' / 'tweets' / '20251105_0000_x.jpg.part', b'PARTIAL')
+    mk(tw / 'media' / '.DS_Store', b'DS')
+    mk(tw / '.hanishiki_walk_tw_complete_tweets_m0.json', b'{"top": "A"}')
+    mk(tw / '.hanishiki_media_retry_alice_complete.json', json.dumps({'10': {'tries': 1}}).encode())
+    os.symlink(out / 'secret.jpg', tw / 'media' / 'tweets' / 'link.jpg')
+    os.symlink(out, tw / 'linkdir')
+    mk(A / 'bluesky' / 'bob' / 'media' / 'bob' / 'posts' / '20251103_1200_a (r1).jpg', b'BS-1')
+    mk(A / 'pixiv' / '123_Name' / 'illusts' / '20250101_0000_(Name)t (1001).jpg', b'PX-1001')
+    mk(A / 'youtube' / '.yt_archive.txt', b'youtube aaa\nyoutube bbb\n')
+    mk(A / 'misc' / 'note.txt', b'MISC')
+    # B — 옛 이름 x · bsky
+    tb = B / 'x' / 'alice'
+    mk(tb / 'media' / 'tweets' / '20251103_1420_hi-1(k1).jpg', b'TW-1')          # A 와 같은 바이트
+    mk(tb / 'media' / 'tweets' / '20251104_0000_conf-2(k2).jpg', b'TW-2-B')      # 같은 이름 · 다른 내용
+    mk(tb / 'media' / 'tweets' / NFD_GA, b'GA')
+    mk(tb / '.hanishiki_walk_tw_complete_tweets_m0.json', b'{"top": "B"}')
+    mk(tb / '.hanishiki_media_retry_alice_complete.json', json.dumps({'20': {'tries': 2}, '10': {'tries': 9}}).encode())
+    mk(B / 'bsky' / 'bob' / 'media' / 'bob' / 'posts' / '20251104_1200_b (r2).jpg', b'BS-2')
+    mk(B / 'pixiv' / '123_Name' / 'illusts' / '20250102_0000_(Name)t (1002).jpg', b'PX-1002')
+    mk(B / 'youtube' / '.yt_archive.txt', b'youtube bbb\nyoutube ccc\n')
+    # C — NFC 이름(B 의 NFD 와 같은 파일) · 깨진 엑셀 · 블루스카이 장부
+    mk(Cc / 'twitter' / 'alice' / 'media' / 'tweets' / NFC_GA, b'GA')
+    # T — 모을 곳에 이미 있는 것
+    tt = T / 'twitter' / 'alice'
+    mk(tt / '.hanishiki_walk_tw_complete_tweets_m0.json', b'{"top": "T"}')
+    mk(T / 'youtube' / '.yt_archive.txt', b'youtube zzz\n')
+    mk(T / 'bluesky' / 'bob' / 'media' / 'bob' / 'posts' / '20251101_0000_old (r0).jpg', b'BS-0')
+    if XL:
+        wb_write(tt / 'alice_complete.xlsx', TW_HDR, [['1', 'https://x.com/a/status/1', 'hello', '0', '2025/11/03 14:20']])
+        wb_write(tw / 'alice_complete.xlsx', TW_HDR, [['1', 'https://x.com/a/status/1', 'hello-A', '3', '2025/11/03 14:20'],
+                                                     ['2', 'https://x.com/a/status/2', '', '5', '2025/11/04 00:00']])
+        wb_write(tb / 'alice_complete.xlsx', TW_HDR, [['2', 'https://x.com/a/status/2', 'text-two-B', '7', '2025/11/04 00:00'],
+                                                     ['3', 'https://x.com/a/status/3', '=1+1', '0', '2025/11/05 09:00']])
+        wb_write(A / 'pixiv' / '123_complete.xlsx', ['ID', 'Title'], [['1001', 't']], '0096FA')
+        wb_write(tt / 'alice_likes.xlsx', ['id', 'tweet_url'], [['9', 'u9']])
+        mk(Cc / 'twitter' / 'alice' / 'alice_likes.xlsx', b'PK\x03\x04 broken')
+        wb_write(T / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx', BS_HDR, [['post', 'at://b/1', 'u1', 't1', 'ja', '2025-11-03']], '0085FF')
+        wb_write(Cc / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx', BS_HDR,
+                 [['post', 'at://b/1', 'u1', 'other', 'ja', '2025-11-03'], ['post', 'at://b/2', 'u2', 't2', 'ja', '2025-11-04'],
+                  ['like', 'at://b/1', 'u1', '', 'ja', '2025-11-05']], '0085FF')
+    return A, B, Cc, T
+
+
+def regressions(check, work: Path) -> None:
+    """검토(2026-12-11)의 여덟 가지 — 고친 뒤 다시 생기지 않는지."""
+    R = work / 'regr'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(rtrash)
+
+    def trashed():
+        return sorted(os.listdir(rtrash)) if rtrash.exists() else []
+
+    # ── 1. 모을 곳 안의 폴더가 받은 곳을 가리키는 링크 — 옮기기가 유일한 사본을 휴지통으로 보냈다
+    for name, link_at, link_to in (
+            ('plat', ('twitter',), ('twitter',)),
+            ('acc', ('twitter', 'alice'), ('twitter', 'alice')),
+            ('deep', ('twitter', 'alice', 'media'), ('twitter', 'alice', 'media')),
+            ('alias', ('x',), ('twitter',))):
+        L = R / ('link_' + name)
+        A, T = L / 'A', L / 'T'
+        mk(A / 'twitter' / 'alice' / 'media' / '1.jpg', b'ONLY')
+        lp = T.joinpath(*link_at)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(A.joinpath(*link_to), lp)
+        done, plan = go('run', [(A, 'A')], T, mode='move')
+        check('1 링크(%s) — 모을 곳 안의 폴더가 받은 곳을 가리키면 하지 않는다 · 파일 그대로' % name,
+              not done['ok'] and done.get('why') == cons.OVERLAP_LINK and (A / 'twitter' / 'alice' / 'media' / '1.jpg').read_bytes() == b'ONLY'
+              and not trashed() and any(o['why'] == cons.OVERLAP_LINK for o in plan['flags']['overlap']), (done.get('why'), plan['flags']['overlap'][:2]))
+    # 링크가 받은 곳 밖을 가리켜도(다른 디스크로 옮겨 둔 폴더) 따라가지 않는다
+    L = R / 'link_out'
+    mk(L / 'A' / 'pixiv' / '1_n' / 'a.jpg', b'PA')
+    mk(L / 'elsewhere' / 'a.jpg', b'X')
+    (L / 'T' / 'pixiv').mkdir(parents=True)
+    os.symlink(L / 'elsewhere', L / 'T' / 'pixiv' / '1_n')
+    done, _p = go('plan', [(L / 'A', 'A')], L / 'T')
+    check('1 링크 — 받은 곳 밖을 가리키는 계정 폴더 링크도 거절', not done['ok'] and done.get('why') == cons.OVERLAP_LINK, done.get('why'))
+    # 미리 보기의 막이를 건너뛰어도(그 사이 생긴 링크) 실행이 같은 파일을 휴지통으로 보내지 않는다
+    L = R / 'link_run'
+    A, T = L / 'A', L / 'T'
+    mk(A / 'twitter' / 'bob' / '1.jpg', b'ONLY')
+    mk(A / 'twitter' / 'bob' / '.notes', b'N')
+    T.mkdir(parents=True)
+    os.symlink(A / 'twitter', T / 'twitter')
+    real_ct = cons.Plan.check_tdir
+    cons.Plan.check_tdir = lambda self, tdir, deep: None
+    try:
+        done, _p = go('run', [(A, 'A')], T, mode='move')
+    finally:
+        cons.Plan.check_tdir = real_ct
+    check('1 실행의 막이 — 같은 파일(inode)이면 휴지통으로 보내지 않고 받은 곳에 둔다',
+          (A / 'twitter' / 'bob' / '1.jpg').read_bytes() == b'ONLY' and (A / 'twitter' / 'bob' / '.notes').exists()
+          and not trashed() and done['counts']['trashed'] == 0 and done['counts']['kept_source'] >= 2, (done['counts'], trashed()))
+    check('1 same_file — 링크 · 하드 링크는 같은 파일, 다른 파일은 아님',
+          cons.same_file(str(T / 'twitter' / 'bob' / '1.jpg'), str(A / 'twitter' / 'bob' / '1.jpg'))
+          and not cons.same_file(str(A / 'twitter' / 'bob' / '1.jpg'), str(A / 'twitter' / 'bob' / '.notes')))
+
+    # ── 2. 복사의 되돌리기 — 받은 곳 원본이 없어졌으면 사본을 지우지 않는다(지울 때도 휴지통으로)
+    U = R / 'undo_copy'
+    A, T = U / 'A', U / 'T'
+    mk(A / 'twitter' / 'alice' / '1.jpg', b'PHOTO')
+    mk(A / 'twitter' / 'alice' / '2.jpg', b'PHOTO2')
+    done, _p = go('run', [(A, 'A')], T)
+    shutil.rmtree(A / 'twitter' / 'alice')          # 합친 뒤 받은 곳을 지웠다
+    mk(A / 'twitter' / 'alice' / '2.jpg', b'PHOTO2')  # 하나는 그대로 있다
+    done, _p = go('undo', [], T)
+    check('2 받은 곳 원본이 없어진 사본은 되돌리기가 두고 알린다',
+          (T / 'twitter' / 'alice' / '1.jpg').read_bytes() == b'PHOTO' and done['counts']['conflicts'] == 1 and not done['ok'], done)
+    check('2 원본이 그대로인 사본은 치우되 휴지통으로(지우지 않음)', not (T / 'twitter' / 'alice' / '2.jpg').exists()
+          and '2.jpg' in trashed() and done['counts']['removed'] == 1, (trashed(), done['counts']))
+    mk(A / 'twitter' / 'alice' / '3.jpg', b'ORIG')
+    done, _p = go('run', [(A, 'A')], T)
+    (A / 'twitter' / 'alice' / '3.jpg').write_bytes(b'EDITED')
+    done, _p = go('undo', [], T)
+    check('2 받은 곳 원본이 바뀐 사본도 두고 알린다', (T / 'twitter' / 'alice' / '3.jpg').read_bytes() == b'ORIG' and done['counts']['conflicts'] >= 1, done)
+    # 모든 unlink 살펴보기 — 되돌리기는 무엇이 쓰인 잠금 파일을 지우지 않고, 이어 하기는 기록이 가리키는 '.cons-' 임시 파일이라도
+    #   모을 곳 밖이면 지우지 않는다(기록이 망가지거나 손댄 경우)
+    K = R / 'unlink_audit'
+    A, T = K / 'A', K / 'T'
+    mk(A / 'asked' / 'q' / '1.txt', b'Q1')
+    d1, _p = go('run', [(A, 'A')], T)
+    lockp = T / 'asked' / cons.LOCK_NAME
+    lockp.write_bytes(b'someone wrote here')
+    d2, _p = go('undo', [], T, runId=d1['runId'])
+    check('2 되돌리기 — 이 판이 만든 잠금 파일이라도 무엇이 쓰였으면 지우지 않는다', d2['ok'] and lockp.read_bytes() == b'someone wrote here'
+          and not (T / 'asked' / 'q' / '1.txt').exists(), (d2, files(T)))
+    outside = mk(K / 'elsewhere' / '.cons-victim.part', b'NOT OURS')
+    mk(A / 'asked' / 'q' / '2.txt', b'Q2')
+    jp = T / cons.WORK_DIR / '20261211_000000_feed01.jsonl'
+    jp.parent.mkdir(parents=True, exist_ok=True)
+    jp.write_text(json.dumps({'op': 'run', 'state': 'start', 'run': jp.stem, 't': 1.0,
+                              'cfg': {'sources': [{'path': str(A), 'label': 'A'}], 'target': str(T), 'platforms': ['asked'], 'mode': 'copy'}}) + '\n'
+                  + json.dumps({'seq': 1, 'op': 'copy', 'state': 'start', 'src': str(A / 'asked' / 'q' / '2.txt'),
+                                'dst': str(T / 'asked' / 'q' / '2.txt'), 'hash': 'x', 'tmp': str(outside)}) + '\n', encoding='utf-8')
+    d3, _p = go('resume', [], T, runId=jp.stem)
+    check('2 이어 하기 — 모을 곳 밖의 임시 이름 파일은 지우지 않는다 · 나머지는 마저 한다', outside.read_bytes() == b'NOT OURS'
+          and d3['ok'] and (T / 'asked' / 'q' / '2.txt').read_bytes() == b'Q2', (d3, outside.exists()))
+    if XL:
+        X = R / 'undo_merge'
+        wb_write(X / 'A' / 'tumblr' / 'b' / 'b.xlsx', ['ID', 'text'], [['2', 'two']])
+        wb_write(X / 'T' / 'tumblr' / 'b' / 'b.xlsx', ['ID', 'text'], [['1', 'one']])
+        done, _p = go('run', [(X / 'A', 'A')], X / 'T')
+        os.unlink(X / 'A' / 'tumblr' / 'b' / 'b.xlsx')
+        done, _p = go('undo', [], X / 'T')
+        ids = sorted(r[0][0] for r in wb_rows(X / 'T' / 'tumblr' / 'b' / 'b.xlsx'))
+        check('2 받은 곳 장부가 없어지면 합친 장부를 되돌리지 않는다(그 줄의 유일한 사본)', ids == ['1', '2'] and done['counts']['conflicts'] == 1, (ids, done))
+
+    # ── 3+4. 장부 — 받은 곳에만 있는 칸 · 다른 시트 · ID 없는 줄
+    if XL:
+        X = R / 'xl_cols'
+        wb_write(X / 'A' / 'tumblr' / 'bob' / 'bob.xlsx', ['id', 'text', 'note'], [['1', 'a', 'SRC NOTE'], ['2', 'b', 'KEEP ME']])
+        wb_write(X / 'T' / 'tumblr' / 'bob' / 'bob.xlsx', ['id', 'text'], [['1', 'a']])
+        done, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+        wb = openpyxl.load_workbook(X / 'T' / 'tumblr' / 'bob' / 'bob.xlsx')
+        rows = [[c.value for c in r] for r in wb.active.iter_rows()]
+        check('3 받은 곳에만 있는 칸(note)은 모을 곳 머리 끝에 붙이고 값을 옮긴다', rows == [['id', 'text', 'note'], ['1', 'a', 'SRC NOTE'], ['2', 'b', 'KEEP ME']], rows)
+        check('3 모두 담았으면 옮기기는 받은 곳 장부를 휴지통으로', done['ok'] and 'bob.xlsx' in trashed()
+              and not (X / 'A' / 'tumblr' / 'bob' / 'bob.xlsx').exists(), (done['counts'], trashed()))
+        # 트위터 — r56 전의 30칸 장부에 38칸 장부를 합친다(칸 번호로 읽으므로 tweetColumns 자리에)
+        old, new = list(cons.TWEET_COLUMNS[:30]), list(cons.TWEET_COLUMNS)
+
+        def trow(i, extra=None):
+            r = {c: '' for c in new}
+            r.update(id=str(i), tweet_url='u%d' % i, text='t%d' % i, created_at='2025/11/0%d 00:00' % i)
+            r.update(extra or {})
+            return r
+        X = R / 'xl_tw'
+        wb_write(X / 'T' / 'twitter' / 'al' / 'al_complete.xlsx', old, [[trow(1)[c] for c in old]])
+        wb_write(X / 'A' / 'twitter' / 'al' / 'al_complete.xlsx', new,
+                 [[trow(2, {'alt_text': 'ALT2', 'article_text': 'ARTICLE2'})[c] for c in new],
+                  [trow(1, {'alt_text': 'ALT1'})[c] for c in new]])
+        done, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+        wb = openpyxl.load_workbook(X / 'T' / 'twitter' / 'al' / 'al_complete.xlsx')
+        ws = wb.active
+        hdr = [c.value for c in ws[1]]
+        byid = {str(r[0]): r for r in ws.iter_rows(min_row=2, values_only=True)}
+        check('4 트위터 30칸 장부 — 새 칸 8개를 tweetColumns 차례로 붙이고 ALT · ARTICLE 값을 담는다',
+              hdr == new and byid['2'][new.index('alt_text')] == 'ALT2' and byid['2'][new.index('article_text')] == 'ARTICLE2'
+              and byid['1'][new.index('alt_text')] == 'ALT1', (hdr[28:], byid.get('2')))
+        check('4 모두 담겼으니 받은 곳 장부는 휴지통으로', 'al_complete.xlsx' in trashed() and done['counts']['kept_source'] == 0, done['counts'])
+        # 트위터 — 칸 차례가 수집기와 다른 장부에는 칸을 붙이지 않는다 → 받은 곳 장부를 두고 옆에도
+        X = R / 'xl_tw_odd'
+        odd = ['id', 'text', 'tweet_url', 'created_at', 'bookmark_count']
+        wb_write(X / 'T' / 'twitter' / 'q' / 'q_complete.xlsx', odd, [['1', 't', 'u', '2025/11/01 00:00', '0']])
+        wb_write(X / 'A' / 'twitter' / 'q' / 'q_complete.xlsx', odd + ['alt_text'], [['2', 't2', 'u2', '2025/11/02 00:00', '0', 'ALT']])
+        done, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+        check('4 칸을 붙이지 못하면 받은 곳 장부는 그대로 · 모을 곳 옆에 (from A)', (X / 'A' / 'twitter' / 'q' / 'q_complete.xlsx').exists()
+              and (X / 'T' / 'twitter' / 'q' / 'q_complete (from A).xlsx').exists() and done['counts']['kept_source'] == 1
+              and 'q_complete.xlsx' not in trashed(), (done['counts'], files(X / 'T')))
+        # 다른 시트 · ID 없는 줄
+        for name, build_src, why in (('sheet', 'sheet', '다른 시트'), ('nokey', 'nokey', 'ID 가 빈 줄')):
+            X = R / ('xl_' + name)
+            src = X / 'A' / 'tumblr' / 'c' / 'c.xlsx'
+            wb_write(X / 'T' / 'tumblr' / 'c' / 'c.xlsx', ['ID', 'text'], [['1', 'one']])
+            wb_write(src, ['ID', 'text'], [['2', 'two']] + ([['', 'NO KEY ROW']] if build_src == 'nokey' else []))
+            if build_src == 'sheet':
+                wb = openpyxl.load_workbook(src)
+                wb.create_sheet('media').append(['m9', 'media row'])
+                wb.save(src)
+            EVENTS.clear()
+            done, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+            ids = sorted(r[0][0] for r in wb_rows(X / 'T' / 'tumblr' / 'c' / 'c.xlsx'))
+            ev = [e for e in EVENTS if e['ev'] == 'xlsx' and e.get('kept_as')]
+            check('3 %s — 합칠 수 있는 줄은 합치고, 받은 곳 장부는 휴지통으로 보내지 않고 옆에도 둔다(까닭 알림)' % why,
+                  ids == ['1', '2'] and src.exists() and 'c.xlsx' not in trashed()
+                  and (X / 'T' / 'tumblr' / 'c' / 'c (from A).xlsx').read_bytes() == src.read_bytes()
+                  and ev and why in ev[0].get('why', ''), (ids, done['counts'], [e.get('why') for e in ev]))
+        X = R / 'xl_cov'
+        wb_write(X / 's.xlsx', ['id', 'text', 'x'], [['1', 'a', 'X1']])
+        wb_write(X / 't.xlsx', ['id', 'text'], [['1', 'a']])
+        gaps = cons.coverage(str(X / 's.xlsx'), str(X / 't.xlsx'), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0]})
+        check('3 coverage — 담기지 않은 칸을 찾는다', gaps and 'x' in gaps[0], gaps)
+
+    # ── 5. 'start' — 기록을 만든 바로 뒤에 runId 를 알린다 · runId 없이 이어 하기 · 되돌리기는 가장 새 판을 고른다
+    S = R / 'start'
+    A, T = S / 'A', S / 'T'
+    mk(A / 'instagram' / 'u' / 'a.jpg', b'RUN-A')
+    done_a, _p = go('run', [(A, 'A')], T)
+    st = [e for e in EVENTS if e['ev'] == 'start']
+    check("5 'start' 가 'done' 보다 먼저 · 같은 runId · 그 기록이 있다", st and EVENTS.index(st[0]) < EVENTS.index(next(e for e in EVENTS if e['ev'] == 'done'))
+          and st[0]['runId'] == done_a['runId'] and st[0]['cmd'] == 'run' and (T / cons.WORK_DIR / (done_a['runId'] + '.jsonl')).exists(), st)
+    for i in range(4):
+        mk(A / 'instagram' / 'u' / ('b%d.jpg' % i), b'RUN-B%d' % i)
+    real_run_op = cons.Runner.run_op
+    n = []
+
+    def kill_after(self, op):   # 앱이 끝나며 도우미를 내린 것처럼 — 'done' 없이 끊긴다
+        real_run_op(self, op)
+        n.append(1)
+        if len(n) == 2:
+            raise KeyboardInterrupt
+    cons.Runner.run_op = kill_after
+    EVENTS.clear()
+    try:
+        cons.handle(dict(cmd='run', target=str(T), sources=[{'path': str(A), 'label': 'A'}]))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cons.Runner.run_op = real_run_op
+    st_b = [e for e in EVENTS if e['ev'] == 'start']
+    check("5 끊긴 판도 'start' 로 runId 를 알렸다('done' 없음)", st_b and not any(e['ev'] == 'done' for e in EVENTS), EVENTS[-3:])
+    done, _p = go('undo', [], T)
+    check('5 runId 없이 되돌리기 — 끊긴 판(B)을 되돌리고 앞 판(A)의 사본은 둔다', st_b and done.get('runId') == st_b[0]['runId']
+          and (T / 'instagram' / 'u' / 'a.jpg').exists() and not list((T / 'instagram' / 'u').glob('b*.jpg')), (done, files(T)))
+
+    # ── 6. 한 일이 없는 판 — runId 를 돌려주지 않는다(지운 기록) · 앞 판의 되돌리기가 그대로 된다
+    E = R / 'empty'
+    mk(E / 'A' / 'fanbox' / 'c' / '1.jpg', b'E1')
+    d1, _p = go('run', [(E / 'A', 'A')], E / 'T')
+    d2, _p = go('run', [(E / 'A', 'A')], E / 'T')
+    check('6 다시 돌림(한 일 없음) — empty · runId 없음 · 기록 하나', d2.get('empty') is True and 'runId' not in d2
+          and len(cons.journals(E / 'T')) == 1, d2)
+    d3, _p = go('undo', [], E / 'T', runId=d1['runId'])
+    check('6 앞 판의 runId 로 되돌리기가 된다', d3['ok'] and not (E / 'T' / 'fanbox' / 'c' / '1.jpg').exists(), d3)
+
+    # ── 7. 플랫폼을 하나도 고르지 않음 — '모두' 가 아니라 거절. 칸이 없을 때만 모두
+    P = R / 'plats'
+    mk(P / 'A' / 'twitter' / 'a' / '1.jpg', b'1')
+    mk(P / 'A' / 'pixiv' / 'p' / '1.jpg', b'2')
+    d, plan = go('plan', [(P / 'A', 'A')], P / 'T', platforms=[], mode='move')
+    check("7 빈 플랫폼 목록은 거절(모두가 아님)", not d['ok'] and d.get('why') == cons.NO_PLATFORM and plan['totals']['new'] == 0, d)
+    d, _p = go('run', [(P / 'A', 'A')], P / 'T', platforms=[], mode='move')
+    check('7 빈 목록으로 실행도 거절 · 아무것도 옮기지 않는다', not d['ok'] and d.get('why') == cons.NO_PLATFORM
+          and (P / 'A' / 'twitter' / 'a' / '1.jpg').exists() and not (P / 'T').exists(), d)
+    d, _p = go('plan', [(P / 'A', 'A')], P / 'T', platforms=['nothing'])
+    check('7 모르는 이름뿐인 목록도 거절', not d['ok'] and d.get('why') == cons.NO_PLATFORM, d)
+    d, plan = go('plan', [(P / 'A', 'A')], P / 'T')
+    check("7 칸이 아예 없을 때(손으로 부름)만 모든 플랫폼", d['ok'] and set(plan['platforms']) == {'twitter', 'pixiv'}, plan['platforms'])
+
+    # ── 8. 숨은 파일 · 표시 — 다르면 휴지통으로 보내지 않는다
+    H = R / 'hidden'
+    A, T = H / 'A', H / 'T'
+    al, tl = A / 'twitter' / 'alice', T / 'twitter' / 'alice'
+    mk(al / '.notes', b'SOURCE NOTES')
+    mk(tl / '.notes', b'TARGET NOTES')
+    mk(al / '.same', b'SAME')
+    mk(tl / '.same', b'SAME')
+    mk(al / '.hanishiki_walk_tw_a.json', b'{"top":"A"}')
+    mk(tl / '.hanishiki_walk_tw_a.json', b'{"top":"T"}')
+    mk(al / '.hanishiki_floor_b.json', b'{"f":1}')
+    mk(tl / '.hanishiki_floor_b.json', b'{"f":1}')
+    mk(al / '.hanishiki_media_retry_a.json', json.dumps({'1': {}, '2': {}}).encode())
+    mk(tl / '.hanishiki_media_retry_a.json', json.dumps({'1': {'tries': 3}}).encode())
+    mk(al / '.hanishiki_media_retry_bad.json', json.dumps({'1': {}}).encode())
+    mk(tl / '.hanishiki_media_retry_bad.json', json.dumps([1, 2]).encode())   # 꼴이 달라 합치지 못함
+    before_t = {p.name: p.read_bytes() for p in tl.iterdir()}
+    done, _p = go('run', [(A, 'A')], T, mode='move')
+    left = sorted(p.name for p in al.iterdir())
+    check('8 다른 숨은 파일 · 다른 걸음 표시 · 합치지 못한 장부는 받은 곳에 그대로(휴지통 아님)',
+          left == ['.hanishiki_media_retry_bad.json', '.hanishiki_walk_tw_a.json', '.notes']
+          and not {'.notes', '.hanishiki_walk_tw_a.json', '.hanishiki_media_retry_bad.json'} & set(trashed()), (left, trashed()))
+    check('8 모을 곳의 숨은 파일 · 표시는 그대로', (tl / '.notes').read_bytes() == before_t['.notes']
+          and (tl / '.hanishiki_walk_tw_a.json').read_bytes() == before_t['.hanishiki_walk_tw_a.json'])
+    check('8 같은 바이트(.same · 같은 floor)와 모두 합친 다시 받을 목록만 휴지통으로',
+          {'.same', '.hanishiki_floor_b.json', '.hanishiki_media_retry_a.json'} <= set(trashed())
+          and set(json.loads((tl / '.hanishiki_media_retry_a.json').read_text())) == {'1', '2'}, trashed())
+    check('8 받은 곳에 둔 것을 센다(kept_source 3)', done['counts']['kept_source'] == 3, done['counts'])
+    check('8 union_covers — 빠진 ID 가 있으면 아니다', not cons.union_covers('union_json', str(al / '.hanishiki_media_retry_bad.json'),
+                                                                       str(tl / '.hanishiki_media_retry_bad.json')))
+    shutil.rmtree(R, ignore_errors=True)
+
+
+def main() -> int:
+    check = C.Checks()
+    if not XL:
+        print('  ⚠ openpyxl 이 없어(이 파이썬 · 번들 파이썬 모두) 엑셀 합치기 갈래는 건너뜁니다', flush=True)
+    work = C.work_dir('unit_consolidate')
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    trash = work / 'trash'
+    real_trash = cons.trash_dir_for
+    cons.trash_dir_for = lambda p: str(trash)   # 진짜 휴지통 대신
+
+    # ── 미리 보기 — 받은 곳 셋
+    W = work / 'three'
+    A, B, Cc, T = build3(W)
+    S3 = [(A, 'A'), (B, 'B'), (Cc, 'C')]
+    src_before = {str(p): snap(p) for p, _l in S3}
+    t_before = snap(T)
+    done, plan = go('plan', S3, T)
+    tot = plan['totals']
+    want = {'new': 8 if XL else 7, 'same': 2, 'conflict': 1, 'xlsx': 4 if XL else 0, 'state': 6, 'skipped': 4}
+    check('미리 보기 갈래 수 — 새것 · 같음 · 이름 겹침 · 엑셀 · 숨은 표시 · 건너뜀', all(tot[k] == v for k, v in want.items()),
+          ({k: tot[k] for k in want}, want))
+    check('미리 보기는 아무것도 바꾸지 않는다(받은 곳 · 모을 곳 그대로)',
+          snap(T) == t_before and all(snap(p) == src_before[str(p)] for p, _l in S3))
+    check("옛 이름 x · bsky 는 twitter · bluesky 로 센다", set(plan['platforms']) == {'twitter', 'bluesky', 'pixiv', 'youtube'}
+          and 'alice' in plan['platforms']['twitter']['accounts'], sorted(plan['platforms']))
+    check('모르는 맨 위 폴더(misc)는 두고 알린다', any(u['name'] == 'misc' for u in plan['flags']['unknown']), plan['flags']['unknown'])
+    check("이름 겹침은 '(2)' 로 미리 알린다", [os.path.basename(c['dst']) for c in plan['conflicts']] == ['20251104_0000_conf-2(k2) (2).jpg'],
+          plan['conflicts'])
+    if XL:
+        check("깨진 엑셀은 미리 보기에서 '(from C)' 로", [os.path.basename(k['kept_as']) for k in plan['kept_as']] == ['alice_likes (from C).xlsx'],
+              plan['kept_as'])
+    check('링크는 따라가지 않는다(파일 링크 · 폴더 링크 둘 다 건너뜀)', plan['flags']['links'] == 2, plan['flags'])
+
+    # ── 복사
+    done, plan = go('run', S3, T)
+    rid = done.get('runId', '')
+    check('복사 — 끝남', done['ok'] and done['counts']['errors'] == 0, done)
+    check('복사 — 받은 곳은 바이트 · 시각 그대로', all(snap(p) == src_before[str(p)] for p, _l in S3))
+    tw = T / 'twitter' / 'alice' / 'media' / 'tweets'
+    check("이름 겹침은 '(2)' 로 · 원래 것은 그대로", (tw / '20251104_0000_conf-2(k2).jpg').read_bytes() == b'TW-2-A'
+          and (tw / '20251104_0000_conf-2(k2) (2).jpg').read_bytes() == b'TW-2-B')
+    ga = [n for n in os.listdir(tw) if unicodedata.normalize('NFC', n) == NFC_GA]
+    check('NFC/NFD 이름 — 같은 파일은 한 번만', len(ga) == 1 and (tw / ga[0]).read_bytes() == b'GA', ga)
+    check('링크는 따라가지 않는다(모을 곳에 링크 · 링크 너머 파일 없음)',
+          not (tw / 'link.jpg').exists() and not (T / 'twitter' / 'alice' / 'linkdir').exists()
+          and not any(v == ('OUTSIDE',) or (isinstance(v, tuple) and v[0] == b'OUTSIDE') for v in snap(T).values()))
+    check("x → twitter · bsky → bluesky (옛 이름 폴더를 만들지 않는다)", not (T / 'x').exists() and not (T / 'bsky').exists()
+          and (T / 'bluesky' / 'bob' / 'media' / 'bob' / 'posts' / '20251104_1200_b (r2).jpg').read_bytes() == b'BS-2')
+    check('임시 · .DS_Store · 모르는 폴더는 가져오지 않는다', not any(k.endswith(('.part', '.DS_Store')) for k in files(T)) and not (T / 'misc').exists())
+    check('걸음 표시는 모을 곳의 것만', (T / 'twitter' / 'alice' / '.hanishiki_walk_tw_complete_tweets_m0.json').read_bytes() == b'{"top": "T"}'
+          and [k for k in files(T) if '.hanishiki_walk_' in k] == ['twitter/alice/.hanishiki_walk_tw_complete_tweets_m0.json'])
+    retry = json.loads((T / 'twitter' / 'alice' / '.hanishiki_media_retry_alice_complete.json').read_text())
+    check('다시 받을 목록은 ID 를 합친다(같은 ID 면 모을 곳 쪽 기록)', set(retry) == {'10', '20'} and retry['10']['tries'] == 1, retry)
+    arch = (T / 'youtube' / '.yt_archive.txt').read_text().splitlines()
+    check('yt-dlp 장부는 줄을 합친다(모을 곳 줄이 먼저)', arch == ['youtube zzz', 'youtube aaa', 'youtube bbb', 'youtube ccc'], arch)
+    check('임시 파일이 남지 않는다', not temps(T), temps(T))
+    if XL:
+        x = T / 'twitter' / 'alice' / 'alice_complete.xlsx'
+        rows = wb_rows(x)
+        ids = [r[0][0] for r in rows]
+        r2 = next(r for r in rows if r[0][0] == '2')
+        r1 = next(r for r in rows if r[0][0] == '1')
+        r3 = next(r for r in rows if r[0][0] == '3')
+        check('엑셀 — 키의 합 · 트위터 장부는 created_at 내림차순', ids == ['3', '2', '1'], ids)
+        check('엑셀 — 같은 ID 는 모을 곳 줄이 이기고 빈칸만 채운다', r1[2][0] == 'hello' and r2[2][0] == 'text-two-B' and r2[3][0] == '5',
+              (r1, r2))
+        check("엑셀 — '=' 로 시작하는 글은 글(수식 아님)", r3[2] == ('=1+1', 's'), r3[2])
+        wb = openpyxl.load_workbook(x)
+        ws = wb.active
+        check('엑셀 — 머리 줄 · 꾸밈 · 칸 너비 그대로', [c.value for c in ws[1]] == TW_HDR and ws['A1'].font.bold
+              and ws['A1'].fill.fgColor.rgb.endswith('0070C0') and ws.column_dimensions['C'].width == 55)
+        bk = T / cons.WORK_DIR / rid / 'xlsx_backup' / 'twitter' / 'alice' / 'alice_complete.xlsx'
+        check('엑셀 — 합치기 전 원본을 떠 둔다(한 번만 · 원래 바이트)', bk.exists() and bk.read_bytes() == t_before['twitter/alice/alice_complete.xlsx'][0])
+        keys = [(r[0][0], r[1][0]) for r in wb_rows(T / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx')]
+        check('엑셀 — 블루스카이는 (type, uri) 로', sorted(keys) == [('like', 'at://b/1'), ('post', 'at://b/1'), ('post', 'at://b/2')], keys)
+        check("엑셀 — 읽지 못한 장부는 합치지 않고 '(from C)' 로 옆에",
+              (T / 'twitter' / 'alice' / 'alice_likes (from C).xlsx').read_bytes() == b'PK\x03\x04 broken'
+              and (T / 'twitter' / 'alice' / 'alice_likes.xlsx').read_bytes() == t_before['twitter/alice/alice_likes.xlsx'][0])
+        check('엑셀 — 새 장부(모을 곳에 없음)는 그대로 복사', (T / 'pixiv' / '123_complete.xlsx').exists())
+        check("엑셀 — xlsx 알림(합친 줄 수 · 옆에 둔 이름)", any(e['ev'] == 'xlsx' and e.get('merged_rows') == 2 for e in EVENTS)
+              and any(e['ev'] == 'xlsx' and e.get('kept_as') for e in EVENTS))
+    nj = len(cons.journals(T))
+    done2, _p = go('run', S3, T)
+    c2 = done2['counts']
+    check('다시 돌리면 할 일 없음(둔 것 0 · 합친 것 0 · 새 기록 없음)', done2['ok'] and c2['placed'] == 0 and c2['merged'] == 0
+          and c2['unions'] == 0 and c2['conflict'] == 0 and len(cons.journals(T)) == nj, (c2, len(cons.journals(T)), nj))
+    done3, _p = go('undo', [], T)
+    check('되돌리기(복사) — 모을 곳이 처음 그대로(합친 장부는 떠 둔 원본으로)', done3['ok'] and snap(T) == t_before,
+          (done3, sorted(set(snap(T)) ^ set(t_before))))
+    check('되돌리기(복사) — 받은 곳 그대로', all(snap(p) == src_before[str(p)] for p, _l in S3))
+    tr = sorted(os.listdir(trash)) if trash.exists() else []
+    check('되돌리기(복사) — 치운 사본 · 합친 장부는 휴지통으로(아주 지우지 않음)', '20251103_1420_hi-1(k1).jpg' in tr and 'ガ.jpg' in
+          [unicodedata.normalize('NFC', x) for x in tr] and (not XL or 'alice_complete.xlsx' in tr), tr)
+    shutil.rmtree(trash, ignore_errors=True)
+    done4, _p = go('undo', [], T)
+    check('되돌린 판은 다시 되돌리지 않는다', not done4['ok'] and '되돌릴 합치기가 없습니다' in done4.get('why', ''), done4)
+
+    # openpyxl 이 없는 파이썬(/usr/bin/python3 로 떨어짐) — 합치지 않고 옆에
+    W2 = work / 'noxl'
+    mk(W2 / 'S' / 'twitter' / 'u' / 'u_complete.xlsx', b'SRC-XLSX')
+    mk(W2 / 'T' / 'twitter' / 'u' / 'u_complete.xlsx', b'TGT-XLSX')
+    real_op = cons._openpyxl
+    cons._openpyxl = lambda: None
+    try:
+        done, plan = go('run', [(W2 / 'S', 'S')], W2 / 'T')
+    finally:
+        cons._openpyxl = real_op
+    check("openpyxl 이 없으면 합치지 않고 '(from S)' 로", done['ok'] and (W2 / 'T' / 'twitter' / 'u' / 'u_complete (from S).xlsx').read_bytes() == b'SRC-XLSX'
+          and (W2 / 'T' / 'twitter' / 'u' / 'u_complete.xlsx').read_bytes() == b'TGT-XLSX', done)
+
+    # ── 옮기기 — 같은 디스크는 이름 바꾸기
+    def build_move(M: Path):
+        MA, MB, MT = M / 'MA', M / 'MB', M / 'MT'
+        mk(MA / 'twitter' / 'carol' / 'media' / 'a.jpg', b'A-bytes')
+        mk(MA / 'twitter' / 'carol' / 'media' / 'b.jpg', b'B-bytes')
+        mk(MA / 'twitter' / 'carol' / '.hanishiki_walk_tw_x.json', b'{"top": "MA"}')
+        mk(MB / 'twitter' / 'carol' / 'media' / 'a.jpg', b'A-bytes')     # 같은 바이트 — 받은 곳 쪽은 휴지통으로
+        mk(MB / 'twitter' / 'carol' / 'media' / 'c.jpg', b'C-bytes')
+        mk(MB / 'twitter' / 'carol' / 'media' / 'tmp.part', b'PART')      # 건너뜀 — 받은 곳에 남는다
+        mk(MT / 'twitter' / 'carol' / '.keep', b'')
+        if XL:
+            wb_write(MA / 'twitter' / 'carol' / 'carol_complete.xlsx', TW_HDR, [['5', 'u5', 'five', '0', '2025/11/06 00:00']])
+            wb_write(MT / 'twitter' / 'carol' / 'carol_complete.xlsx', TW_HDR, [['4', 'u4', 'four', '0', '2025/11/01 00:00']])
+        return MA, MB, MT
+
+    M = work / 'move1'
+    MA, MB, MT = build_move(M)
+    before = {k: snap(M / k) for k in ('MA', 'MB', 'MT')}
+    renames = []
+    real_mr = cons._move_rename
+    cons._move_rename = lambda s, d: (renames.append(s), real_mr(s, d))[1]
+    try:
+        done, plan = go('run', [(MA, 'MA'), (MB, 'MB')], MT, mode='move')
+    finally:
+        cons._move_rename = real_mr
+    got = files(MT)
+    check('옮기기 — 같은 디스크는 이름 바꾸기(복사 없음)', done['ok'] and done['counts']['renamed'] == 3 and done['counts']['copied'] == 0
+          and done['counts']['cloned'] == 0 and len(renames) == 3, (done, renames))
+    check('옮기기 — 모을 곳에 모두', {'twitter/carol/media/a.jpg', 'twitter/carol/media/b.jpg', 'twitter/carol/media/c.jpg'} <= set(got), got)
+    trashed = sorted(os.listdir(trash)) if trash.exists() else []
+    check('옮기기 — 같은 바이트 · 받은 곳의 걸음 표시 · 합친 장부의 원본은 휴지통으로(지우지 않음)',
+          sorted(trashed) == sorted(['a.jpg', '.hanishiki_walk_tw_x.json'] + (['carol_complete.xlsx'] if XL else [])), trashed)
+    check('옮기기 — 걸음 표시는 가져오지 않는다', '.hanishiki_walk_tw_x.json' not in ' '.join(got), got)
+    check('옮기기 — 빈 폴더만 지운다(받은 곳 맨 위는 남고, 건너뛴 파일이 있는 폴더도 남는다)',
+          MA.is_dir() and not (MA / 'twitter').exists() and (MB / 'twitter' / 'carol' / 'media' / 'tmp.part').exists())
+    done, _p = go('undo', [], MT)
+    check('되돌리기(옮기기) — 받은 곳 · 모을 곳 모두 처음 그대로', done['ok'] and all(snap(M / k) == before[k] for k in before),
+          (done, {k: sorted(set(snap(M / k)) ^ set(before[k])) for k in before}))
+    check('되돌리기(옮기기) — 휴지통에서 돌아옴(남는 것은 되돌리며 치운 합친 장부뿐)',
+          sorted(os.listdir(trash) if trash.exists() else []) == (['carol_complete.xlsx'] if XL else []), os.listdir(trash) if trash.exists() else [])
+
+    # ── 옮기기 — 다른 디스크(EXDEV 로 흉내): 복사 → 확인 → 휴지통. 확인에 실패한 것은 받은 곳에 남는다
+    M = work / 'move2'
+    MA, MB, MT = build_move(M)
+    before = {k: snap(M / k) for k in ('MA', 'MB', 'MT')}
+
+    def exdev(_s, _d):
+        raise OSError(errno.EXDEV, 'cross-device')
+    real_sha = cons.sha256_of
+    bad = []
+
+    def sha_once_bad(p):
+        if os.path.basename(p).startswith('.cons-') and not bad:
+            bad.append(p)
+            return 'f' * 64
+        return real_sha(p)
+    cons._move_rename = exdev
+    cons.sha256_of = sha_once_bad
+    try:
+        done, plan = go('run', [(MA, 'MA'), (MB, 'MB')], MT, mode='move')
+    finally:
+        cons._move_rename = real_mr
+        cons.sha256_of = real_sha
+    check('다른 디스크 — 복사 길로(이름 바꾸기 아님)', done['counts']['renamed'] == 0 and done['counts']['placed'] == 3, done['counts'])
+    check('지문이 다르면 받은 곳을 그대로 둔다(첫 파일 a.jpg)', (MA / 'twitter' / 'carol' / 'media' / 'a.jpg').read_bytes() == b'A-bytes'
+          and done['counts']['kept_source'] >= 1 and not done['ok'], done)
+    check('확인된 것만 휴지통으로 · 모을 곳에는 모두(a.jpg 는 MB 쪽에서)', {'b.jpg', 'c.jpg', 'a.jpg'} <= set(os.listdir(trash))
+          and {'twitter/carol/media/a.jpg', 'twitter/carol/media/b.jpg', 'twitter/carol/media/c.jpg'} <= set(files(MT)), (os.listdir(trash), files(MT)))
+    check('임시 파일이 남지 않는다(지문이 다른 사본도 지움)', not temps(MT), temps(MT))
+    done, _p = go('undo', [], MT)
+    check('되돌리기(다른 디스크 옮기기) — 처음 그대로', done['ok'] and all(snap(M / k) == before[k] for k in before),
+          (done, {k: sorted(set(snap(M / k)) ^ set(before[k])) for k in before}))
+
+    # ── 멈춘 뒤 이어 하기
+    SR = work / 'resume'
+    for i in range(6):
+        mk(SR / 'S' / 'instagram' / 'u' / 'posts' / ('%d.jpg' % i), b'IG-%d' % i)
+    ST = SR / 'T'
+    ST.mkdir(parents=True)
+    t0 = snap(ST)
+    calls = []
+    real_run_op = cons.Runner.run_op
+
+    def stop_after(self, op):
+        real_run_op(self, op)
+        calls.append(op['src'])
+        if len(calls) == 2:
+            org.STOP.set()
+    cons.Runner.run_op = stop_after
+    try:
+        done, _p = go('run', [(SR / 'S', 'S')], ST)
+    finally:
+        cons.Runner.run_op = real_run_op
+        org.STOP.clear()
+    rid = done.get('runId', '')
+    check('멈춤 — 하던 파일까지 끝내고 멈춘다', done.get('stopped') and len(files(ST / 'instagram')) == 2, (done, files(ST)))
+    # 죽은 판처럼 — 반쯤 쓴 임시 파일과 'start' 만 있는 기록 한 줄
+    orphan = ST / 'instagram' / 'u' / 'posts' / ('.cons-%s-1-999.part' % rid)
+    mk(orphan, b'HALF')
+    jp = ST / cons.WORK_DIR / (rid + '.jsonl')
+    with open(jp, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'seq': 9999, 'op': 'copy', 'state': 'start', 'src': str(SR / 'S' / 'instagram' / 'u' / 'posts' / '5.jpg'),
+                            'dst': str(ST / 'instagram' / 'u' / 'posts' / '5.jpg'), 'tmp': str(orphan), 'hash': 'x'}) + '\n')
+    done, _p = go('resume', [], ST)
+    metas, ents = cons.read_journal(str(jp))
+    check('이어 하기 — 끝남 · 6개 모두', done['ok'] and len(files(ST / 'instagram')) == 6, (done, files(ST)))
+    check('이어 하기 — 임시 파일 없음', not temps(ST), temps(ST))
+    check("이어 하기 — 기록의 모든 일이 끝남(done · void) · 판 끝 표시", all(e.get('state') in ('done', 'void') for e in ents.values())
+          and any(m.get('op') == 'run' and m.get('state') == 'done' for m in metas), [e for e in ents.values() if e.get('state') == 'start'])
+    done, _p = go('resume', [], ST)
+    check('끝난 판은 다시 이어 하지 않는다', not done['ok'] and '이어 할 합치기가 없습니다' in done.get('why', ''), done)
+    done, _p = go('undo', [], ST)
+    check('되돌리기(이어 한 판) — 처음 그대로', done['ok'] and snap(ST) == t0, sorted(set(snap(ST)) ^ set(t0)))
+
+    # ── 빈 공간이 모자라면 시작하지 않는다(다른 디스크에서 복사할 바이트 + 10GB)
+    SP = work / 'space'
+    mk(SP / 'S' / 'tumblr' / 'blog' / 'photo' / 'p.jpg', b'P' * 1000)
+    real_dev, real_vfs = cons._dev, os.statvfs
+
+    class FakeVfs:
+        f_bavail, f_frsize = 1000, 4096
+    cons._dev = lambda p: -1                      # 모든 받은 파일이 다른 디스크에 있는 것처럼
+    os.statvfs = lambda p: FakeVfs()
+    try:
+        done, plan = go('run', [(SP / 'S', 'S')], SP / 'T')
+    finally:
+        cons._dev, os.statvfs = real_dev, real_vfs
+    check('빈 공간이 모자라면 시작하지 않는다', not done['ok'] and cons.NEED in done.get('why', '') and not plan['space']['ok']
+          and plan['space']['need'] == 1000 and not (SP / 'T').exists(), (done, plan['space']))
+
+    # ── 겹침 — 모을 곳이 받은 곳 안(아직 없는 폴더 · 있는 폴더 둘 다)
+    OV = work / 'overlap'
+    mk(OV / 'S' / 'twitter' / 'a' / '1.jpg', b'1')
+    done, plan = go('run', [(OV / 'S', 'S')], OV / 'S' / 'merged')
+    check('모을 곳이 받은 곳 안(새 폴더)이면 하지 않는다', not done['ok'] and done.get('why') == cons.OVERLAP and not (OV / 'S' / 'merged').exists(), done)
+    (OV / 'S' / 'twitter' / 'a' / 'sub').mkdir()
+    done, plan = go('run', [(OV / 'S', 'S')], OV / 'S' / 'twitter' / 'a' / 'sub')
+    check('모을 곳이 받은 곳 안(있는 폴더)이면 하지 않는다', not done['ok'] and done.get('why') == cons.OVERLAP, done)
+    done, plan = go('plan', [(OV / 'S', 'S'), (OV / 'S' / 'twitter', 'S2')], OV / 'T')
+    check('받은 곳끼리 겹치면 하지 않는다', not done['ok'] and done.get('why') == cons.OVERLAP_SRC, done)
+
+    # ── 빠진 디스크 · 응답 없는 마운트 — 들여다보지 않고 알린다. 다른 받은 곳은 그대로 합친다
+    DM = work / 'dead'
+    duck = DM / 'duck' / 'conn'
+    mk(duck / 'save' / 'twitter' / 'zed' / 'z.jpg', b'Z')
+    mk(DM / 'live' / 'twitter' / 'zed' / 'l.jpg', b'L')
+    real_net, real_probe = org._net_mount, org._probe_alive
+    org._net_mount = lambda p: ('duck', str(duck)) if str(p).startswith(str(duck)) else (None, None)
+    org._probe_alive = lambda mp, timeout=8.0: False
+    dead_before = snap(duck)
+    try:
+        done, plan = go('run', [(duck / 'save', 'NAS'), (DM / 'live', 'live')], DM / 'T')
+        check('응답 없는 마운트는 들여다보지 않고 알린다 · 다른 곳은 합친다', done['ok'] and files(DM / 'T') == ['twitter/zed/l.jpg']
+              and plan['flags']['dead'] and org.NOT_ATTACHED in plan['flags']['dead'][0]['why'] and snap(duck) == dead_before,
+              (done, plan['flags']['dead'], files(DM / 'T')))
+        done, plan = go('run', [(DM / 'live', 'live')], duck / 'save' / 'T')
+        check('모을 곳이 응답 없는 마운트면 하지 않는다', not done['ok'] and org.NOT_ATTACHED in done.get('why', '') and snap(duck) == dead_before, done)
+    finally:
+        org._net_mount, org._probe_alive = real_net, real_probe
+
+    # ── 잠금 — 이미 잡힘은 거절, 잠금을 못 거는 디스크는 알리고 잠금 없이
+    LK = work / 'lock'
+    mk(LK / 'S' / 'fanbox' / 'cr' / 'media' / 'f.jpg', b'F')
+    real_flock = org.fcntl.flock
+
+    def flock_err(code):
+        def f(*_a):
+            raise OSError(code, os.strerror(code))
+        return f
+    try:
+        org.fcntl.flock = flock_err(errno.EWOULDBLOCK)
+        done, _p = go('run', [(LK / 'S', 'S')], LK / 'T')
+        check("이미 잡힌 잠금은 '다른 합치기' 로 거절", not done['ok'] and '다른 합치기' in done.get('why', '') and not files(LK / 'T' / 'fanbox' / 'cr'), done)
+        org.fcntl.flock = flock_err(errno.ENOTSUP)
+        done, _p = go('run', [(LK / 'S', 'S')], LK / 'T2')
+        check('잠금을 지원하지 않는 디스크는 알리고 잠금 없이', done['ok'] and 'fanbox/cr/media/f.jpg' in files(LK / 'T2')
+              and any('잠금 없이' in m for m in logs('warning')), (done, files(LK / 'T2')))
+    finally:
+        org.fcntl.flock = real_flock
+
+    # ── 이름 길이 — '(2)' 를 붙여도 이름 하나 255바이트를 넘지 않는다(정리하기와 같은 규칙)
+    long = 'あ' * 90 + '.jpg'
+    n2 = org.numbered(long, 2)
+    check("긴 이름의 '(2)' 도 255바이트 안 · 확장자 그대로", len(n2.encode('utf-8')) <= 255 and n2.endswith(' (2).jpg'), len(n2.encode()))
+
+    regressions(check, work)
+
+    cons.trash_dir_for = real_trash
+    check('진짜 휴지통 자리 — 홈 디스크면 ~/.Trash', real_trash(str(Path.home())) == os.path.join(str(Path.home()), '.Trash'))
+    return check.summary()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
