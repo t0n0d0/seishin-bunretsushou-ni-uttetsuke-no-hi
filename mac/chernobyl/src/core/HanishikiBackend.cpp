@@ -24141,8 +24141,11 @@ static QString consRootOfSource(const QString &source)
 
 void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
 {
-    // 앱이 아는 저장 뿌리 — 각 탭의 저장 경로 · 보조 경로 · 内閣会 감시마다의 경로 · 정리하기가 받은 곳으로 적어 둔 폴더.
+    // 앱이 아는 저장 뿌리 — 각 수집 탭의 저장 경로 · 보조 경로 · 内閣会 감시마다의 경로 · 정리하기가 받은 곳으로 적어 둔 폴더.
     //   설정 값만 모으고(메인 스레드), 붙어 있나 · 빈 공간은 따로 잰다 — 끊긴 NAS 를 재다 화면이 멈추지 않게.
+    //   ★ 아는 수집 탭의 칸만 — 예전엔 '-path' 로 끝나는 칸을 모두 넣어 디스크 설정의 임시 폴더(settings-disk-path · 흔히 저장 경로의
+    //     위 폴더 /Volumes/SSD)가 켠 받은 곳으로 들어가 '겹칩니다' 로 미리 보기를 막았다. 크롤(crawl-path) · trad(trad-path)도 수집기
+    //     폴더(<뿌리>/<플랫폼>/)를 만들지 않는다 — 넣지 않는다(검토 3회차 2026-12-12)
     struct Item { QString path; QStringList labels; bool tab = false; int uses = 0; };
     QList<Item> items;
     auto expand = [](QString p) {
@@ -24167,29 +24170,20 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         {"twitter-path", "Twitter 탭"}, {"bsky-path", "Bluesky 탭"}, {"youtube-path", "YouTube 탭"},
         {"niconico-path", "ニコニコ 탭"}, {"discord-path", "Discord 탭"}, {"instagram-path", "Instagram 탭"},
         {"pixiv-path", "Pixiv 탭"}, {"fanbox-path", "Fanbox 탭"}, {"tumblr-path", "Tumblr 탭"},
-        {"spinspin-path", "SpinSpin 탭"}, {"asked-path", "Asked 탭"}, {"naikakukai-path", "内閣会 기본 경로"},
-        {"crawl-path", "経済産業省 탭"}, {"trad-path", "trad 탭"}};
+        {"spinspin-path", "SpinSpin 탭"}, {"asked-path", "Asked 탭"}, {"naikakukai-path", "内閣会 기본 경로"}};
     // ★ 각 칸의 화면 기본값(index.html 의 value) — 저장된 값이 이것과 같으면 '정한 값' 이 아니다(옛 판은 손대지 않은 칸도 통째로
     //   저장했다). 그런 칸을 '쓰는 곳' 으로 세면 기본 탭 넷이 ~/Downloads 를 모을 곳 후보 맨 앞에 올렸다(검토 2026-12-11)
     static const QHash<QString, QString> tabDefaults = {
         {"twitter-path", "~/Downloads"}, {"bsky-path", "~/Downloads"}, {"youtube-path", "~/Downloads/YouTube"},
         {"niconico-path", "~/Downloads/Niconico"}, {"discord-path", "~/Downloads/Discord"}, {"instagram-path", "~/Downloads/Instagram"},
         {"pixiv-path", "~/Downloads/Pixiv"}, {"fanbox-path", "~/Downloads/Fanbox"}, {"tumblr-path", "~/Downloads"},
-        {"spinspin-path", "~/Downloads"}, {"asked-path", "~/Downloads"}, {"naikakukai-path", "~/Downloads"},
-        {"crawl-path", "~/Downloads"}, {"trad-path", "~/Downloads"}};
+        {"spinspin-path", "~/Downloads"}, {"asked-path", "~/Downloads"}, {"naikakukai-path", "~/Downloads"}};
     const QJsonObject form = m_config->formData();
-    QSet<QString> seenKeys;
     for (const auto &kv : tabLabels) {
-        seenKeys.insert(kv.first);
-        // 크롤 · trad 는 플랫폼 폴더를 만들지 않는다 — 받은 곳 후보로만(모을 곳 후보로는 내지 않는다)
-        const bool collector = kv.first != QLatin1String("crawl-path") && kv.first != QLatin1String("trad-path");
         const QString v = form.value(kv.first).toString();
         const bool isDefault = expand(v).compare(expand(tabDefaults.value(kv.first)), Qt::CaseInsensitive) == 0;
-        add(v, isDefault ? kv.second + QStringLiteral("(기본값)") : kv.second, collector && !isDefault);
+        add(v, isDefault ? kv.second + QStringLiteral("(기본값)") : kv.second, !isDefault);
     }
-    for (auto it = form.constBegin(); it != form.constEnd(); ++it)
-        if (it.key().endsWith(QLatin1String("-path")) && !seenKeys.contains(it.key()))
-            add(it.value().toString(), it.key(), false);
     add(m_config->secondaryPath(), QStringLiteral("보조 경로(설정)"), false);
     for (const QJsonValue &v : m_config->naikakukaiWatches()) {
         const QJsonObject w = v.toObject();

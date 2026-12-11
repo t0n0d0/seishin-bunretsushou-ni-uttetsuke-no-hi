@@ -17,6 +17,9 @@
   6 마지막 합치기 되돌리기 — 받은 곳 나무가 처음과 같다
   7 수집이 돌고 있으면 합치기를 거절한다(바쁨 · 까닭)
   8 화면 JS 오류 없음
+  검토 3회차(2026-12-12) 회귀: 불러오기는 아는 수집 탭 칸만(디스크 설정 임시 폴더 settings-disk-path · crawl-path 는 넣지 않음) ·
+  켠 받은 곳과 겹치는 곳은 꺼서 까닭과 함께 · 새 파일을 둔 모을 곳 계정의 걸음 표시는 이 판 폴더로(되돌리면 제자리) ·
+  저장 경로 바꾸기 뒤 되돌리면 예전 경로로 되돌릴지 묻고(탭 · 内閣会 감시 · 설정 저장) · 멈춘(partial) 되돌리기는 '되돌림' 으로 적지 않음
   검토 2회차(2026-12-11) 회귀: 손대지 않은 탭(기본 ~/Downloads)은 모을 곳 후보로 세지 않음 · 후보가 갈리지 않으면 고르지 않음 ·
   미리 보기에 内閣会 감시 경로 알림 · 저장 경로 바꾸기는 그 판의 받은 곳을 쓰던 탭(그 판의 플랫폼)과 内閣会 감시만(확인 창에 목록) ·
   '같아서 건너뜀' 은 그 판이 센 것(미리 보기 숫자를 섞지 않음)
@@ -85,6 +88,7 @@ def build(base: Path, py: Path) -> dict:
     mk(B / 'bsky/bob/media/bob/posts/20261105_1200_hi (rk1).jpg', b'P1' * 25)  # 옛 이름 bsky → bluesky
     mk(B / 'Unknown/stuff.txt', b'not ours')                     # 플랫폼 폴더가 아님 — 그대로
     mk(Cc / 'twitter/carol/media/tweets/carol/20261106_1200_c (6).jpg', b'C1' * 15)
+    mk(A / 'inner/fanbox/zz/media/z.jpg', b'IN')                  # 회귀 3-3 — A 안의 다른 탭 경로(겹침 → 꺼서 넣음)
     mk(T / m / '20261102_1200_s (2).jpg', b'SS' * 40)
     mk(T / m / '20261103_1200_c (3).jpg', b'X0' * 30)
     mk(T / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json', b'{"top":"4"}')
@@ -171,7 +175,16 @@ def main() -> int:
                    "naikakukaiWatches.push({platform:'twitter', target:'carol', path:%s}); saveConfig();"
                    "window.confirm = function(){ return true };"
                    % tuple(json.dumps(str(x)) for x in (A, B, T, T, Cc)))
+            # 회귀 3-3 — 디스크 설정의 임시 폴더(저장 경로들의 위 폴더) · 크롤 경로가 설정(formData)에 저장돼 있다 · Fanbox 탭은 A 안
+            crawl = base / 'crawlroot'
+            crawl.mkdir(parents=True, exist_ok=True)
+            p.eval("document.getElementById('settings-disk-path').value=%s; document.getElementById('crawl-path').value=%s;"
+                   "document.getElementById('fanbox-path').value=%s; _doSaveForm();"
+                   % tuple(json.dumps(str(x)) for x in (base, crawl, A / 'inner')))
             time.sleep(1.0)
+            fd = cfg_now().get('formData') or {}
+            check('회귀 3-3 (준비) 임시 폴더 · 크롤 경로가 설정에 저장됨', fd.get('settings-disk-path') == str(base) and fd.get('crawl-path') == str(crawl),
+                  {k: fd.get(k) for k in ('settings-disk-path', 'crawl-path')})
             # 1) 앱이 아는 곳 불러오기
             p.eval('consolidateLoadSuggest()')
             t0 = time.time()
@@ -190,6 +203,14 @@ def main() -> int:
                   p.eval("_consTabReal(document.getElementById('tumblr-path'))") is False
                   and p.eval("_consTabReal(document.getElementById('twitter-path'))") is True
                   and '기본값' in (lab_dl := ({s[0]: s[2] for s in srcs}.get(str(dl)) or '')), lab_dl)
+            srcp = {s[0]: s for s in srcs}
+            check("회귀 3-3 불러오기는 아는 수집 탭 칸만 — 임시 폴더(settings-disk-path · 저장 경로의 위 폴더) · 크롤 경로는 넣지 않는다",
+                  str(base) not in srcp and str(crawl) not in srcp and not any('-path' in (s[2] or '') for s in srcs), srcs)
+            inner = srcp.get(str(A / 'inner')) or []
+            note = p.eval("(consConf.sources.find(function(s){return s.path===%s})||{}).note" % json.dumps(str(A / 'inner'))) or ''
+            check('회귀 3-3 켠 받은 곳(A)과 겹치는 곳(A/inner)은 꺼서 넣고 까닭을 단다(미리 보기가 겹침으로 막히지 않게)',
+                  inner and inner[1] is False and '겹쳐' in note and str(A) in note
+                  and '겹쳐' in (p.eval("document.getElementById('cons-sources').textContent") or ''), (inner, note))
             # ~/Downloads 는 이 시험의 받은 곳이 아니다 — 끈다
             p.eval("consolidateToggleSource(consConf.sources.findIndex(function(s){return s.path===%s}), false)" % json.dumps(str(dl)))
             # 후보가 갈리지 않으면(ambiguous) 모을 곳을 저절로 고르지 않는다
@@ -265,7 +286,7 @@ def main() -> int:
             tw = 'twitter/alice/media/tweets/alice/'
             want_tree = sorted([
                 tw + '20261101_1200_a (1).jpg', tw + '20261102_1200_s (2).jpg', tw + '20261103_1200_c (3).jpg', tw + '20261103_1200_c (3) (2).jpg',
-                tw + '20261105_1200_b (5).jpg', 'twitter/alice/alice_complete.xlsx', 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json',
+                tw + '20261105_1200_b (5).jpg', 'twitter/alice/alice_complete.xlsx',
                 'twitter/carol/media/tweets/carol/20261106_1200_c (6).jpg',
                 'bluesky/bob/media/bob/posts/20261105_1200_hi (rk1).jpg', 'bluesky/bob/excel/bob_posts.xlsx',
             ])
@@ -277,8 +298,10 @@ def main() -> int:
             rows = org._xlsx_rows(str(T / 'twitter/alice/alice_complete.xlsx'))
             ids = [r[0] for r in rows[1:]]
             check('장부 — 머리 줄 그대로 · ID 합집합(1~4) · created_at 내림차순(수집기처럼)', rows and rows[0][:5] == TW_HDR and ids == ['4', '3', '2', '1'], rows[:6])
-            check('걸음 표시는 모을 곳 것만(받은 곳 것을 가져오지 않음)',
-                  (T / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json').read_bytes() == b'{"top":"4"}')
+            parked = list((T / '.hanishiki_consolidate').rglob('marks/twitter/alice/.hanishiki_walk_tw_alice_tweets.json'))
+            check('회귀 3-1 걸음 표시 — 받은 곳 것은 가져오지 않고, 새 파일을 둔 모을 곳 계정(alice)의 표시는 이 판 폴더로(다음 수집이 끝까지 본다)',
+                  not (T / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json').exists() and len(parked) == 1
+                  and parked[0].read_bytes() == b'{"top":"4"}', parked)
             backups = list((T / '.hanishiki_consolidate').rglob('xlsx_backup/*'))
             check('합치기 전 장부를 떠 둠(.hanishiki_consolidate/<runId>/xlsx_backup)', len(backups) == 1, backups)
             check('복사 — 받은 곳이 바이트 · 시각까지 그대로', all(snapshot(R[x]) == before[x] for x in ('A', 'B', 'C')))
@@ -334,7 +357,9 @@ def main() -> int:
             m_before = snapshot(M)
             trash = C.ISO / 'home' / '.Trash'
             p.eval("consConf.sources = [{path:%s, label:'옛 디스크', on:true}]; consolidateSetTarget(%s); consolidateSetMode('move');"
-                   % (json.dumps(str(M)), json.dumps(str(T2))))
+                   "document.getElementById('twitter-path').value=%s; document.getElementById('twitter-path').dispatchEvent(new Event('change'));"
+                   "naikakukaiWatches.push({platform:'twitter', target:'dave', path:%s}); saveConfig();"
+                   % (json.dumps(str(M)), json.dumps(str(T2)), json.dumps(str(M)), json.dumps(str(M))))
             check("옮기기를 고르면 '확인 뒤에만 휴지통' 경고가 보임", p.eval("!document.getElementById('cons-mode-warn').hidden") is True)
             p.eval('consolidatePlanNow()')
             wait_idle(p)
@@ -346,13 +371,46 @@ def main() -> int:
                   meta3 == '끝' and (T2 / dv / '20261107_1200_d (7).jpg').read_bytes() == b'D1' * 33
                   and (trash / '20261108_1200_e (8).jpg').read_bytes() == b'D2' * 22 and k3.get('trashed') == '1'
                   and not (M / 'twitter').exists(), (meta3, k3, sorted(os.listdir(trash)) if trash.exists() else '휴지통 없음'))
+            # 회귀 3-4 — 저장 경로 바꾸기(트위터 탭 · 内閣会 감시 dave 가 받은 곳 M) → 되돌리면 예전 경로로 되돌릴지 묻는다
+            p.eval('consolidateRepath()')
+            time.sleep(1.0)
+            rp = p.eval('consConf.last && consConf.last.repath') or {}
+            check('회귀 3-4 저장 경로 바꾸기가 예전 값을 그 판의 기록(last.repath)에 둔다',
+                  val('twitter-path') == str(T2) and rp.get('target') == str(T2)
+                  and any(x.get('id') == 'twitter-path' and x.get('from') == str(M) for x in rp.get('tabs') or [])
+                  and any(w.get('target') == 'dave' and w.get('from') == str(M) for w in rp.get('watches') or []), rp)
             # 6) 되돌리기
             check('되돌리기 단추가 풀림', p.eval("document.getElementById('cons-undo-btn').disabled") is False)
+            p.eval("window._consMsgs=[]; window.confirm=function(m){ window._consMsgs.push(String(m)); return true };")
             p.eval('consolidateUndoNow()')
             meta4, _ = wait_idle(p)
+            time.sleep(1.2)
+            msgs = p.eval('window._consMsgs') or []
+            saved = cfg_now()
+            dave = [w.get('path') for w in saved.get('naikakukaiWatches') or [] if w.get('target') == 'dave']
+            check('회귀 3-4 되돌린 뒤 저장 경로도 예전으로(확인 창에 목록) — 트위터 탭 · 内閣会 감시 · 설정 저장',
+                  len(msgs) == 2 and '예전으로 되돌릴까요' in msgs[1] and 'Twitter 탭' in msgs[1] and '内閣会 감시 twitter @dave' in msgs[1]
+                  and val('twitter-path') == str(M) and (saved.get('formData') or {}).get('twitter-path') == str(M) and dave == [str(M)]
+                  and not p.eval('consConf.last.repath'), (msgs[1:], val('twitter-path'), dave))
             check('마지막 합치기 되돌리기 — 받은 곳 나무가 처음과 같다(이름 · 내용 · 시각) · 모을 곳엔 원래 것만',
                   meta4 == '되돌림' and snapshot(M) == m_before and tree(T2) == [dv + '20261108_1200_e (8).jpg'], (meta4, tree(T2), sorted(snapshot(M))))
             check('되돌린 뒤 같은 판은 다시 되돌리지 않음', p.eval("document.getElementById('cons-undo-btn').disabled") is True)
+            # 회귀 3-2 · 3-4 — 멈춘(partial) 되돌리기: '되돌림' 으로 적지 않고(단추가 풀린 채) 이어서 하라고 알리며 저장 경로는 묻지 않는다
+            p.eval("window._consMsgs=[]; clearLog('consolidate');"
+                   "consConf.last = {runId:'20261212_000000_feed00', target:%s, mode:'move', at:Date.now(), stopped:false, undone:false,"
+                   " repath:{target:%s, tabs:[{id:'twitter-path', label:'Twitter 탭', from:'/x/old'}], watches:[]}};"
+                   "_consRunning = true; _consCmd = 'undo';"
+                   "consolidateEvent(JSON.stringify({ev:'done', ok:false, cmd:'undo', runId:'20261212_000000_feed00', partial:true, stopped:true,"
+                   " counts:{restored:1, removed:0, conflicts:0, errors:0}, why:'되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다'}));"
+                   % (json.dumps(str(T2)), json.dumps(str(T2))))
+            time.sleep(0.3)
+            check("회귀 3-2 멈춘 되돌리기 — '되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다' · 되돌리기 단추가 풀린 채 · 그 판은 되돌림이 아님",
+                  '되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다' in log_text(p) and p.eval('consConf.last.undone') is False
+                  and p.eval("document.getElementById('cons-undo-btn').disabled") is False
+                  and p.eval("document.getElementById('cons-meta').textContent") == '되돌리기 멈춤', log_text(p)[-160:])
+            check('회귀 3-4 멈춘(partial) 되돌리기는 저장 경로를 되돌릴지 묻지 않는다(기록은 남김)',
+                  p.eval('window._consMsgs.length') == 0 and val('twitter-path') == str(M) and p.eval('!!consConf.last.repath') is True)
+            p.eval("window.confirm = function(){ return true };")
 
             # 회귀 5 — 'start' 를 받으면 바로 '멈춘 마지막 합치기' 로 적는다. 'done' 이 runId 없이 와도(멈춤이 늦어 내림) 그대로
             p.eval("_consRunning = true; _consCmd = 'run';"

@@ -205,6 +205,7 @@
         .cons-src-main { flex: 1 1 auto; min-width: 0; }
         .cons-src-label { color: var(--text-secondary); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .cons-src-path { word-break: break-all; }
+        .cons-src-note { color: var(--warning, #d97706); font-size: 11px; }
         .cons-src-st { flex: none; font-size: 11px; color: var(--text-tertiary); text-align: right; white-space: nowrap; }
         .cons-src-st.cons-bad, .cons-warn, .cons-plan .cons-bad { color: var(--red); }
         .cons-src-off .cons-src-main { opacity: .55; }
@@ -7644,6 +7645,13 @@
         let _consTargets = [];         // 모을 곳 후보(많이 쓰는 탭 저장 경로부터)
         function _consNorm(p) { p = String(p || '').trim(); while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1); return p; }
         function _consSame(a, b) { return _consNorm(a).normalize('NFC').toLowerCase() === _consNorm(b).normalize('NFC').toLowerCase(); }   // APFS 는 대소문자 · 정규화를 가리지 않는다
+        // 한쪽이 다른 쪽이거나 그 안인가(글자로 — 도우미는 inode 로 다시 본다). 겹치는 받은 곳을 켜 두면 미리 보기가 '겹칩니다' 로 막힌다
+        function _consOverlap(a, b) {
+            const x = _consNorm(a).normalize('NFC').toLowerCase(), y = _consNorm(b).normalize('NFC').toLowerCase();
+            if (!x || !y) return false;
+            const inside = (p, c) => c === p || c.startsWith(p === '/' ? '/' : p + '/');
+            return inside(x, y) || inside(y, x);
+        }
         let _consHome = '';            // 도우미가 알려 준 홈 — 탭 경로 · 内閣会 경로의 '~' 를 풀어 받은 곳(풀린 경로)과 견준다
         function _consExpand(p, home) {
             p = _consNorm(p); home = _consNorm(home || _consHome);
@@ -7671,7 +7679,7 @@
             const o = config && config.consolidate && typeof config.consolidate === 'object' && !Array.isArray(config.consolidate) ? config.consolidate : {};
             consConf = Object.assign(_consBlank(), o);
             consConf.sources = (Array.isArray(consConf.sources) ? consConf.sources : []).filter(s => s && typeof s === 'object' && String(s.path || '').trim())
-                .map(s => ({ path: _consNorm(s.path), label: String(s.label || ''), on: s.on !== false }));
+                .map(s => Object.assign({ path: _consNorm(s.path), label: String(s.label || ''), on: s.on !== false }, s.note ? { note: String(s.note) } : {}));
             if (!Array.isArray(consConf.platforms)) consConf.platforms = CONS_PLATFORMS.map(p => p[0]);
             consConf.mode = consConf.mode === 'move' ? 'move' : 'copy';
             if (!consConf.last || typeof consConf.last !== 'object') consConf.last = null;
@@ -7745,7 +7753,8 @@
                 return '<div class="cons-src' + (s.on && !isT ? '' : ' cons-src-off') + '" data-path="' + _orgEsc(s.path) + '">'
                     + '<input type="checkbox"' + (s.on ? ' checked' : '') + dis + ' onchange="consolidateToggleSource(' + i + ',this.checked)">'
                     + '<div class="cons-src-main"><div class="cons-src-label">' + _orgEsc(s.label || '직접 고른 곳') + (isT ? ' · 모을 곳과 같아 뺍니다' : '') + '</div>'
-                    + '<div class="cons-src-path">' + _orgEsc(s.path) + '</div></div>'
+                    + '<div class="cons-src-path">' + _orgEsc(s.path) + '</div>'
+                    + (s.note && !s.on && !isT ? '<div class="cons-src-note">' + _orgEsc(s.note) + '</div>' : '') + '</div>'
                     + '<span class="cons-src-st ' + st[1] + '">' + _orgEsc(st[0]) + '</span>'
                     + '<button class="org-acc-x" title="목록에서 빼기(폴더는 그대로)"' + dis + ' onclick="consolidateRemoveSource(' + i + ')">✕</button></div>';
             }).join('');
@@ -7806,7 +7815,15 @@
                     const p = _consNorm(x.path);
                     const have = consConf.sources.find(s => _consSame(s.path, p));
                     if (have) { if (!have.label) have.label = x.label; return; }
-                    consConf.sources.push({ path: p, label: x.label || '', on: !!x.exists && !_consSame(p, consConf.target) });
+                    const src = { path: p, label: x.label || '', on: !!x.exists && !_consSame(p, consConf.target) };
+                    // ★ 모을 곳이나 켠 받은 곳과 겹치면(한쪽이 다른 쪽 안) 꺼서 넣고 까닭을 단다 — 켜 두면 미리 보기가 '겹칩니다' 로
+                    //   막혀, 어느 줄을 꺼야 하는지 찾아야 했다(검토 3회차: 저장 경로의 위 폴더인 디스크 설정 임시 폴더). 먼저 넣은 것이 켜진다
+                    if (src.on) {
+                        const t = _consNorm(consConf.target);
+                        const hit = (t && _consOverlap(p, t)) ? t : (consConf.sources.find(s => s.on && !_consSame(s.path, t) && _consOverlap(p, s.path)) || {}).path;
+                        if (hit) { src.on = false; src.note = (_consSame(hit, t) ? '모을 곳' : '다른 받은 곳') + '(' + hit + ')과 겹쳐 꺼 두었습니다 — 한쪽만 켜십시오'; }
+                    }
+                    consConf.sources.push(src);
                     added++;
                 });
                 appendLog('앱이 아는 곳 ' + (r.roots || []).length + '곳을 살폈습니다 — 새로 넣은 곳 ' + added + '곳', 'info', 'consolidate');
@@ -7838,6 +7855,7 @@
         function consolidateToggleSource(i, on) {
             if (_consRunning || !consConf.sources[i]) return;
             consConf.sources[i].on = !!on;
+            if (on) delete consConf.sources[i].note;
             consolidateSave(); _consStale(); _consRender();
         }
         function consolidateSetTarget(v) {
@@ -7957,6 +7975,17 @@
             const lines = plan.tabs.map(x => '· ' + x.label + ': ' + x.from)
                 .concat(plan.watches.map(w => '· 内閣会 감시 ' + w.platform + ' @' + w.target + ': ' + (w.path || '~/Downloads')));
             if (!confirm('이 저장 경로들을 ' + t + ' 로 바꿀까요?\n\n' + lines.join('\n') + '\n\n(이번에 합친 받은 곳을 쓰던 것만 — 다른 탭은 그대로)')) return;
+            // ★ 바꾸기 전 값을 그 판의 기록(consConf.last.repath)에 — 그 판을 되돌리면 저장 경로도 예전으로 되돌릴지 묻는다. 예전엔 되돌린 뒤에도
+            //   탭 · 内閣会 감시가 비워진 모을 곳을 가리켜, 다음 수집이 장부 없는 자리에 처음부터 다시 받았다(검토 3회차)
+            const last = consConf.last;
+            if (last) {
+                const rp = last.repath && last.repath.target && _consSame(last.repath.target, t) ? last.repath : { target: t, tabs: [], watches: [] };
+                plan.tabs.forEach(x => { if (!rp.tabs.some(y => y.id === x.id)) rp.tabs.push({ id: x.id, label: x.label, from: x.from }); });
+                plan.watches.forEach(w => rp.watches.push({ platform: w.platform, target: w.target, from: w.path || '' }));
+                rp.at = Date.now();
+                last.repath = rp;
+                consolidateSave();
+            }
             plan.tabs.forEach(x => { const el = document.getElementById(x.id); if (el) { el.value = t; el.dispatchEvent(new Event('change')); } });
             if (plan.watches.length) {
                 plan.watches.forEach(w => { w.path = t; });
@@ -7966,6 +7995,42 @@
             }
             appendLog('저장 경로를 모을 곳으로 바꿨습니다 — ' + lines.length + '곳 → ' + _orgEsc(t) + ' (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
             document.getElementById('cons-after').hidden = true;
+        }
+        // 되돌린 판이 '저장 경로 바꾸기' 를 했으면 — 그때의 값으로 되돌릴지 묻는다(누를 때만 · 설정을 바꾸는 일이다).
+        //   지금도 모을 곳을 가리키는 것만(그 사이 사용자가 바꾼 칸은 그대로 둔다)
+        function _consRepathRestore(last, leftovers) {
+            const rp = last && last.repath;
+            if (!rp || !rp.target) return;
+            const home = last.home || _consHome;
+            const atT = v => _consSame(_consExpand(v, home), _consExpand(rp.target, home));
+            const tabs = (rp.tabs || []).filter(x => { const el = document.getElementById(x.id); return el && atT(el.value); });
+            const nk = (typeof naikakukaiWatches !== 'undefined' && Array.isArray(naikakukaiWatches)) ? naikakukaiWatches : [];
+            const used = new Set();
+            const ws = (rp.watches || []).map(x => {
+                const w = nk.find(w => w && !used.has(w) && w.platform === x.platform && w.target === x.target && atT(w.path || '~/Downloads'));
+                if (w) used.add(w);
+                return { x: x, w: w };
+            }).filter(o => o.w);
+            delete last.repath;
+            if (!tabs.length && !ws.length) { consolidateSave(); return; }
+            const lines = tabs.map(x => '· ' + (x.label || x.id) + ': ' + x.from)
+                .concat(ws.map(o => '· 内閣会 감시 ' + o.x.platform + ' @' + o.x.target + ': ' + (o.x.from || '~/Downloads')));
+            const ok = confirm('합치기를 되돌렸습니다. 그 판 뒤에 모을 곳(' + rp.target + ')으로 바꾼 저장 경로도 예전으로 되돌릴까요?\n\n' + lines.join('\n')
+                + (leftovers ? '\n\n(되돌리지 못하고 모을 곳에 남은 것 ' + leftovers + '개가 있습니다)' : ''));
+            if (!ok) {
+                appendLog('저장 경로는 모을 곳(' + _orgEsc(rp.target) + ') 그대로 둡니다 — 되돌린 파일은 받은 곳에 있습니다. 필요하면 탭에서 직접 바꾸십시오', 'warning', 'consolidate');
+                consolidateSave();
+                return;
+            }
+            tabs.forEach(x => { const el = document.getElementById(x.id); if (el) { el.value = x.from; el.dispatchEvent(new Event('change')); } });
+            if (ws.length) {
+                ws.forEach(o => { o.w.path = o.x.from; });
+                try { renderNaikakukaiList(); } catch (e) {}
+            }
+            saveConfig();       // 감시 목록 · 설정 영구 저장
+            _nkPushLive();      // 도는 内閣会에도 다음 폴링부터
+            consolidateSave();
+            appendLog('저장 경로를 예전으로 되돌렸습니다 — ' + lines.length + '곳 (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
         }
         function _consRenderPlan(msg) {
             const el = document.getElementById('cons-plan');
@@ -8086,12 +8151,22 @@
                     return;
                 }
                 if (cmd === 'undo') {
-                    meta.textContent = ev.ok ? '되돌림' : '일부만 되돌림';
-                    if (ev.runId && consConf.last && consConf.last.runId === ev.runId) consConf.last.undone = true;
-                    else if (ev.runId && !(consConf.last && consConf.last.runId))   // 모르던 판을 도우미가 골라 되돌렸다 — 그 판으로 적는다
-                        consConf.last = { runId: ev.runId, target: _consNorm(consConf.target), mode: '', at: Date.now(), stopped: false, undone: true };
-                    appendLog('되돌리기 — 제자리로 ' + (c.restored || 0) + '개 · 지운 사본 ' + (c.removed || 0) + '개' + (c.conflicts ? ' · 두고 알린 것 ' + c.conflicts + '개' : '')
-                        + (ev.why ? ' — ' + _orgEsc(ev.why) : ''), ev.ok ? 'success' : 'warning', 'consolidate');
+                    // ★ 멈췄거나 잠깐의 문제가 남은 되돌리기(partial) — 그 판을 '되돌림' 으로 적지 않는다. 단추가 풀린 채로 남아 다시 누르면
+                    //   도우미가 같은 판의 남은 것부터 이어서 되돌린다(검토 3회차: 멈춰도 '되돌림' 으로 적혀 다시 할 수 없었다)
+                    //   도우미를 내린 끝(stopped · failed — 'undo done' 을 적지 못했다)도 같다
+                    const partial = !!(ev.partial || ev.stopped || ev.failed);
+                    meta.textContent = partial ? (ev.stopped ? '되돌리기 멈춤' : '일부만 되돌림') : ev.ok ? '되돌림' : '일부만 되돌림';
+                    let undoneLast = null;
+                    if (ev.runId && consConf.last && consConf.last.runId === ev.runId) {
+                        if (!partial) { consConf.last.undone = true; undoneLast = consConf.last; }
+                    } else if (ev.runId && !(consConf.last && consConf.last.runId)) {   // 모르던 판을 도우미가 골라 되돌렸다 — 그 판으로 적는다
+                        consConf.last = { runId: ev.runId, target: _consNorm(consConf.target), mode: '', at: Date.now(), stopped: false, undone: !partial };
+                    }
+                    const sum = '제자리로 ' + (c.restored || 0) + '개 · 지운 사본 ' + (c.removed || 0) + '개' + (c.conflicts ? ' · 두고 알린 것 ' + c.conflicts + '개' : '');
+                    if (partial && ev.stopped) appendLog('되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + ')', 'warning', 'consolidate');
+                    else if (partial) appendLog('되돌리기를 다 하지 못했습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : '') + ')', 'warning', 'consolidate');
+                    else appendLog('되돌리기 — ' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : ''), ev.ok ? 'success' : 'warning', 'consolidate');
+                    if (undoneLast && undoneLast.repath) _consRepathRestore(undoneLast, c.conflicts || 0);
                 } else {
                     _consKv(c);
                     document.getElementById('cons-progress-fill').style.width = ev.stopped ? document.getElementById('cons-progress-fill').style.width : '100%';
@@ -8114,6 +8189,7 @@
                     else {
                         appendLog('합치기 끝 — 새로 ' + (c.placed || 0) + '개 · 같아서 건너뜀 ' + (c.same || 0) + '개 · 이름 겹침 ' + (c.conflict || 0) + '개 · 장부 ' + (c.merged || 0) + '개(' + (c.merged_rows || 0) + '줄)'
                             + (c.trashed ? ' · 휴지통으로 ' + c.trashed + '개' : '') + (c.kept_source ? ' · 확인이 맞지 않아 받은 곳에 둔 것 ' + c.kept_source + '개' : '')
+                            + (c.marks ? ' · 걸음 표시 ' + c.marks + '개를 비움(다음 수집이 그 계정을 끝까지 한 번 봅니다)' : '')
                             + (c.errors ? ' · 문제 ' + c.errors + '개' : ''), c.errors ? 'warning' : 'success', 'consolidate');
                         document.getElementById('cons-after').hidden = !ev.ok;
                     }

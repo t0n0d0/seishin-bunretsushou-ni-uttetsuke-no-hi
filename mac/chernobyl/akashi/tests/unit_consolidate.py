@@ -688,6 +688,217 @@ def regressions2(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
+def _set_dimension(p: Path, ref: str) -> None:
+    """시트 XML 의 <dimension ref="…"/> 를 ref 로 — 다른 프로그램이 크기를 모자라게 적은 장부(QXlsx 는 바르게 쓴다)."""
+    import re as _re
+    _rewrite_member(p, 'xl/worksheets/sheet1.xml',
+                    lambda d: _re.sub(rb'<dimension ref="[^"]*"/>', b'<dimension ref="' + ref.encode() + b'"/>', d))
+
+
+def _known_walk(ids_newest_first, known, n) -> list:
+    """TwitterCollector KnownRun::see 흉내 — n 개 잇따라 아는 ID 면 멈춘다(n=0: 끝까지). 받은(새) ID 들."""
+    got, run = [], 0
+    for i in ids_newest_first:
+        if i in known:
+            run += 1
+            if n and run >= n:
+                break
+            continue
+        run = 0
+        got.append(i)
+    return got
+
+
+def regressions3(check, work: Path) -> None:
+    """검토 3회차(2026-12-12)의 도우미 쪽 — 걸음 표시 · 되돌리기 멈춤 · 크기를 모자라게 적은 장부."""
+    R = work / 'regr3'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(rtrash)
+    mark_v = json.dumps({'v': 1, 'full': '2026-12-10T00:00:00', 'at': '2026-12-10T00:00:00'}).encode()
+
+    # ── 1. 장부에 줄을 보태면 그 계정의 '끊김 없이 다 봤다' 표시를 이 판 폴더로(다음 수집이 끝까지 걸어 빈 곳을 채운다)
+    X = R / 'marks'
+    A, T = X / 'A', X / 'T'
+    ta, sa = T / 'twitter' / 'alice', A / 'twitter' / 'alice'
+    if XL:
+        wb_write(ta / 'alice_likes.xlsx', ['id', 'tweet_url'], [[str(i), 'u%d' % i] for i in range(10, 0, -1)])
+        wb_write(sa / 'alice_likes.xlsx', ['id', 'tweet_url'], [[str(i), 'u%d' % i] for i in range(25, 20, -1)])
+    else:
+        mk(sa / 'media' / 'likes' / 'n.jpg', b'NEWLIKE')
+    tmark = mk(ta / '.hanishiki_walk_tw_likes_r2_m1_c0.json', mark_v)
+    tfail = mk(ta / '.hanishiki_walkfail_tw_likes_r2_m1_c0.json', b'{"ids":["7"]}')
+    # 블루스카이 — 표시는 계정의 excel/ 에
+    tb, sb = T / 'bluesky' / 'bob', A / 'bluesky' / 'bob'
+    bmark = mk(tb / 'excel' / '.hanishiki_walk_bs_posts_m1.json', mark_v)
+    mk(tb / 'media' / 'old.jpg', b'OLD')
+    mk(sb / 'media' / 'new.jpg', b'NEW-BS')
+    # pixiv — 표시는 플랫폼 폴더에 px_<작가ID>_*. 123 의 작품이 늘면 123 의 표시만(1234 · 다른 작가는 그대로)
+    tp = T / 'pixiv'
+    p123 = mk(tp / '.hanishiki_walk_px_123_user_g1_c1.json', mark_v)
+    p123b = mk(tp / '.hanishiki_walk_px_123_bookmarks_g0_c0.json', mark_v)
+    p1234 = mk(tp / '.hanishiki_walk_px_1234_user_g1_c1.json', mark_v)
+    p555 = mk(tp / '.hanishiki_walk_px_555_user_g1_c1.json', mark_v)
+    mk(tp / '123_Name' / 'illusts' / 'a (1).jpg', b'PX-1')
+    mk(A / 'pixiv' / '123_Name' / 'illusts' / 'b (2).jpg', b'PX-2')
+    if XL:   # 플랫폼 폴더의 그 작가 장부에 줄이 늘어도 — px_555_*
+        wb_write(tp / '555_complete.xlsx', ['ID', 'Title'], [['1', 'a']], '0096FA')
+        wb_write(A / 'pixiv' / '555_complete.xlsx', ['ID', 'Title'], [['1', 'a'], ['2', 'b']], '0096FA')
+    # 같은 바이트만 있는 계정 · 빈칸만 채운 장부 — 표시는 그대로
+    tc, sc = T / 'twitter' / 'carol', A / 'twitter' / 'carol'
+    cmark = mk(tc / '.hanishiki_walk_tw_likes_r2_m1_c0.json', mark_v)
+    mk(tc / 'media' / 's.jpg', b'SAME')
+    mk(sc / 'media' / 's.jpg', b'SAME')
+    if XL:
+        wb_write(tc / 'carol_likes.xlsx', ['id', 'tweet_url'], [['1', '']])
+        wb_write(sc / 'carol_likes.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+    t_before = snap(T)
+    done, _p = go('run', [(A, 'A')], T)
+    rid = done.get('runId', '')
+    park = T / cons.WORK_DIR / rid / cons.MARKS_DIR
+    moved = sorted(str(p.relative_to(park)) for p in park.rglob('*') if p.is_file()) if park.exists() else []
+    want_moved = sorted(['twitter/alice/.hanishiki_walk_tw_likes_r2_m1_c0.json', 'bluesky/bob/excel/.hanishiki_walk_bs_posts_m1.json',
+                         'pixiv/.hanishiki_walk_px_123_user_g1_c1.json', 'pixiv/.hanishiki_walk_px_123_bookmarks_g0_c0.json']
+                        + (['pixiv/.hanishiki_walk_px_555_user_g1_c1.json'] if XL else []))
+    check('1 줄 · 새 파일을 보탠 계정의 걸음 표시는 이 판 폴더로(트위터 계정 · 블루스카이 excel/ · pixiv 작가 px_<ID>_*)',
+          done['ok'] and moved == want_moved and done['counts']['marks'] == len(want_moved), (moved, done['counts']))
+    check('1 다른 것은 그대로 — 받지 못한 목록(walkfail) · 다른 작가(px_1234) · 같은 바이트 · 빈칸만 채운 계정의 표시',
+          tfail.exists() and p1234.exists() and cmark.exists() and (XL or p555.exists()), (tfail.exists(), p1234.exists(), cmark.exists()))
+    check('1 옮긴 표시는 기록에(되돌리기가 돌려놓는다)', not tmark.exists() and not bmark.exists() and not p123.exists() and not p123b.exists()
+          and sum(1 for e in cons.read_journal(str(T / cons.WORK_DIR / (rid + '.jsonl')))[1].values()
+                  if e.get('op') == 'mark' and e.get('state') == 'done') == len(want_moved))
+    if XL:
+        known = {str(i) for i in list(range(1, 11)) + list(range(21, 26))}
+        before = _known_walk([str(i) for i in range(26, 0, -1)], known, 3)
+        after = _known_walk([str(i) for i in range(26, 0, -1)], known, 3 if tmark.exists() else 0)
+        check('1 다음 수집(일찍 멈춤 3) — 표시가 남았다면 26 만 받고 21~25 에서 멈춰 11~20 을 놓친다 · 표시가 없으니 끝까지 걸어 채운다',
+              before == ['26'] and after == ['26'] + [str(i) for i in range(20, 10, -1)], (before, after))
+    done2, _p = go('undo', [], T)
+    check('1 되돌리기 — 장부 · 파일과 함께 걸음 표시도 제자리(모을 곳이 처음 그대로)', done2['ok'] and snap(T) == t_before
+          and done2['counts']['marks'] == len(want_moved), (done2, sorted(set(snap(T)) ^ set(t_before))))
+
+    # 1b. 되돌리지 못한 것이 남은 계정의 표시는 돌려놓지 않는다(보탠 파일이 남았다 — 표시가 있으면 다시 일찍 멈춘다)
+    done, _p = go('run', [(A, 'A')], T)
+    rid = done.get('runId', '')
+    mk(tb / 'media' / 'new.jpg', b'CHANGED AFTER MERGE')   # 합친 뒤 바뀐 사본 — 되돌리기가 두고 알린다
+    done2, _p = go('undo', [], T)
+    check('1b 되돌리지 못한 사본이 남은 계정(bluesky/bob)의 표시는 이 판 폴더에 둔다 · 다른 계정 것은 제자리',
+          not done2['ok'] and done2['counts']['conflicts'] == 1 and not bmark.exists() and tmark.exists() and p123.exists(),
+          (done2['counts'], bmark.exists(), tmark.exists()))
+    (tb / 'media' / 'new.jpg').unlink()
+
+    # 1c. 다른 이름으로 받은 수집기 표시가 그 사이 생겼으면(합친 뒤 수집이 끝까지 걸었다) 옛 표시를 덮지 않는다
+    mk(A / 'twitter' / 'alice' / 'media' / 'x.jpg', b'X-NEW')
+    done, _p = go('run', [(A, 'A')], T)
+    rid = done.get('runId', '')
+    mk(tmark, b'{"v":1,"full":"NEWER"}')
+    done2, _p = go('undo', [], T)
+    check('1c 합친 뒤 수집이 새 표시를 적었으면 그것을 둔다(옛 표시로 덮지 않는다)', tmark.read_bytes() == b'{"v":1,"full":"NEWER"}', tmark.read_bytes())
+
+    # ── 2. 되돌리기 중 멈춤 — 'undo done' 을 적지 않고 다시 누르면 이어서. 임시 파일을 남기지 않는다
+    for how in ('interrupt', 'top', 'eio'):
+        X = R / ('undo_stop_' + how)
+        A, T = X / 'A', X / 'T'
+        al, tl = A / 'twitter' / 'al', T / 'twitter' / 'al'
+        for i in range(3):
+            mk(al / 'media' / ('%d.jpg' % i), b'A-%d' % i)
+        mk(tl / '2.jpg', b'T-2')
+        if XL:
+            wb_write(al / 'al.xlsx', ['id', 'text'], [['1', 'one']])
+            wb_write(tl / 'al.xlsx', ['id', 'text'], [['2', 'two']])
+        t_before, s_before = snap(T), snap(A)
+        done, _p = go('run', [(A, 'A')], T)
+        check('2 [%s] 합치기 끝' % how, done['ok'], done)
+        rid = done['runId']
+        jp = T / cons.WORK_DIR / (rid + '.jsonl')
+        real_lib, real_clone, real_trash = org._lib, org.clone_or_copy, cons.to_trash
+        org._lib = lambda: None   # APFS 가 아닌 곳(exFAT · NAS)처럼 — 1MB 씩 복사하며 STOP 을 본다
+        state = {'n': 0}
+        if how == 'interrupt':
+            def clone_stop(src, tmp):   # 장부 원본을 되돌려 쓰는 중에 중지를 누른 것처럼
+                org.STOP.set()
+                return real_clone(src, tmp)
+            org.clone_or_copy = clone_stop
+            if not XL:   # 장부가 없으면 사본을 휴지통으로 보내는 중에
+                def trash_stop(p):
+                    state['n'] += 1
+                    if state['n'] == 2:
+                        org.STOP.set()
+                    return real_trash(p)
+                cons.to_trash = trash_stop
+        elif how == 'top':
+            org.STOP.set()
+        else:
+            def trash_eio(p):
+                state['n'] += 1
+                if state['n'] == 1:
+                    raise OSError(errno.EIO, 'Input/output error', p)
+                return real_trash(p)
+            cons.to_trash = trash_eio
+        try:
+            d1, _p = go('undo', [], T)
+        finally:
+            org.STOP.clear()
+            org._lib, org.clone_or_copy, cons.to_trash = real_lib, real_clone, real_trash
+        metas, ents = cons.read_journal(str(jp))
+        last_meta = [m for m in metas if m.get('op') == 'undo'][-1:]
+        want_why = cons.UNDO_RETRY % 1 if how == 'eio' else cons.UNDO_STOPPED
+        check('2 [%s] 멈춘(못 다 한) 되돌리기 — partial · 까닭 · undo done 을 적지 않음' % how,
+              not d1['ok'] and d1.get('partial') and d1.get('why') == want_why and bool(d1.get('stopped')) == (how != 'eio')
+              and last_meta and last_meta[0].get('state') == 'partial', (d1, last_meta))
+        check('2 [%s] 임시 파일(.cons-undo-*)이 남지 않는다' % how, not temps(T) and not temps(A), temps(T) + temps(A))
+        if how != 'top':
+            check('2 [%s] 멈추기 전에 되돌린 일은 기록에(undone)' % how, any(e.get('undone') for e in ents.values()),
+                  [e for e in ents.values() if e.get('undone')])
+        else:
+            check('2 [top] 처음부터 멈춤 — 아무것도 바꾸지 않음', snap(T).keys() >= {'twitter/al/media/0.jpg'} and not any(e.get('undone') for e in ents.values()))
+        mk(tl / ('.cons-undo-%d.part' % 99999), b'STALE')   # 내린 되돌리기가 남긴 것처럼
+        d2, _p = go('resume', [], T)
+        check('2 [%s] 반쯤 되돌린 판은 이어 하기가 집지 않는다' % how, not d2['ok'] and '이어 할 합치기가 없습니다' in d2.get('why', ''), d2)
+        d2, _p = go('undo', [], T, runId=rid)
+        check('2 [%s] 다시 누르면 이어서 되돌린다 — 모을 곳 · 받은 곳이 처음 그대로' % how,
+              d2['ok'] and d2.get('runId') == rid and snap(T) == t_before and snap(A) == s_before and not temps(T),
+              (d2, sorted(set(snap(T)) ^ set(t_before)), temps(T)))
+        check('2 [%s] 이어서 할 때 되돌린 것은 건너뛴다(두 번 세지 않음)' % how,
+              d1['counts'].get('removed', 0) + d2['counts'].get('removed', 0) == 3 and d2['counts']['conflicts'] == 0,
+              (d1['counts'], d2['counts']))
+        d3, _p = go('undo', [], T)
+        check('2 [%s] 다 되돌린 판은 다시 되돌리지 않는다' % how, not d3['ok'] and '되돌릴 합치기가 없습니다' in d3.get('why', ''), d3)
+
+    # ── 5. 시트 XML 이 크기를 모자라게 적은 장부 — 끝까지 읽어 합치고, 다 담겼을 때만 옮기기가 받은 곳 장부를 휴지통으로
+    if XL:
+        for ref in ('A1:E3', 'A1'):
+            X = R / ('dim_' + ref.replace(':', '_'))
+            A, T = X / 'A', X / 'T'
+            hdr = ['id', 'tweet_url', 'text', 'bookmark_count', 'created_at']
+            wb_write(T / 'twitter' / 'alice' / 'alice_complete.xlsx', hdr, [['1', 'u1', 't1', '0', '2025/11/01 00:00']])
+            s = wb_write(A / 'twitter' / 'alice' / 'alice_complete.xlsx', hdr,
+                         [[str(i), 'u%d' % i, 't%d' % i, '0', '2025/11/%02d 00:00' % i] for i in range(2, 8)])
+            _set_dimension(s, ref)
+            wb = cons.load_ro(openpyxl, str(s))
+            n = sum(1 for _r in wb.worksheets[0].iter_rows(values_only=True))
+            wb.close()
+            check('5 [%s] load_ro — 적힌 크기를 버리고 7줄 모두 읽는다' % ref, n == 7, n)
+            check('5 [%s] 미리 보기 검사(xlsx_check)도 머리를 다 읽는다' % ref,
+                  cons.xlsx_check(str(s), str(T / 'twitter' / 'alice' / 'alice_complete.xlsx')) == '')
+            done, _p = go('run', [(A, 'A')], T, mode='move')
+            ids = sorted(int(r[0][0]) for r in wb_rows(T / 'twitter' / 'alice' / 'alice_complete.xlsx'))
+            check('5 [%s] 옮기기 — 받은 곳의 줄을 모두 합친 뒤에만 받은 곳 장부를 휴지통으로' % ref,
+                  done['ok'] and ids == list(range(1, 8)) and done['counts']['merged_rows'] == 6, (ids, done['counts']))
+            # coverage 가 따로 다시 읽어 빠진 줄을 찾는다 — 합치기 전 모을 곳(1 만)과 견주면 6줄이 빠졌다고 한다
+            m = X / 'm.xlsx'
+            wb_write(m, hdr, [['1', 'u1', 't1', '0', '2025/11/01 00:00']])
+            s2 = wb_write(X / 's2.xlsx', hdr, [[str(i), 'u', 't', '0', 'c'] for i in range(2, 8)])
+            _set_dimension(s2, ref)
+            gaps = cons.coverage(str(s2), str(m), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0]})
+            check('5 [%s] coverage — 적힌 크기 밖의 줄도 빠졌다고 한다' % ref, any('담기지 않은 줄 6개' in g for g in gaps), gaps)
+            _set_dimension(m, 'A1')
+            check('5 [%s] verify_xlsx — 저장한 것의 크기가 모자라게 적혀도 끝까지 본다' % ref,
+                  cons.verify_xlsx(str(m), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0], 'header': [h.lower() for h in hdr],
+                                            'keys': {'1'}, 'rows': 1}) == '')
+    shutil.rmtree(R, ignore_errors=True)
+
+
 def main() -> int:
     check = C.Checks()
     if not XL:
@@ -738,8 +949,10 @@ def main() -> int:
     check("x → twitter · bsky → bluesky (옛 이름 폴더를 만들지 않는다)", not (T / 'x').exists() and not (T / 'bsky').exists()
           and (T / 'bluesky' / 'bob' / 'media' / 'bob' / 'posts' / '20251104_1200_b (r2).jpg').read_bytes() == b'BS-2')
     check('임시 · .DS_Store · 모르는 폴더는 가져오지 않는다', not any(k.endswith(('.part', '.DS_Store')) for k in files(T)) and not (T / 'misc').exists())
-    check('걸음 표시는 모을 곳의 것만', (T / 'twitter' / 'alice' / '.hanishiki_walk_tw_complete_tweets_m0.json').read_bytes() == b'{"top": "T"}'
-          and [k for k in files(T) if '.hanishiki_walk_' in k] == ['twitter/alice/.hanishiki_walk_tw_complete_tweets_m0.json'])
+    parked = T / cons.WORK_DIR / rid / cons.MARKS_DIR / 'twitter' / 'alice' / '.hanishiki_walk_tw_complete_tweets_m0.json'
+    check('걸음 표시 — 받은 곳 것은 가져오지 않고, 새 것을 받은 모을 곳 계정의 표시는 이 판 폴더로(다음 수집이 끝까지 본다)',
+          not [k for k in files(T) if '.hanishiki_walk_' in k] and parked.read_bytes() == b'{"top": "T"}'
+          and done['counts']['marks'] == 1, ([k for k in files(T) if '.hanishiki_walk_' in k], done['counts']))
     retry = json.loads((T / 'twitter' / 'alice' / '.hanishiki_media_retry_alice_complete.json').read_text())
     check('다시 받을 목록은 ID 를 합친다(같은 ID 면 모을 곳 쪽 기록)', set(retry) == {'10', '20'} and retry['10']['tries'] == 1, retry)
     arch = (T / 'youtube' / '.yt_archive.txt').read_text().splitlines()
@@ -987,6 +1200,7 @@ def main() -> int:
     regressions(check, work)
     if XL:
         regressions2(check, work)
+    regressions3(check, work)
 
     cons.trash_dir_for = real_trash
     check('진짜 휴지통 자리 — 홈 디스크면 ~/.Trash', real_trash(str(Path.home())) == os.path.join(str(Path.home()), '.Trash'))
