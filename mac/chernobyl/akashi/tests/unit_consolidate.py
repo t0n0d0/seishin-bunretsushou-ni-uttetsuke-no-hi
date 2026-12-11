@@ -899,6 +899,274 @@ def regressions3(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
+def _kill_on(op_name: str, nth: int = 1):
+    """일지에 op_name 의 'done' 을 적으려는 순간 죽인다(앱 종료의 SIGKILL · 전원 흉내) — 파일은 이미 자리에 있다."""
+    real_start, real_done = cons.Journal.start, cons.Journal.done
+    ops, hits = {}, []
+
+    def start(self, op, **kw):
+        seq = real_start(self, op, **kw)
+        ops[(id(self), seq)] = op
+        return seq
+
+    def done(self, seq, **kw):
+        if ops.get((id(self), seq)) == op_name:
+            hits.append(seq)
+            if len(hits) == nth:
+                raise KeyboardInterrupt
+        return real_done(self, seq, **kw)
+
+    def undo():
+        cons.Journal.start, cons.Journal.done = real_start, real_done
+    cons.Journal.start, cons.Journal.done = start, done
+    return undo
+
+
+def _strip_park(target: Path) -> None:
+    """옛 판의 일지 흉내 — park 를 적지 않았다."""
+    for jp in cons.journals(str(target)):
+        lines = []
+        for ln in Path(jp).read_text(encoding='utf-8').splitlines():
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                lines.append(ln)
+                continue
+            rec.pop('park', None)
+            lines.append(json.dumps(rec, ensure_ascii=False))
+        Path(jp).write_text('\n'.join(lines) + '\n', encoding='utf-8')
+
+
+def _case_insensitive_dir(R: Path):
+    """대소문자를 가리지 않는 폴더 — 이 디스크가 그렇지 않으면 작은 APFS 디스크 이미지를 시험 폴더에 만들어 붙인다(맥 기본 디스크와 같은 꼴).
+    (경로 | None, 떼기)."""
+    R.mkdir(parents=True, exist_ok=True)
+    probe = R / 'CaseProbe'
+    probe.mkdir(exist_ok=True)
+    here = (R / 'caseprobe').exists()
+    probe.rmdir()
+    if here:
+        return R / 'ci_here', lambda: None
+    img, mnt = R / 'ci.sparseimage', R / 'ci_mnt'
+    import subprocess
+    try:
+        subprocess.run(['hdiutil', 'create', '-quiet', '-size', '32m', '-fs', 'APFS', '-volname', 'akashi_ci', '-type', 'SPARSE', str(img)],
+                       check=True, timeout=60, capture_output=True)
+        mnt.mkdir(exist_ok=True)
+        subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-noverify', '-mountpoint', str(mnt), str(img)],
+                       check=True, timeout=60, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        return None, lambda: None
+
+    def detach():
+        subprocess.run(['hdiutil', 'detach', '-quiet', '-force', str(mnt)], timeout=60, capture_output=True)
+        try:
+            img.unlink()
+        except OSError:
+            pass
+    return mnt, detach
+
+
+def _case_checks(check, base: Path) -> None:
+    # 큰/작은 글자만 다른 플랫폼 폴더 — 대소문자를 가리지 않는 디스크면 수집기가 쓴 바로 그 폴더(걷는다), 가리는 디스크면 모르는 폴더
+    X = base
+    mk(X / 'S' / 'Twitter' / 'carol' / 'c.jpg', b'TW-C')
+    ci = (X / 'S' / 'twitter').exists()
+    done, plan = go('plan', [(X / 'S', 'S')], X / 'T')
+    if ci:
+        check('2 (대소문자 무시 디스크) Twitter/carol — 수집기가 쓴 twitter 폴더라 걷는다', done['ok'] and 'carol' in (plan['platforms'].get('twitter') or {}).get('accounts', {}),
+              plan['platforms'])
+    else:
+        check('2 (대소문자 구분 디스크) Twitter — 수집기의 폴더가 아니라 모르는 폴더', any(u['name'] == 'Twitter' for u in plan['flags']['unknown']), plan['flags'])
+    # 모을 곳 안에 다른 탭 뿌리(YouTube/youtube) — 대소문자 무시 디스크에선 모을 곳의 youtube 가 바로 그 폴더 → 하지 않는다
+    X = base / 'tnest'
+    mk(X / 'S' / 'youtube' / 'C2' / 'w.mp4', b'YT-W')
+    mk(X / 'T' / 'YouTube' / 'youtube' / 'Chan' / 'v.mp4', b'YT-V')
+    done, _p = go('plan', [(X / 'S', 'S')], X / 'T')
+    if ci:
+        check('2 (대소문자 무시) 모을 곳의 YouTube 탭 뿌리와 youtube 가 겹치면 하지 않는다', not done['ok'] and done.get('why') == cons.OVERLAP_NESTED_T, done)
+        done, _p = go('plan', [(X / 'S', 'S')], X / 'T', platforms=['twitter'])
+        check('2 (대소문자 무시) 그 플랫폼을 빼면 된다', done['ok'], done)
+    else:
+        check('2 (대소문자 구분) 모을 곳의 YouTube 는 youtube 와 다른 폴더 — 막지 않는다', done['ok'], done)
+    # 탭 기본 경로 — 이 디스크에서도 YouTube(안에 youtube/)는 ~/Downloads 의 유튜브 폴더가 아니다
+    D, T = base / 'dl' / 'Downloads', base / 'dl' / 'T'
+    mk(D / 'twitter' / 'alice' / 'a.jpg', b'TW-A')
+    mk(D / 'YouTube' / 'youtube' / 'Chan' / 'v.mp4', b'YT-V')
+    mk(D / 'Pixiv' / 'pixiv' / '123_n' / 'x.jpg', b'PX-X')
+    done, plan = go('plan', [(D, 'D')], T)
+    check('2 (%s) ~/Downloads 만 — YouTube · Pixiv 는 nested · 걷지 않음' % ('대소문자 무시' if ci else '대소문자 구분'),
+          done['ok'] and sorted(n['name'] for n in plan['flags']['nested']) == ['Pixiv', 'YouTube'] and set(plan['platforms']) == {'twitter'},
+          (plan['flags']['nested'], plan['platforms']))
+    done, _p = go('run', [(D, 'D'), (D / 'YouTube', 'Y'), (D / 'Pixiv', 'P')], T)
+    got = [k for k in files(T) if '.hanishiki_consolidate' not in k]
+    check('2 (%s) 탭 뿌리마다 받은 곳 — T/youtube/Chan · T/pixiv/123_n' % ('대소문자 무시' if ci else '대소문자 구분'),
+          done['ok'] and got == ['pixiv/123_n/x.jpg', 'twitter/alice/a.jpg', 'youtube/Chan/v.mp4'], (done.get('why'), got))
+
+
+def regressions4(check, work: Path) -> None:
+    """검토 4회차(2026-12-12)의 도우미 쪽 — 놓은 뒤 죽어도 걸음 표시가 남지 않음 · 탭 기본 경로(나란히 쌓인 수집 뿌리)."""
+    R = work / 'regr4'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(rtrash)
+    mark_v = json.dumps({'v': 1, 'full': '2026-12-10T00:00:00', 'at': '2026-12-10T00:00:00'}).encode()
+    MARK = '.hanishiki_walk_tw_tweets_m0.json'
+
+    def setup(X: Path, ledger: bool, media: bool):
+        A, T = X / 'A', X / 'T'
+        ta, sa = T / 'twitter' / 'al', A / 'twitter' / 'al'
+        if ledger:
+            wb_write(ta / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+            wb_write(sa / 'al_complete.xlsx', ['id', 'tweet_url'], [['9', 'u9'], ['1', 'u1']])
+        if media:
+            mk(ta / 'media' / 'old.jpg', b'OLD')
+            mk(sa / 'media' / 'new.jpg', b'NEW-AL')
+        mk(ta / MARK, mark_v)
+        return A, T, ta
+
+    def run_killed(A, T, mode, op_name, legacy=False, kill_replace=False):
+        EVENTS.clear()
+        undo_kill = _kill_on(op_name) if op_name else (lambda: None)
+        real_touched, real_replace = cons.Runner.touched, cons.os.replace
+        if legacy:   # 옛 순서 흉내 — 놓기 전에 표시를 옮기지 않았다
+            cons.Runner.touched = lambda self, path: None
+        if kill_replace:   # 확인한 장부를 바꿔 끼우기 바로 전에 죽는다(표시는 이미 옮김)
+            def rep(src, dst, *a, **kw):
+                if '.cons-' in os.path.basename(str(src)) and str(dst).endswith('.xlsx'):
+                    raise KeyboardInterrupt
+                return real_replace(src, dst, *a, **kw)
+            cons.os.replace = rep
+        killed = False
+        try:
+            cons.handle(dict(cmd='run', target=str(T), mode=mode, sources=[{'path': str(A), 'label': 'A'}]))
+        except KeyboardInterrupt:
+            killed = True
+        finally:
+            undo_kill()
+            cons.Runner.touched = real_touched
+            cons.os.replace = real_replace
+        return killed
+
+    cases = []
+    if XL:
+        cases += [('merge-done', True, False, 'copy', 'merge', False, False),      # 장부를 바꿔 끼운 뒤 · done 전
+                  ('merge-replace', True, False, 'copy', None, False, True),       # 바꿔 끼우기 바로 전
+                  ('merge-legacy', True, False, 'copy', 'merge', True, False)]     # 옛 판(표시를 놓은 뒤에 옮김) — 이어 하기가 옮긴다
+    cases += [('copy-done', False, True, 'copy', 'copy', False, False),
+              ('move-rename-done', False, True, 'move', 'move', False, False),
+              ('copy-legacy', False, True, 'copy', 'copy', True, False),
+              ('move-legacy', False, True, 'move', 'move', True, False)]
+    for name, ledger, media, mode, op_name, legacy, kill_replace in cases:
+        X = R / ('k_' + name)
+        A, T, ta = setup(X, ledger, media)
+        killed = run_killed(A, T, mode, op_name, legacy, kill_replace)
+        landed = (ledger and sorted(r[0][0] for r in wb_rows(ta / 'al_complete.xlsx')) == ['1', '9']) \
+            or (media and (ta / 'media' / 'new.jpg').exists())
+        if not legacy:
+            check('1 [%s] 죽기 전에 이미 표시를 이 판 폴더로(놓기 전에 옮김)' % name,
+                  killed and not (ta / MARK).exists(), (killed, landed, sorted(os.listdir(ta))))
+        else:
+            check('1 [%s] (준비) 옛 순서 — 놓은 뒤 죽어 표시가 남음' % name, killed and landed and (ta / MARK).exists(),
+                  (killed, landed, sorted(os.listdir(ta))))
+            _strip_park(T)
+        done, _p = go('resume', [], T)
+        rid = done.get('runId', '')
+        parked = T / cons.WORK_DIR / rid / cons.MARKS_DIR / 'twitter' / 'al' / MARK
+        ids = sorted(r[0][0] for r in wb_rows(ta / 'al_complete.xlsx')) if ledger else []
+        check('1 [%s] 이어 하기 — 끝나고 표시는 모을 곳에 없고 이 판 폴더에(다음 수집이 끝까지 걷는다)' % name,
+              done['ok'] and not (ta / MARK).exists() and parked.read_bytes() == mark_v
+              and (not ledger or ids == ['1', '9']) and (not media or (ta / 'media' / 'new.jpg').read_bytes() == b'NEW-AL')
+              and (not legacy or done['counts']['marks'] >= 1),
+              (done, sorted(os.listdir(ta)), ids))
+        d2, _p = go('undo', [], T)
+        check('1 [%s] 되돌리면 표시도 제자리로' % name, d2['ok'] and (ta / MARK).read_bytes() == mark_v
+              and (not ledger or sorted(r[0][0] for r in wb_rows(ta / 'al_complete.xlsx')) == ['1'])
+              and (not media or not (ta / 'media' / 'new.jpg').exists()), (d2, sorted(os.listdir(ta))))
+
+    # 숨은 장부 합치기(union)는 표시를 옮기지 않는다 — 실행 · 이어 하기 같은 규칙
+    e = {'op': 'union', 'state': 'done', 'dst': '/x/twitter/al/.hanishiki_media_retry_al.json'}
+    check("1 이어 하기 규칙 — union 은 옮기지 않음 · park 없는 옛 copy 는 이름으로(장부 · 미디어는 옮김, '(from X).xlsx' · 숨은 파일은 아님)",
+          not cons._resume_parks(e) and cons._resume_parks({'op': 'copy', 'dst': '/t/twitter/a/x.jpg'})
+          and not cons._resume_parks({'op': 'copy', 'dst': '/t/twitter/a/a_complete (from B).xlsx'})
+          and not cons._resume_parks({'op': 'copy', 'dst': '/t/twitter/a/.hanishiki_x.json'})
+          and cons._resume_parks({'op': 'merge', 'added': 2}) and not cons._resume_parks({'op': 'merge', 'added': 0})
+          and not cons._resume_parks({'op': 'merge', 'park': False, 'added': 3}))
+
+    # ── 2. 탭 기본 경로 — ~/Downloads(Twitter) 안에 ~/Downloads/YouTube · Pixiv · Instagram(각 탭이 <뿌리>/<플랫폼>/ 로 씀)
+    def downloads(D: Path):
+        mk(D / 'twitter' / 'alice' / 'a.jpg', b'TW-A')
+        mk(D / 'YouTube' / 'youtube' / 'Chan' / 'v.mp4', b'YT-V')
+        mk(D / 'YouTube' / 'youtube' / '.yt_archive.txt', b'youtube vvv\n')
+        mk(D / 'Pixiv' / 'pixiv' / '123_n' / 'x.jpg', b'PX-X')
+        mk(D / 'Instagram' / 'instagram' / 'bob' / 'p.jpg', b'IG-P')
+        mk(D / 'Fanbox' / 'readme.txt', b'not a root')   # 플랫폼 폴더가 없는 큰 글자 이름 — 수집 뿌리가 아님
+    WANT = ['instagram/bob/p.jpg', 'pixiv/123_n/x.jpg', 'twitter/alice/a.jpg', 'youtube/.yt_archive.txt', 'youtube/Chan/v.mp4']
+    X = R / 'nested'
+    D = X / 'Downloads'
+    downloads(D)
+    # ★ 대소문자를 가리지 않는 디스크(맥 기본 APFS)에서는 Fanbox 가 곧 fanbox — ~/Downloads 뿌리의 fanbox 플랫폼 폴더다. 그 안에
+    #   fanbox/ 가 없으니 다른 탭의 뿌리도 아니다. 그 디스크에서는 readme 도 fanbox 의 것으로 모이는 것이 맞다(시험이 디스크를 본다).
+    CI = (D / 'fanbox').exists()
+    WANT = sorted(WANT + (['fanbox/readme.txt'] if CI else []))
+    PLATS = {'twitter', 'fanbox'} if CI else {'twitter'}
+    MOVED = sorted(['twitter/alice/a.jpg'] + (['fanbox/readme.txt'] if CI else []))
+    d_before = snap(D)
+    done, plan = go('plan', [(D, 'Downloads')], X / 'T')
+    nested = sorted(n['name'] for n in plan['flags']['nested'])
+    check("2 ~/Downloads 만 — YouTube · Pixiv · Instagram 은 '다른 탭의 뿌리'(nested)로 알리고 걷지 않는다 · 플랫폼은 twitter 만",
+          done['ok'] and nested == ['Instagram', 'Pixiv', 'YouTube'] and set(plan['platforms']) == PLATS
+          and not any(u['name'] in ('YouTube', 'Pixiv', 'Instagram') for u in plan['flags']['unknown']), (nested, plan['platforms'], plan['flags']['unknown']))
+    done, _p = go('run', [(D, 'Downloads')], X / 'T', mode='move')
+    check('2 ~/Downloads 만 옮기기 — 다른 탭의 뿌리(YouTube/youtube · .yt_archive)는 그대로 · youtube/youtube 를 만들지 않음',
+          done['ok'] and files(X / 'T') == MOVED and (D / 'YouTube' / 'youtube' / '.yt_archive.txt').exists()
+          and (D / 'Pixiv' / 'pixiv' / '123_n' / 'x.jpg').exists() and (D / 'Instagram' / 'instagram' / 'bob' / 'p.jpg').exists(),
+          (done, files(X / 'T'), sorted(snap(D))))
+    shutil.rmtree(X)
+    for mode in ('copy', 'move'):
+        X = R / ('nested_' + mode)
+        D, T = X / 'Downloads', X / 'T'
+        downloads(D)
+        d_before = snap(D)
+        src = [(D, 'Twitter 탭'), (D / 'YouTube', 'YouTube 탭'), (D / 'Pixiv', 'Pixiv 탭'), (D / 'Instagram', 'Instagram 탭')]
+        done, plan = go('run', src, T, mode=mode)
+        got = [k for k in files(T) if '.hanishiki_consolidate' not in k]
+        check('2 [%s] 탭 뿌리마다 받은 곳 — 겹침으로 막지 않고 T/youtube/Chan · T/pixiv/123_n · T/instagram/bob' % mode,
+              done['ok'] and got == WANT and not (T / 'youtube' / 'youtube').exists() and not plan['flags']['nested'],
+              (done.get('why'), got, plan['flags']['overlap']))
+        check('2 [%s] 이 판의 받은 곳에 탭 뿌리가 든다(저장 경로 바꾸기가 youtube-path · pixiv-path 도 고친다)' % mode,
+              set(done.get('sources') or []) == {str(x) for x, _l in src}, done.get('sources'))
+        if mode == 'copy':
+            check('2 [copy] 받은 곳은 그대로', snap(D) == d_before)
+        else:
+            check('2 [move] 받은 곳의 탭 뿌리 폴더 자체는 남고(맨 위) 그 안의 플랫폼 폴더만 비운다 · 모르는 Fanbox/readme 는 그대로',
+                  (D / 'YouTube').is_dir() and not (D / 'YouTube' / 'youtube').exists() and ((D / 'Fanbox' / 'readme.txt').exists() != CI)
+                  and not (D / 'twitter').exists(), sorted(snap(D)))
+            d3, _p = go('undo', [], T)
+            check('2 [move] 되돌리면 받은 곳이 처음 그대로', d3['ok'] and snap(D) == d_before,
+                  (d3, sorted(set(snap(D)) ^ set(d_before))))
+    # 진짜 겹침은 여전히 막는다 — 안쪽이 바깥쪽의 플랫폼 폴더 안
+    X = R / 'nested_clash'
+    D = X / 'Downloads'
+    downloads(D)
+    for inner in (D / 'twitter', D / 'twitter' / 'alice'):
+        done, _p = go('plan', [(D, 'D'), (inner, 'inner')], X / 'T')
+        check('2 받은 곳이 다른 받은 곳의 플랫폼 폴더 안이면 여전히 겹침(%s)' % inner.name, not done['ok'] and done.get('why') == cons.OVERLAP_SRC, done)
+    check('2 sources_clash — 탭 뿌리는 겹침 아님 · 같은 곳은 겹침', not cons.sources_clash(str(D), str(D / 'YouTube'))
+          and cons.sources_clash(str(D), str(D)) and cons.sources_clash(str(D / 'YouTube'), str(D / 'YouTube' / 'youtube' / 'Chan')))
+    # 큰/작은 글자만 다른 이름 — 이 디스크(대소문자 구분일 수 있다)와, 대소문자를 가리지 않는 디스크(맥 기본 APFS)에서 함께 본다
+    _case_checks(check, R / 'case_here')
+    ci, detach = _case_insensitive_dir(R)
+    try:
+        if ci:
+            _case_checks(check, ci / 'case_ci')
+        else:
+            print('  ⚠ 대소문자를 가리지 않는 디스크를 만들지 못해(hdiutil) 그 갈래는 이 디스크의 것만 봅니다', flush=True)
+    finally:
+        detach()
+    shutil.rmtree(R, ignore_errors=True)
+
+
 def main() -> int:
     check = C.Checks()
     if not XL:
@@ -1201,6 +1469,7 @@ def main() -> int:
     if XL:
         regressions2(check, work)
     regressions3(check, work)
+    regressions4(check, work)
 
     cons.trash_dir_for = real_trash
     check('진짜 휴지통 자리 — 홈 디스크면 ~/.Trash', real_trash(str(Path.home())) == os.path.join(str(Path.home()), '.Trash'))

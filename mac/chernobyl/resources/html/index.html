@@ -7652,6 +7652,22 @@
             const inside = (p, c) => c === p || c.startsWith(p === '/' ? '/' : p + '/');
             return inside(x, y) || inside(y, x);
         }
+        // 받은 곳 둘이 정말 겹치나(도우미의 sources_clash 와 같은 규칙 — 도우미는 inode 로 다시 본다). 안쪽이 바깥쪽의 플랫폼 폴더
+        //   (수집기가 쓰는 이름 그대로 — twitter · youtube … · x · bsky) 안이면 겹친다. 바깥쪽의 다른 탭 뿌리(~/Downloads/YouTube —
+        //   그 안에 youtube/)는 걷는 나무가 갈라져 있어 함께 켜도 된다(검토 4회차). 큰/작은 글자만 다른 이름은 백엔드가 뿌리라고 한 것
+        //   (nested)만 따로 — 대소문자를 가리지 않는 디스크에선 그 폴더가 곧 플랫폼 폴더일 수 있다
+        const CONS_PLAT_DIRS = CONS_PLATFORMS.map(p => p[0]).concat(['x', 'bsky']);
+        function _consClash(a, b) {
+            if (_consSame(a, b)) return true;
+            if (!_consOverlap(a, b)) return false;
+            const A = _consNorm(a).normalize('NFC'), B = _consNorm(b).normalize('NFC');
+            const [outer, inner] = A.length <= B.length ? [A, B] : [B, A];
+            const first = inner.slice(outer === '/' ? 1 : outer.length + 1).split('/')[0];
+            if (CONS_PLAT_DIRS.includes(first)) return true;
+            if (!CONS_PLAT_DIRS.includes(first.toLowerCase())) return false;
+            const info = _consInfo[_consNorm(outer)];
+            return !(info && (info.nested || []).includes(first));
+        }
         let _consHome = '';            // 도우미가 알려 준 홈 — 탭 경로 · 内閣会 경로의 '~' 를 풀어 받은 곳(풀린 경로)과 견준다
         function _consExpand(p, home) {
             p = _consNorm(p); home = _consNorm(home || _consHome);
@@ -7800,7 +7816,7 @@
         function consolidateLoadSuggest() { if (!_consRunning) _consProbe(true); }
         window.onConsolidateRoots = function(raw) {
             let r; try { r = JSON.parse(raw); } catch (e) { return; }
-            (r.roots || []).forEach(x => { _consInfo[_consNorm(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0 }; });
+            (r.roots || []).forEach(x => { _consInfo[_consNorm(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')) }; });
             _consTargets = (r.targets || []).filter(x => x.exists);
             if (_consWantAdd) {
                 _consWantAdd = false;
@@ -7818,9 +7834,11 @@
                     const src = { path: p, label: x.label || '', on: !!x.exists && !_consSame(p, consConf.target) };
                     // ★ 모을 곳이나 켠 받은 곳과 겹치면(한쪽이 다른 쪽 안) 꺼서 넣고 까닭을 단다 — 켜 두면 미리 보기가 '겹칩니다' 로
                     //   막혀, 어느 줄을 꺼야 하는지 찾아야 했다(검토 3회차: 저장 경로의 위 폴더인 디스크 설정 임시 폴더). 먼저 넣은 것이 켜진다
+                    // ★ 받은 곳끼리는 정말 겹칠 때만(_consClash) — 다른 탭의 진짜 저장 뿌리(~/Downloads/YouTube)는 ~/Downloads 와 함께 켠다
+                    //   (검토 4회차: 꺼서 넣어 YouTube 탭의 자료가 빠지거나, ~/Downloads 쪽이 youtube/youtube/… 로 잘못 모았다)
                     if (src.on) {
                         const t = _consNorm(consConf.target);
-                        const hit = (t && _consOverlap(p, t)) ? t : (consConf.sources.find(s => s.on && !_consSame(s.path, t) && _consOverlap(p, s.path)) || {}).path;
+                        const hit = (t && _consOverlap(p, t)) ? t : (consConf.sources.find(s => s.on && !_consSame(s.path, t) && _consClash(p, s.path)) || {}).path;
                         if (hit) { src.on = false; src.note = (_consSame(hit, t) ? '모을 곳' : '다른 받은 곳') + '(' + hit + ')과 겹쳐 꺼 두었습니다 — 한쪽만 켜십시오'; }
                     }
                     consConf.sources.push(src);
@@ -8046,6 +8064,10 @@
             (F.overlap || []).forEach(d => w.push('겹침 — ' + d.a + ' ↔ ' + d.b + ' · ' + (d.why || '')));
             (F.denied || []).forEach(d => w.push('읽지 못함 — ' + d.path + ' (' + d.why + ')'));
             (F.errors || []).slice(0, 5).forEach(e => w.push('읽는 중 문제 — ' + e));
+            // ★ 다른 탭의 저장 뿌리(~/Downloads/YouTube — 그 안에 youtube/) — 도우미는 플랫폼 폴더로 걷지 않는다(검토 4회차). '앱이 아는 곳
+            //   불러오기' 가 따로 된 받은 곳으로 켜서 넣는다. 아니면 찾아보기로 넣는다
+            if ((F.nested || []).length) n.push('다른 탭의 저장 폴더(안에 플랫폼 폴더가 있음 · 나란히 쌓인 뿌리)는 여기서 걷지 않습니다 — 합치려면 따로 된 받은 곳으로 넣으십시오(앱이 아는 곳 불러오기 · 찾아보기): '
+                + F.nested.slice(0, 6).map(u => u.path).join(' · '));
             if ((F.unknown || []).length) n.push('플랫폼 폴더가 아닌 것은 그대로 둡니다 — ' + F.unknown.slice(0, 8).map(u => u.label + ': ' + u.name).join(' · ') + (F.unknown.length > 8 ? ' 외 ' + (F.unknown.length - 8) + '개' : ''));
             if ((F.target_alias || []).length) n.push('모을 곳에 옛 이름의 플랫폼 폴더가 있습니다(' + F.target_alias.join(' · ') + ') — 새 파일은 지금 이름의 폴더로 갑니다');
             if (F.links) n.push('링크 ' + F.links + '개는 따라가지 않습니다');

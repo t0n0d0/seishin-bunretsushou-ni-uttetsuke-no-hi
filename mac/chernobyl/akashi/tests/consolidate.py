@@ -88,7 +88,7 @@ def build(base: Path, py: Path) -> dict:
     mk(B / 'bsky/bob/media/bob/posts/20261105_1200_hi (rk1).jpg', b'P1' * 25)  # 옛 이름 bsky → bluesky
     mk(B / 'Unknown/stuff.txt', b'not ours')                     # 플랫폼 폴더가 아님 — 그대로
     mk(Cc / 'twitter/carol/media/tweets/carol/20261106_1200_c (6).jpg', b'C1' * 15)
-    mk(A / 'inner/fanbox/zz/media/z.jpg', b'IN')                  # 회귀 3-3 — A 안의 다른 탭 경로(겹침 → 꺼서 넣음)
+    mk(A / 'inner/fanbox/zz/media/z.jpg', b'IN')                  # 회귀 3-3 · 4-2 — A 안의 다른 탭 저장 뿌리(그 안에 fanbox/) → 따로 된 받은 곳으로 켬
     mk(T / m / '20261102_1200_s (2).jpg', b'SS' * 40)
     mk(T / m / '20261103_1200_c (3).jpg', b'X0' * 30)
     mk(T / 'twitter/alice/.hanishiki_walk_tw_alice_tweets.json', b'{"top":"4"}')
@@ -208,9 +208,10 @@ def main() -> int:
                   str(base) not in srcp and str(crawl) not in srcp and not any('-path' in (s[2] or '') for s in srcs), srcs)
             inner = srcp.get(str(A / 'inner')) or []
             note = p.eval("(consConf.sources.find(function(s){return s.path===%s})||{}).note" % json.dumps(str(A / 'inner'))) or ''
-            check('회귀 3-3 켠 받은 곳(A)과 겹치는 곳(A/inner)은 꺼서 넣고 까닭을 단다(미리 보기가 겹침으로 막히지 않게)',
-                  inner and inner[1] is False and '겹쳐' in note and str(A) in note
-                  and '겹쳐' in (p.eval("document.getElementById('cons-sources').textContent") or ''), (inner, note))
+            # ★ 검토 4회차 — A 안의 A/inner 는 다른 탭(Fanbox)의 진짜 저장 뿌리(<뿌리>/fanbox/)라 A 의 플랫폼 폴더 밖이다. 걷는 나무가 갈라져
+            #   함께 켜도 겹치지 않는다(예전 3-3 은 꺼서 넣었다 — 그러면 그 탭의 자료가 빠졌다)
+            check('회귀 4-2 켠 받은 곳(A) 안의 다른 탭 저장 뿌리(A/inner — 안에 fanbox/)는 따로 된 받은 곳으로 켜서 넣는다(겹침 아님)',
+                  inner and inner[1] is True and not note, (inner, note))
             # ~/Downloads 는 이 시험의 받은 곳이 아니다 — 끈다
             p.eval("consolidateToggleSource(consConf.sources.findIndex(function(s){return s.path===%s}), false)" % json.dumps(str(dl)))
             # 후보가 갈리지 않으면(ambiguous) 모을 곳을 저절로 고르지 않는다
@@ -230,8 +231,8 @@ def main() -> int:
             p.eval('consolidatePlanNow()')
             meta, _ = wait_idle(p)
             nums = plan_nums(p)
-            want = {'new': 5, 'same': 1, 'conflict': 1, 'xlsx': 1, 'state': 1, 'skipped': 1}
-            check('미리 보기 숫자 — 새로 5 · 같음 1 · 이름 겹침 1 · 장부 1 · 표시 1 · 건너뜀 1', meta == '미리 봄' and nums == want, (meta, nums))
+            want = {'new': 6, 'same': 1, 'conflict': 1, 'xlsx': 1, 'state': 1, 'skipped': 1}
+            check('미리 보기 숫자 — 새로 6(A/inner 의 fanbox 하나 포함) · 같음 1 · 이름 겹침 1 · 장부 1 · 표시 1 · 건너뜀 1', meta == '미리 봄' and nums == want, (meta, nums))
             keys = p.eval("[].map.call(document.querySelectorAll('#cons-plan-table tr[data-key]'),function(r){return r.dataset.key})") or []
             check('플랫폼 · 계정 표(옛 이름 x · bsky 는 지금 이름으로)', {'twitter', 'twitter/alice', 'twitter/carol', 'bluesky', 'bluesky/bob'} <= set(keys), keys)
             plan_html = p.eval("document.getElementById('cons-plan').textContent") or ''
@@ -276,12 +277,12 @@ def main() -> int:
             p.eval('consolidateRunNow()')
             meta, took = wait_idle(p)
             k = kv(p)
-            check('복사가 끝났다 — 새로 6(겹침 1 포함) · 장부 1 · 문제 0', meta == '끝' and k.get('placed') == '6' and k.get('conflict') == '1'
+            check('복사가 끝났다 — 새로 7(겹침 1 · A/inner 의 fanbox 1 포함) · 장부 1 · 문제 0', meta == '끝' and k.get('placed') == '7' and k.get('conflict') == '1'
                   and k.get('merged', '').startswith('1') and k.get('errors') == '0', (meta, k, '%.1fs' % (took or -1)))
             check("회귀 2-6 '같아서 건너뜀' 은 이 판(복사)이 센 것 — 1", k.get('same') == '1', k)
             lastsrc = p.eval('consConf.last && consConf.last.sources') or []
             check('회귀 2-3 마지막 합치기에 이 판의 받은 곳 · 플랫폼(Instagram 없음)을 적는다',
-                  {str(A), str(B), str(Cc)} == set(lastsrc) and 'instagram' not in (p.eval('consConf.last.platforms') or ['instagram'])
+                  {str(A), str(A / 'inner'), str(B), str(Cc)} == set(lastsrc) and 'instagram' not in (p.eval('consConf.last.platforms') or ['instagram'])
                   and 'twitter' in (p.eval('consConf.last.platforms') or []), (lastsrc, p.eval('consConf.last.platforms')))
             tw = 'twitter/alice/media/tweets/alice/'
             want_tree = sorted([
@@ -289,6 +290,7 @@ def main() -> int:
                 tw + '20261105_1200_b (5).jpg', 'twitter/alice/alice_complete.xlsx',
                 'twitter/carol/media/tweets/carol/20261106_1200_c (6).jpg',
                 'bluesky/bob/media/bob/posts/20261105_1200_hi (rk1).jpg', 'bluesky/bob/excel/bob_posts.xlsx',
+                'fanbox/zz/media/z.jpg',
             ])
             got_tree = [x for x in tree(T) if not x.endswith('.hanishiki_consolidate.lock')]
             check('모을 곳의 나무 — 모양 그대로 · 옛 이름은 지금 이름으로 · 겹침은 (2) · 플랫폼 아닌 폴더는 안 가져옴', got_tree == want_tree,
@@ -453,6 +455,46 @@ def main() -> int:
             time.sleep(0.3)
             check("회귀 2-6 이어 하기의 '같아서 건너뜀' 은 그 판의 3(미리 보기의 99 가 아님)",
                   p.eval("document.getElementById('cons-kv-same').textContent") == '3', p.eval("document.getElementById('cons-kv-same').textContent"))
+            # 회귀 4-2 — 탭 기본 경로(~/Downloads · ~/Downloads/YouTube · ~/Downloads/Pixiv)가 나란히 쌓인 뿌리. 불러오기는 YouTube · Pixiv
+            #   뿌리를 따로 된 받은 곳으로 켜서 넣고(겹침으로 끄지 않음), 합치면 모을 곳에 youtube/Chan · pixiv/123_n(youtube/youtube 아님),
+            #   저장 경로 바꾸기는 YouTube · Pixiv 탭도 모을 곳으로
+            mk(dl / 'YouTube' / 'youtube' / 'Chan' / 'v.mp4', b'YT-V')
+            mk(dl / 'YouTube' / 'youtube' / '.yt_archive.txt', b'youtube vvv\n')
+            mk(dl / 'Pixiv' / 'pixiv' / '123_n' / 'x.jpg', b'PX-X')
+            T4 = C.ISO / 'tmp' / 'cons4' / 'main4'
+            T4.mkdir(parents=True, exist_ok=True)
+            p.eval("['twitter-path','youtube-path','pixiv-path'].forEach(function(i){var e=document.getElementById(i); e.value=e.defaultValue;"
+                   " e.dispatchEvent(new Event('change'))});"
+                   "consConf.sources=[]; consConf.last=null; consolidateSetMode('copy'); consolidateSetTarget(%s);"
+                   "consConf.platforms = CONS_PLATFORMS.map(function(x){return x[0]}); consolidateSave();" % json.dumps(str(T4)))
+            p.eval('consolidateLoadSuggest()')
+            t0 = time.time()
+            while time.time() - t0 < 15 and not p.eval('consConf.sources.length'):
+                time.sleep(0.3)
+            time.sleep(0.5)
+            p.eval("consConf.sources = consConf.sources.filter(function(s){return s.path===%s || s.path.indexOf(%s)===0}); consolidateSave(); _consStale(); _consRender();"
+                   % (json.dumps(str(dl)), json.dumps(str(dl) + '/')))
+            s4 = {s[0]: (s[1], s[3]) for s in (p.eval('consConf.sources.map(function(s){return [s.path, s.on, s.label, s.note||""]})') or [])}
+            check('회귀 4-2 불러오기 — ~/Downloads 와 그 안의 YouTube · Pixiv 탭 뿌리를 모두 켜서(겹침으로 끄지 않음)',
+                  s4.get(str(dl), (0,))[0] is True and s4.get(str(dl / 'YouTube'), (0,))[0] is True
+                  and s4.get(str(dl / 'Pixiv'), (0,))[0] is True, s4)
+            p.eval('consolidatePlanNow()')
+            meta7, _ = wait_idle(p)
+            check('회귀 4-2 미리 보기가 겹침으로 막히지 않는다', meta7 == '미리 봄' and p.eval('_consPlan && _consPlan.ok') is True,
+                  (meta7, p.eval('_consPlan && _consPlan.why')))
+            p.eval('consolidateRunNow()')
+            meta8, _ = wait_idle(p)
+            t4 = tree(T4)
+            check('회귀 4-2 합치면 youtube/Chan · pixiv/123_n · twitter/zed (youtube/youtube · pixiv/pixiv 아님)',
+                  meta8 == '끝' and 'youtube/Chan/v.mp4' in t4 and 'pixiv/123_n/x.jpg' in t4 and 'youtube/.yt_archive.txt' in t4
+                  and 'twitter/zed/media/z.jpg' in t4 and not any(x.startswith(('youtube/youtube', 'pixiv/pixiv', 'YouTube', 'Pixiv')) for x in t4),
+                  (meta8, t4))
+            p.eval("window.confirm = function(){ return true };")
+            p.eval('consolidateRepath()')
+            time.sleep(1.0)
+            check('회귀 4-2 저장 경로 바꾸기 — Twitter(~/Downloads) · YouTube · Pixiv 탭 모두 모을 곳으로',
+                  val('twitter-path') == str(T4) and val('youtube-path') == str(T4) and val('pixiv-path') == str(T4),
+                  (val('twitter-path'), val('youtube-path'), val('pixiv-path')))
             errs = C.page_errors(p)
             check('화면 JS 오류 없음', not errs, errs[:2])
     except Exception as e:  # noqa: BLE001 — 시험 도중의 어떤 실패도 판정 한 줄로

@@ -86,6 +86,8 @@ RECHECK_EVERY = 2 * GB
 NEED = '모을 곳의 빈 공간이 모자랍니다'
 OVERLAP = '받은 곳과 모을 곳이 겹칩니다(한쪽이 다른 쪽 안) — 따로 떨어진 곳을 고르십시오'
 OVERLAP_SRC = '받은 곳끼리 겹칩니다(한쪽이 다른 쪽 안) — 하나만 남기십시오'
+# 모을 곳 바로 아래의 다른 탭 뿌리(~/Downloads/YouTube)가 대소문자를 가리지 않는 디스크에서 모을 곳의 플랫폼 폴더(youtube)와 같은 폴더다
+OVERLAP_NESTED_T = '모을 곳 안의 다른 탭 저장 폴더가 플랫폼 폴더와 이름이 겹칩니다(대소문자만 다름) — 다른 모을 곳을 고르거나 그 플랫폼을 빼십시오'
 # ★ 모을 곳 안의 플랫폼 · 계정 폴더(또는 그 아래)가 링크이거나 받은 곳과 겹친다 — 따라가면 '같은 파일' 을 같다고 보고 받은 곳 쪽
 #   (= 모을 곳의 그 파일)을 휴지통으로 보낸다(검토 2026-12-11: twitter → 받은 곳/twitter 링크에서 유일한 사본이 휴지통으로 갔다)
 OVERLAP_LINK = '모을 곳 안의 폴더가 링크이거나 받은 곳과 겹칩니다 — 링크를 풀거나 다른 모을 곳을 고르십시오'
@@ -260,6 +262,72 @@ def contains(parent: str, child: str) -> bool:
     except OSError:
         return False
     return (st.st_dev, st.st_ino) in _chain(child)
+
+
+def collector_plats(d: str) -> list:
+    """d 가 수집 뿌리(<뿌리>/<플랫폼>/ — 수집기가 쓰는 이름 그대로의 플랫폼 폴더를 바로 아래에 가짐)면 그 이름들, 아니면 []."""
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    out = []
+    for n in sorted(names):
+        f = os.path.join(d, n)
+        if _nfc(n) in ALIASES and os.path.isdir(f) and not os.path.islink(f):
+            out.append(_nfc(n))
+    return out
+
+
+def platform_child(root: str, n: str) -> tuple:
+    """받은 곳(또는 모을 곳) 뿌리 바로 아래 이름 n 의 갈래 — (플랫폼 | None, 'plat' | 'nested' | 'unknown').
+    ★ 수집기는 <뿌리>/ 아래에 작은 글자 이름(twitter · youtube · pixiv … · 옛 이름 x · bsky) 그대로 쓴다(검토 4회차). 예전엔 큰/작은 글자를
+      가리지 않고 맞춰, 탭 기본 경로 ~/Downloads/YouTube(그 안에 YouTube 탭이 쓴 youtube/)를 ~/Downloads 의 유튜브 플랫폼 폴더로 읽어
+      모을 곳에 youtube/youtube/… 로 놓고, 옮기기는 YouTube 탭의 폴더(.yt_archive 포함)를 통째로 비웠다.
+    - 이름이 그대로 맞으면 플랫폼 폴더('plat'). ★ 그 안에 플랫폼 이름 폴더가 있어도 계정일 수 있다(@twitter → twitter/twitter) — 그대로 플랫폼.
+    - 이름이 다르면서 그 안에 플랫폼 폴더가 있으면 따로 된 수집 뿌리('nested' — 다른 탭의 저장 경로). 플랫폼 폴더로 보지 않는다.
+    - 큰/작은 글자만 다르고 수집 뿌리가 아니면: 작은 글자 경로가 바로 그 폴더일 때만(대소문자를 가리지 않는 디스크 — 수집기가 거기에 썼다)
+      플랫폼, 아니면 모르는 폴더."""
+    nn = _nfc(n)
+    if nn in ALIASES:
+        return ALIASES[nn], 'plat'
+    full = os.path.join(root, n)
+    real_dir = os.path.isdir(full) and not os.path.islink(full)
+    if real_dir and collector_plats(full):
+        return None, 'nested'
+    c = ALIASES.get(nn.lower())
+    if c and real_dir:
+        low = os.path.join(root, nn.lower())
+        try:
+            if os.path.lexists(low) and os.path.samefile(low, full):
+                return c, 'plat'
+        except OSError:
+            pass
+    return None, 'unknown'
+
+
+def walked_tops(root: str) -> list:
+    """뿌리 아래에서 플랫폼 폴더로 걸을 곳(고른 플랫폼과 무관하게 모두)."""
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return []
+    return [os.path.join(root, n) for n in sorted(names) if not n.startswith('.') and platform_child(root, n)[1] == 'plat']
+
+
+def sources_clash(a: str, b: str) -> bool:
+    """받은 곳 둘이 정말 겹치나 — 같은 곳이거나, 안쪽이 바깥쪽의 플랫폼 폴더(걷는 곳) 안이면 겹친다.
+    ★ 안쪽이 바깥쪽의 플랫폼 폴더 밖이면(~/Downloads 와 그 안의 YouTube 탭 뿌리 ~/Downloads/YouTube) 걷는 나무가 갈라져 있어
+      함께 켜도 된다(검토 4회차 — 다른 탭의 진짜 저장 뿌리를 따로 된 받은 곳으로)."""
+    if not org.overlap(a, b):
+        return False
+    try:
+        sa, sb = os.stat(a), os.stat(b)
+    except OSError:
+        return True
+    if (sa.st_dev, sa.st_ino) == (sb.st_dev, sb.st_ino):
+        return True
+    outer, inner = (a, b) if contains(a, b) else (b, a)
+    return any(org.overlap(top, inner) for top in walked_tops(outer))
 
 
 def same_file(a: str, b: str) -> bool:
@@ -1094,7 +1162,8 @@ class Plan:
         self.ops: list = []
         self.stats: dict = {}
         self.totals = dict({k: 0 for k in KINDS}, files=0, bytes=0, copy_bytes=0)
-        self.flags = {'dead': [], 'overlap': [], 'unknown': [], 'denied': [], 'links': 0, 'target_alias': [], 'errors': []}
+        self.flags = {'dead': [], 'overlap': [], 'unknown': [], 'denied': [], 'links': 0, 'target_alias': [], 'errors': [],
+                      'nested': []}
         self.conflicts: list = []
         self.kept: list = []
         self.need = 0
@@ -1358,7 +1427,7 @@ class Plan:
                 self.flags['overlap'].append({'a': s['path'], 'b': t, 'why': OVERLAP})
         for i, a in enumerate(self.alive):
             for b in self.alive[i + 1:]:
-                if org.overlap(a['path'], b['path']):
+                if sources_clash(a['path'], b['path']):
                     self.flags['overlap'].append({'a': a['path'], 'b': b['path'], 'why': OVERLAP_SRC})
         if self.flags['overlap']:
             self.refuse(self.flags['overlap'][0]['why'])
@@ -1369,11 +1438,28 @@ class Plan:
         plats = self.cfg['platforms']
         if os.path.isdir(t):
             for n in sorted(os.listdir(t)):
-                c = ALIASES.get(_nfc(n).lower())
+                if n.startswith('.'):
+                    continue
+                c, kind = platform_child(t, n)
+                if kind == 'nested':
+                    # ★ 모을 곳 안의 다른 탭 뿌리(~/Downloads/YouTube) — 대소문자를 가리지 않는 디스크에선 모을 곳의 플랫폼 폴더
+                    #   (youtube)가 바로 그 폴더다. 거기에 놓으면 그 탭의 뿌리에 섞인다 — 고른 플랫폼이면 하지 않는다
+                    lc = ALIASES.get(_nfc(n).lower())
+                    low = os.path.join(t, _nfc(n).lower())
+                    try:
+                        clash = bool(lc) and os.path.lexists(low) and os.path.samefile(low, os.path.join(t, n))
+                    except OSError:
+                        clash = False
+                    if clash and lc in plats:
+                        self.flags['overlap'].append({'a': os.path.join(t, n), 'b': t, 'why': OVERLAP_NESTED_T})
+                    continue
                 if c and _nfc(n) != c and os.path.isdir(os.path.join(t, n)):
                     self.flags['target_alias'].append(n)
                 if c in plats:   # 고른 플랫폼의 폴더(지금 이름 · 옛 이름) — 링크 · 겹침이면 하지 않는다
                     self.check_tdir(os.path.join(t, n), True)
+            if self.flags['overlap']:
+                self.refuse(self.flags['overlap'][0]['why'])
+                return self
         for s in self.alive:
             try:
                 names = sorted(os.listdir(s['path']))
@@ -1384,7 +1470,13 @@ class Plan:
                 if n.startswith('.'):
                     continue
                 full = os.path.join(s['path'], n)
-                c = ALIASES.get(_nfc(n).lower())
+                c, kind = platform_child(s['path'], n)
+                if kind == 'nested':
+                    # ★ 다른 탭의 저장 뿌리(~/Downloads/YouTube → 그 안의 youtube/) — 플랫폼 폴더가 아니다. 따로 된 받은 곳으로
+                    #   넣었으면 그쪽이 걷는다. 아니면 알린다(화면이 '받은 곳으로 넣기' 를 보인다)
+                    if not any(same_file(full, x['path']) for x in self.alive):
+                        self.flags['nested'].append({'label': s['label'], 'name': n, 'path': full, 'plats': collector_plats(full)})
+                    continue
                 if c is None:
                     # ★ 모르는 폴더 · 파일은 그대로 둔다(사용자의 것일 수 있다) — 알리기만
                     self.flags['unknown'].append({'label': s['label'], 'name': n})
@@ -1420,34 +1512,18 @@ def build_plan(cfg: dict) -> Plan:
 
 
 # ── 실행 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
-class Runner:
-    def __init__(self, plan: Plan, run_id: str, journal: Journal, backed=()):
-        self.p = plan
-        self.mode = plan.mode
-        self.target = plan.target
-        self.run_id = run_id
-        self.j = journal
-        self.c = {'placed': 0, 'renamed': 0, 'cloned': 0, 'copied': 0, 'same': 0, 'conflict': 0, 'merged': 0, 'merged_rows': 0,
-                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0, 'marks': 0}
-        # ★ 'same' 은 이 판이 센 것 — 복사는 같은 바이트라 할 일이 없는 파일을 미리 보기 없이 이 판의 계획에서 센다(화면은 이것만 쓴다 ·
-        #   예전엔 앞의 미리 보기 숫자를 섞어 보였다 — 검토 2026-12-11)
-        self.c['same'] = plan.same_noop
-        self.backed = set(backed)
-        self.n = 0
-        self.files_done, self.bytes_done = 0, 0
-        self.files_total = len(plan.ops)
-        self.bytes_total = sum(op['size'] for op in plan.ops if op['act'] == 'place')
-        self.copied = 0
-        self.checked_at = 0
-        self.halt = ''
-        self.last_emit = 0.0
+PARK_CLS = ('file', 'xlsx')   # 걸음 표시를 버리게 하는 '받아 둔 것' — 미디어 · 장부(숨은 장부 · 표시는 아니다)
+
+
+class Parker:
+    """걸음 표시를 이 판 폴더(<모을 곳>/.hanishiki_consolidate/<runId>/marks/…)로 옮긴다 — 실행(Runner)과 이어 하기(cmd_resume)가
+    함께 쓴다. 옮기기 전에 일지에 'mark' 를 먼저 적는다(끊겨도 이어 하기가 끝내고 되돌리기가 돌려놓는다)."""
+
+    def __init__(self, target: str, run_id: str, journal, counts: dict, err):
+        self.target, self.run_id, self.j, self.c, self.err = target, run_id, journal, counts, err
         self.marked: set = set()    # (폴더, 접두) — 걸음 표시를 이미 살핀 자리
 
     def touched(self, path: str) -> None:
-        """모을 곳의 path 에 새 파일을 두었거나 장부에 줄을 보탰다 — 그 계정(pixiv 는 그 작가)의 걸음 표시를 이 판 폴더로 옮긴다.
-        ★ Common::dropCleanWalkMarks 와 같은 규칙: '받아 둔 것' 이 바뀌면 다음 수집이 끝까지 한 번 걷는다. 표시를 두면 받은 곳에서 온
-          새 글 위에서 일찍 멈춰 그 아래(받은 곳도 모을 곳도 받지 않은 사이)를 표시가 낡을 때(4~5주)까지 못 채웠다(검토 3회차).
-          처음 바뀐 때 바로 옮긴다 — 판이 멈춰도 보탠 것과 표시가 함께 남지 않게(수집은 합치는 동안 막혀 있다)."""
         acct = acct_key(self.target, path)
         for d, pre in mark_spots(self.target, path):
             if (d, pre) in self.marked:
@@ -1479,7 +1555,40 @@ class Runner:
             self.j.void(seq)
             return
         self.j.done(seq)
-        self.c['marks'] += 1
+        self.c['marks'] = self.c.get('marks', 0) + 1
+
+
+class Runner:
+    def __init__(self, plan: Plan, run_id: str, journal: Journal, backed=()):
+        self.p = plan
+        self.mode = plan.mode
+        self.target = plan.target
+        self.run_id = run_id
+        self.j = journal
+        self.c = {'placed': 0, 'renamed': 0, 'cloned': 0, 'copied': 0, 'same': 0, 'conflict': 0, 'merged': 0, 'merged_rows': 0,
+                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0, 'marks': 0}
+        # ★ 'same' 은 이 판이 센 것 — 복사는 같은 바이트라 할 일이 없는 파일을 미리 보기 없이 이 판의 계획에서 센다(화면은 이것만 쓴다 ·
+        #   예전엔 앞의 미리 보기 숫자를 섞어 보였다 — 검토 2026-12-11)
+        self.c['same'] = plan.same_noop
+        self.backed = set(backed)
+        self.n = 0
+        self.files_done, self.bytes_done = 0, 0
+        self.files_total = len(plan.ops)
+        self.bytes_total = sum(op['size'] for op in plan.ops if op['act'] == 'place')
+        self.copied = 0
+        self.checked_at = 0
+        self.halt = ''
+        self.last_emit = 0.0
+        self.parker = Parker(self.target, run_id, journal, self.c, self.err)
+
+    def touched(self, path: str) -> None:
+        """모을 곳의 path 에 새 파일을 둘(또는 장부에 줄을 보탤) 참이다 — 그 계정(pixiv 는 그 작가)의 걸음 표시를 이 판 폴더로 옮긴다.
+        ★ Common::dropCleanWalkMarks 와 같은 규칙: '받아 둔 것' 이 바뀌면 다음 수집이 끝까지 한 번 걷는다. 표시를 두면 받은 곳에서 온
+          새 글 위에서 일찍 멈춰 그 아래(받은 곳도 모을 곳도 받지 않은 사이)를 표시가 낡을 때(4~5주)까지 못 채웠다(검토 3회차).
+        ★ 파일이 자리에 '놓이기 전에' 부른다(검토 4회차) — 놓은 뒤에 옮기면 그 사이에 도우미가 죽을 때(앱 종료의 SIGKILL · 전원)
+          보탠 것과 표시가 함께 남고, 이어 하기의 새 계획은 그 파일을 '같음' · 보탤 줄 0 으로 보아 다시 부르지 않았다.
+          일찍 옮겨 생기는 손해는 끝까지 한 번 더 걷는 것뿐이다."""
+        self.parker.touched(path)
 
     def err(self, msg: str, level: str = 'warning') -> None:
         self.c['errors'] += 1
@@ -1653,8 +1762,11 @@ class Runner:
 
     def attempt(self, src: str, st, h: str, cand: str, op: dict, copy_only: bool = False) -> str:
         move = self.mode == 'move' and not copy_only
+        park = self.parks(op, copy_only)
         if move and st.st_dev == os.stat(os.path.dirname(cand)).st_dev:
-            seq = self.j.start('move', how='rename', src=src, dst=cand, size=st.st_size, hash=h)
+            seq = self.j.start('move', how='rename', src=src, dst=cand, size=st.st_size, hash=h, park=park)
+            if park:   # ★ 놓기 전에 — 일지(move start)를 먼저 적고 표시를 옮긴 뒤 이름을 바꾼다
+                self.touched(cand)
             try:
                 ok = _move_rename(src, cand)
             except OSError as ex:
@@ -1667,14 +1779,13 @@ class Runner:
                 self.p.dirs.add(cand)
                 self.c['placed'] += 1
                 self.c['renamed'] += 1
-                self.placed_new(op, cand, copy_only)
                 return 'placed'
             if ok is False:
                 self.j.void(seq)
                 return 'race'
         self.n += 1
         tmp = os.path.join(os.path.dirname(cand), '.cons-%s-%d-%d.part' % (self.run_id, os.getpid(), self.n))
-        seq = self.j.start('move' if move else 'copy', how='copy', src=src, dst=cand, size=st.st_size, hash=h, tmp=tmp)
+        seq = self.j.start('move' if move else 'copy', how='copy', src=src, dst=cand, size=st.st_size, hash=h, tmp=tmp, park=park)
         try:
             how = org.clone_or_copy(src, tmp)
             if how == 'copy':
@@ -1683,6 +1794,8 @@ class Runner:
                 _unlink_quiet(tmp)
                 self.j.void(seq, why='hash')
                 raise HashMismatch(src)
+            if park:   # ★ 확인한 사본을 놓기 전에 표시를 옮긴다(놓은 뒤 죽어도 표시가 새 파일 옆에 남지 않게)
+                self.touched(cand)
             if not org.publish(tmp, cand):
                 _unlink_quiet(tmp)
                 self.j.void(seq)
@@ -1719,14 +1832,13 @@ class Runner:
                     self.c['kept_source'] += 1
                     self.err('휴지통으로 옮기지 못해 받은 곳에 그대로 둡니다 — %s (%s)' % (src, ex.strerror or ex))
         self.j.done(seq, how=how, trash=trash)
-        self.placed_new(op, cand, copy_only)
         return 'placed'
 
-    def placed_new(self, op: dict, cand: str, copy_only: bool) -> None:
-        """새로 둔 파일 — 미디어 · 장부(모을 곳에 없던 것)면 그 계정의 걸음 표시를 버린다. 숨은 장부 · 표시는 '받아 둔 것' 이 아니고,
-        옆에 둔 '(from X).xlsx'(copy_only)는 수집기가 읽지 않는다."""
-        if not copy_only and op.get('cls') in ('file', 'xlsx'):
-            self.touched(cand)
+    @staticmethod
+    def parks(op: dict, copy_only: bool) -> bool:
+        """새로 둘 파일이 걸음 표시를 버리게 하나 — 미디어 · 장부(모을 곳에 없던 것). 숨은 장부 · 표시는 '받아 둔 것' 이 아니고,
+        옆에 둔 '(from X).xlsx'(copy_only)는 수집기가 읽지 않는다. 일지에도 적는다(park) — 이어 하기가 같은 규칙으로 옮긴다."""
+        return not copy_only and op.get('cls') in PARK_CLS
 
     def write_atomic(self, dst: str, data: bytes) -> None:
         self.n += 1
@@ -1753,7 +1865,9 @@ class Runner:
         if data is not None:
             backup = self.backup(dst, 'state_backup')
             before = sha256_of(dst)
-            seq = self.j.start('union', src=src, dst=dst, backup=backup, before=before, shash=sh)
+            # park=False — 숨은 장부(다시 받을 목록 · yt-dlp 장부)는 '받아 둔 것' 이 아니다(검토 3회차 규칙 · 표시를 그대로 둔다).
+            #   이어 하기는 이 값을 보고 같은 규칙으로 가린다
+            seq = self.j.start('union', src=src, dst=dst, backup=backup, before=before, shash=sh, park=False)
             self.write_atomic(dst, data)
             self.j.done(seq, after=sha256_of(dst))
             self.c['unions'] += 1
@@ -1795,7 +1909,7 @@ class Runner:
             before = sha256_of(dst)
             self.n += 1
             part = os.path.join(os.path.dirname(dst), '.cons-%s-%d-%d.xlsx.part' % (self.run_id, os.getpid(), self.n))
-            seq = self.j.start('merge', src=src, dst=dst, backup=backup, before=before, tmp=part, shash=h)
+            seq = self.j.start('merge', src=src, dst=dst, backup=backup, before=before, tmp=part, shash=h, park=bool(added))
             try:
                 wb.save(part)
                 _fsync(part)
@@ -1816,12 +1930,13 @@ class Runner:
             if g not in gaps:
                 gaps.insert(0, g)
         if part:
+            if added:   # 장부에 ID 가 는다 — 그 계정의 걸음 표시를 버린다(빈칸만 채운 것은 '받아 둔 것' 이 그대로다).
+                #   ★ 확인을 마친 장부를 바꿔 끼우기 '전에'(검토 4회차 — 바꿔 끼운 뒤 죽으면 표시가 남았다)
+                self.touched(dst)
             os.replace(part, dst)
             self.j.done(seq, after=sha256_of(dst), added=added, filled=filled, cols=cols)
             self.c['merged'] += 1
             self.c['merged_rows'] += added
-            if added:   # 장부에 ID 가 늘었다 — 그 계정의 걸음 표시를 버린다(빈칸만 채운 것은 '받아 둔 것' 이 그대로다)
-                self.touched(dst)
         emit('xlsx', target=dst, source=src, merged_rows=added, filled=filled, added_cols=cols[:20], dropped_cols=dropped[:20])
         if cols:
             log('받은 곳 장부에만 있던 칸 %d개를 모을 곳 장부 끝에 붙였습니다 — %s (%s)' % (len(cols), os.path.basename(dst), ', '.join(cols[:8])))
@@ -1852,9 +1967,9 @@ class Runner:
             except OSError:
                 continue
             for n in sorted(names):
-                c = ALIASES.get(_nfc(n).lower())
+                c, _kind = platform_child(s['path'], n)   # ★ 걸은 플랫폼 폴더만 — 안의 다른 탭 뿌리는 건드리지 않는다
                 top = os.path.join(s['path'], n)
-                if not c or c not in self.p.cfg['platforms'] or os.path.islink(top) or not os.path.isdir(top):
+                if n.startswith('.') or not c or c not in self.p.cfg['platforms'] or os.path.islink(top) or not os.path.isdir(top):
                     continue
                 for dirpath, _dn, _fn in os.walk(top, topdown=False):
                     if os.path.islink(dirpath):
@@ -1923,7 +2038,7 @@ def cmd_plan(cfg: dict) -> dict:
     return _finish(p.ok, p.totals, p.why, cmd='plan')
 
 
-def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '') -> dict:
+def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None) -> dict:
     p = build_plan(cfg)
     emit('plan', **p.event())
     if not p.ok:
@@ -1958,6 +2073,7 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '') -> dict:
     if made_target:
         j.once('mkdir', dst=t)
     r = Runner(p, run_id, j, backed)
+    r.c['marks'] += (pre_counts or {}).get('marks', 0)   # 이어 하기가 맞추며 옮긴 걸음 표시
     plats = sorted({op['plat'] for op in p.ops})
     locks, why = _lock_all(r, plats)
     stopped = False
@@ -2092,10 +2208,43 @@ def cmd_resume(cfg: dict) -> dict:
                 j.void(seq, resumed=True)
         except OSError as ex:
             j.void(seq, resumed=True, why=str(ex))
+    # ★ 걸음 표시 — 이 판이 놓은(끝낸 · 방금 맞춘) 모든 파일 · 장부의 계정 표시를 옮긴다(검토 4회차). 지금 판은 놓기 전에 옮기지만,
+    #   옛 판이나 'mark' 를 적기 전에 끊긴 판은 표시가 보탠 것 옆에 남아 있다. 새 계획은 그 파일을 '같음' · 보탤 줄 0 으로 보아
+    #   다시 옮기지 않으므로 여기서 한다. 이미 옮겼으면 찾을 것이 없다(두 번 옮기지 않는다).
+    _, ents = read_journal(path)
+    pc = {'marks': 0}
+    parker = Parker(t, run_id, j, pc, lambda msg, level='warning': log(msg, level))
+    for seq in sorted(ents):
+        e = ents[seq]
+        dst = e.get('dst', '')
+        if e.get('state') != 'done' or not dst or not _resume_parks(e) or not os.path.lexists(dst):
+            continue
+        try:
+            parker.touched(dst)
+        except OSError as ex:
+            log('걸음 표시를 옮기지 못했습니다(다음 수집이 일찍 멈출 수 있습니다) — %s (%s)' % (dst, ex.strerror or ex), 'warning')
     j.close()
     if fixed:
         log('끊긴 자리 %d곳을 마저 맞췄습니다' % fixed)
-    return cmd_run(rcfg, run_id, path)
+    if pc['marks']:
+        log('끊긴 판이 놓은 것 옆의 걸음 표시 %d개를 이 판 폴더로 옮겼습니다' % pc['marks'])
+    return cmd_run(rcfg, run_id, path, pre_counts=pc)
+
+
+def _resume_parks(e: dict) -> bool:
+    """이어 하기 — 끝난 일지 항목이 걸음 표시를 버리게 하나(Runner.parks · merge 의 added · union 과 같은 규칙).
+    park 를 적지 않은 옛 일지는 이름 · 보탠 줄로 가린다."""
+    op = e.get('op')
+    if op not in ('copy', 'move', 'merge', 'union'):
+        return False
+    if 'park' in e:
+        return bool(e['park'])
+    if op == 'merge':
+        return e.get('added', 1) != 0
+    if op == 'union':
+        return False   # 숨은 장부 — 실행과 같은 규칙(Runner.union 은 표시를 옮기지 않는다)
+    n = os.path.basename(e.get('dst', ''))
+    return name_class(n) in PARK_CLS and not (n.endswith(').xlsx') and ' (from ' in n)
 
 
 UNDO_TMP = '.cons-undo-'

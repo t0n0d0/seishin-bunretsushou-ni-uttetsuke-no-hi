@@ -4335,12 +4335,21 @@ void HanishikiBackend::openTwitterViewer(const QString &savePath)
     buildTwitterViewer(savePath, true);
 }
 
+// 옛 트위터 보기를 만드는 중인가 — 한 번에 하나만, 그리고 합치기가 twitter 를 시작하기 전에 본다(만드는 중엔 계정 폴더에 쓴다)
+static QAtomicInt s_twitterViewerBusy(0);
+
 void HanishikiBackend::buildTwitterViewer(const QString &savePath, bool openWhenDone)
 {
     QString base = savePath.trimmed();
     if (base.startsWith(QLatin1Char('~'))) base.replace(0, 1, QDir::homePath());
     if (base.isEmpty()) return;
     const QString root = base + "/twitter";
+    // ★ 합치기가 twitter 폴더를 옮기는 중이면 만들지 않는다 — 보기는 계정마다 view/ 와 index.html 을 쓴다. 옮기기가 비운 계정
+    //   폴더를 되살리고, 확인하던 view/data.js 를 바꿔 써 검증이 틀어졌다(검토 4회차). 수집 뒤 자동으로 부를 때도 같다
+    if (consolidateBlocks(QStringLiteral("twitter"))) {
+        log("합치기가 twitter 폴더를 옮기는 중이라 옛 트위터 보기를 만들지 않습니다 — 합치기가 끝난 뒤 다시 누르십시오", "warning", "twitter");
+        return;
+    }
     if (!QDir(root).exists()) {
         if (openWhenDone) log("아직 받아 둔 트위터 계정이 없습니다 — 저장 경로를 확인하십시오", "warning", "twitter");
         return;
@@ -4352,10 +4361,16 @@ void HanishikiBackend::buildTwitterViewer(const QString &savePath, bool openWhen
         return;
     }
     // 한 번에 하나만 — 수집이 연달아 끝나면 같은 폴더를 두 번 쓰지 않게.
-    static QAtomicInt busy(0);
+    QAtomicInt &busy = s_twitterViewerBusy;
     if (!busy.testAndSetOrdered(0, 1)) {
         if (openWhenDone) log("옛 트위터 보기를 만드는 중입니다 — 끝나면 열립니다", "info", "twitter");
         if (openWhenDone) QTimer::singleShot(4000, this, [this, savePath]() { buildTwitterViewer(savePath, true); });
+        return;
+    }
+    // ★ 표시를 잡은 뒤 한 번 더 — 그 사이 합치기가 막 시작했으면 놓고 물러난다(합치기는 이 표시를 보고 시작을 거절한다)
+    if (consolidateBlocks(QStringLiteral("twitter"))) {
+        busy.storeRelease(0);
+        log("합치기가 twitter 폴더를 옮기는 중이라 옛 트위터 보기를 만들지 않습니다 — 합치기가 끝난 뒤 다시 누르십시오", "warning", "twitter");
         return;
     }
     QPointer<HanishikiBackend> self(this);
@@ -4376,7 +4391,7 @@ void HanishikiBackend::buildTwitterViewer(const QString &savePath, bool openWhen
             res.insert("error", !done ? QStringLiteral("시간 초과 또는 시작 실패")
                                       : err.section(QLatin1Char('\n'), -1).left(300));
         }
-        busy.storeRelease(0);
+        s_twitterViewerBusy.storeRelease(0);
         QMetaObject::invokeMethod(qApp, [self, res, root, openWhenDone]() {
             if (!self) return;
             if (!res.value("ok").toBool()) {
@@ -7492,6 +7507,12 @@ void HanishikiBackend::showSystemNotification(const QString &title, const QStrin
 
 void HanishikiBackend::checkNewPosts(const QString &platformName)
 {
+    // ★ 합치기가 이 플랫폼의 폴더를 옮기는 중이면 받지 않는다 — startCollection 과 같은 막음(검토 4회차: 새 트윗 확인은
+    //   계정 폴더에 media/ 를 만들고 받아, 옮기기가 비운 자리에 새 파일이 생겼다)
+    if (consolidateBlocks(platformName)) {
+        log("합치기가 이 플랫폼의 폴더를 옮기는 중입니다 — 합치기가 끝난 뒤 다시 하십시오", "warning", platformName);
+        return;
+    }
     if (platformName == "twitter") {
         if (!m_twitterCollector) {
             log("먼저 수집을 실행하세요", "warning", "twitter");
@@ -8144,6 +8165,12 @@ bool HanishikiBackend::retryStagedCapture(const QString &dest)
 
 int HanishikiBackend::deliverStagedCaptures(const QString &twitterRoot)
 {
+    // ★ 합치기가 twitter 폴더를 옮기는 중이면 배달하지 않는다 — 캡쳐를 계정 폴더(받은 곳일 수 있다)에 놓고 대신 카드를 바꿔 쓴다
+    //   (검토 4회차: 크롤 시작 · 앱 시작의 배달은 수집의 막음을 거치지 않았다). 임시 디스크에 그대로 남아 다음 수집 · 크롤 때 배달된다
+    if (consolidateBlocks(QStringLiteral("twitter"))) {
+        log("합치기가 twitter 폴더를 옮기는 중이라 못 옮긴 캡쳐의 배달을 합치기 뒤로 미룹니다", "info", "twitter");
+        return 0;
+    }
     // 앱 시작(배경 스레드)과 수집 시작이 겹쳐도 같은 파일을 둘이 옮기지 않게(★ r56 검토 — 트위터의 대신 카드 쓰기도 같은 잠금을 잡는다)
     QMutexLocker lk(&m_stagedDeliverMutex);
     // 한 번 알린 것은 이 실행 동안 다시 알리지 않는다(수집을 시작할 때마다 같은 줄이 쌓이지 않게)
@@ -23985,6 +24012,8 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
                 if ((it.key() == p || it.key().startsWith(p + "#")) && it.value() && !it.value()->isFinished()) on = true;
             if (!on && (p == QLatin1String("youtube") || p == QLatin1String("niconico")))
                 on = ytWorkerBusy(p) || ytBatchAlive(p);
+            // 옛 트위터 보기를 만드는 중 — 계정 폴더마다 view/ 를 쓴다(검토 4회차)
+            if (!on && p == QLatin1String("twitter") && s_twitterViewerBusy.loadAcquire()) on = true;
             if (on) busy << p;
         }
         if (!busy.isEmpty()) {
@@ -24128,6 +24157,36 @@ void HanishikiBackend::consolidateBrowse(const QString &fieldId)
               .arg(Common::jsStringLiteral(fieldId), Common::jsStringLiteral(folder)));
 }
 
+// 수집 뿌리 바로 아래 이름의 갈래 — consolidate.py 의 platform_child 와 같은 규칙(검토 4회차).
+//   수집기는 <뿌리>/ 아래에 작은 글자 이름(twitter · youtube … · 옛 이름 x · bsky) 그대로 쓴다. 이름이 그대로 맞으면 플랫폼 폴더(1).
+//   이름이 다르고 그 안에 플랫폼 폴더가 있으면 다른 탭의 저장 뿌리(2 — ~/Downloads/YouTube 의 youtube/). 큰/작은 글자만 다르고 뿌리가
+//   아니면, 작은 글자 경로가 같은 폴더(대소문자를 가리지 않는 디스크)일 때만 플랫폼 폴더. 그 밖은 0.
+static const QStringList kConsPlatDirs = kConsPlatforms + QStringList{QStringLiteral("x"), QStringLiteral("bsky")};
+static QStringList consCollectorPlats(const QString &dir)
+{
+    QStringList out;
+    for (const QString &n : QDir(dir).entryList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks))
+        if (kConsPlatDirs.contains(n.normalized(QString::NormalizationForm_C))) out << n;
+    return out;
+}
+static int consPlatformChild(const QString &root, const QString &name)
+{
+    const QString nn = name.normalized(QString::NormalizationForm_C);
+    if (kConsPlatDirs.contains(nn)) return 1;
+    const QString full = root + QLatin1Char('/') + name;
+    const QFileInfo fi(full);
+    const bool realDir = fi.isDir() && !fi.isSymLink();
+    if (realDir && !consCollectorPlats(full).isEmpty()) return 2;
+    if (realDir && kConsPlatDirs.contains(nn.toLower())) {
+        // 작은 글자 경로가 같은 폴더(같은 장치 · inode)인가 — 대소문자를 가리지 않는 디스크
+        struct stat a{}, b{};
+        if (::stat(QFile::encodeName(root + QLatin1Char('/') + nn.toLower()).constData(), &a) == 0
+            && ::stat(QFile::encodeName(full).constData(), &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+            return 1;
+    }
+    return 0;
+}
+
 // 정리하기의 '받은 곳'(계정 폴더 <뿌리>/<플랫폼>/<계정>/…) → 그 뿌리. 플랫폼 폴더가 없으면 바로 위 폴더.
 static QString consRootOfSource(const QString &source)
 {
@@ -24213,24 +24272,47 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         //   ★ 둘 다 같으면(또는 정한 탭이 없으면) 갈리지 않는다(ambiguous) — 화면이 모을 곳을 저절로 고르지 않는다(검토 2026-12-11)
         struct Cand { QJsonObject o; int uses; int data; };
         QList<Cand> cands;
-        static const QStringList platDirs = kConsPlatforms + QStringList{QStringLiteral("x"), QStringLiteral("bsky")};
+        QStringList known;
+        for (const Item &it : items) known << it.path;
+        QList<QJsonObject> extraRoots;   // 뿌리 안의 다른 탭 뿌리(~/Downloads/YouTube) — 따로 된 받은 곳 후보로
         for (const Item &it : items) {
             if (Common::appQuitting()) return;
             const bool present = Common::saveVolumePresent(it.path);
             const bool exists = present && QFileInfo(it.path).isDir();
             QJsonObject o{{"path", it.path}, {"label", it.labels.join(" · ")}, {"present", present}, {"exists", exists},
                           {"free", double(present ? Common::freeSpace(it.path) : 0)}};
+            int data = 0;   // <뿌리>/<플랫폼>/ 아래의 숨지 않은 항목 수(계정 폴더 · 유튜브 파일) — 끊긴 NAS 는 위에서 걸렀다
+            QJsonArray nested;
+            if (exists) {
+                // ★ 수집기가 쓰는 이름 그대로만 플랫폼 폴더로 센다 — 예전엔 큰/작은 글자를 가리지 않아 ~/Downloads 의 YouTube ·
+                //   Pixiv(다른 탭의 기본 저장 뿌리)를 ~/Downloads 의 자료로 셌다(검토 4회차)
+                const QStringList tops = QDir(it.path).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+                for (const QString &top : tops) {
+                    const int k = consPlatformChild(it.path, top);
+                    if (k == 1) {
+                        data += QDir(it.path + QLatin1Char('/') + top).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
+                    } else if (k == 2) {
+                        nested.append(top);
+                        const QString np = it.path + QLatin1Char('/') + top;
+                        bool have = false;
+                        for (const QString &kp : known) have = have || kp.compare(np, Qt::CaseInsensitive) == 0;
+                        if (!have) {
+                            known << np;
+                            extraRoots.append(QJsonObject{{"path", np}, {"label", QString("%1 안의 다른 저장 폴더").arg(QFileInfo(np).fileName())},
+                                                          {"present", true}, {"exists", true}, {"nestedIn", it.path},
+                                                          {"free", double(Common::freeSpace(np))}});
+                        }
+                    }
+                }
+            }
+            o["nested"] = nested;
             roots.append(o);
             if (!it.tab || !exists) continue;
-            int data = 0;   // <뿌리>/<플랫폼>/ 아래의 숨지 않은 항목 수(계정 폴더 · 유튜브 파일) — 끊긴 NAS 는 위에서 걸렀다
-            const QStringList tops = QDir(it.path).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-            for (const QString &top : tops)
-                if (platDirs.contains(top.toLower()))
-                    data += QDir(it.path + QLatin1Char('/') + top).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
             o["uses"] = it.uses;
             o["data"] = data;
             cands.append(Cand{o, it.uses, data});
         }
+        for (const QJsonObject &x : extraRoots) roots.append(x);
         std::stable_sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
             return a.uses != b.uses ? a.uses > b.uses : a.data > b.data;
         });
