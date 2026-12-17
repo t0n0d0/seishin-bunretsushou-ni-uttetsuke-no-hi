@@ -2501,4 +2501,55 @@ QSet<QString> networkVolumeNames()
     return names;
 }
 
+// ── 합치기의 경로 규칙(검토 5회차) ────────────────────────────────────────────────────────────
+static QString consPlatCanon(const QString &p)
+{
+    const QString x = p.section(QLatin1Char('#'), 0, 0).trimmed().toLower();
+    if (x == QLatin1String("x")) return QStringLiteral("twitter");
+    if (x == QLatin1String("bsky")) return QStringLiteral("bluesky");
+    return x;
+}
+
+QString consRootOfSource(const QString &source, const QString &platform)
+{
+    // 수집기가 쓰는 플랫폼 폴더 이름(consolidate.CANON + 옛 이름) — 이름 그대로만(큰/작은 글자를 맞추지 않는다 · 검토 4회차 규칙)
+    static const QStringList dirs = {
+        QStringLiteral("twitter"), QStringLiteral("bluesky"), QStringLiteral("instagram"), QStringLiteral("pixiv"),
+        QStringLiteral("fanbox"), QStringLiteral("tumblr"), QStringLiteral("youtube"), QStringLiteral("niconico"),
+        QStringLiteral("discord"), QStringLiteral("spinspin"), QStringLiteral("asked"), QStringLiteral("x"), QStringLiteral("bsky")};
+    const QString want = platform.trimmed().isEmpty() ? QString() : consPlatCanon(platform);
+    const QString clean = QDir::cleanPath(source.normalized(QString::NormalizationForm_C));
+    const QStringList parts = clean.split(QLatin1Char('/'));
+    for (int i = 1; i < parts.size(); ++i) {
+        const QString &n = parts.at(i);
+        if (!dirs.contains(n) || (!want.isEmpty() && consPlatCanon(n) != want)) continue;
+        const QString root = parts.mid(0, i).join(QLatin1Char('/'));
+        if (root.isEmpty() || root == QLatin1String("/Volumes") || root == QLatin1String("/Users")) continue;
+        return root;
+    }
+    return QFileInfo(clean).absolutePath();
+}
+
+QString pathIdentity(const QString &path)
+{
+    struct stat st{};
+    if (path.isEmpty() || ::stat(QFile::encodeName(path).constData(), &st) != 0) return QString();
+    return QString::number(qulonglong(st.st_dev)) + QLatin1Char(':') + QString::number(qulonglong(st.st_ino));
+}
+
+QStringList pathIdentityChain(const QString &path)
+{
+    QStringList out;
+    QString cur = QFileInfo(path).canonicalFilePath();   // 링크를 푼 실제 경로 — 없으면 빈 것
+    while (!cur.isEmpty()) {
+        const QString id = pathIdentity(cur);
+        if (!id.isEmpty()) out << id;
+        if (cur == QLatin1String("/")) break;
+        const QString up = QFileInfo(cur).absolutePath();
+        if (up == cur) break;
+        cur = up;
+    }
+    return out;
+}
+
 } // namespace Common

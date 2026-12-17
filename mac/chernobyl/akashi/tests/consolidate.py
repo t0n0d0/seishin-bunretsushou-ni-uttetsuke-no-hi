@@ -326,6 +326,8 @@ def main() -> int:
             check("회귀 6 한 일 없는 다시 돌림은 '마지막 합치기' 를 바꾸지 않음(지운 기록을 가리키지 않음)",
                   run1 and p.eval('consConf.last && consConf.last.runId') == run1 and last2.get('runId') == run1 and not last2.get('stopped'),
                   (run1, last2))
+            check("회귀 5-5 한 일 없는 다시 돌림은 '저장 경로 바꾸기' 를 숨긴다(앞 판의 받은 곳으로 바꾸지 않게)",
+                  p.eval("document.getElementById('cons-after').hidden") is True, p.eval("document.getElementById('cons-after').hidden"))
             # 저장 경로 바꾸기(누를 때만) — 이 판의 받은 곳을 쓰던 탭만. 받은 곳이 아닌 탭(YouTube: 다른 곳 · Tumblr: 기본값) ·
             #   이 판이 합치지 않은 플랫폼의 탭(Instagram — 경로는 받은 곳 A)은 그대로
             other = base / 'elsewhere'

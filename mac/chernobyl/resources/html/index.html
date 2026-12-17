@@ -7644,13 +7644,25 @@
         const _consInfo = {};          // 경로 → {present, exists, free}(백엔드가 잰 것)
         let _consTargets = [];         // 모을 곳 후보(많이 쓰는 탭 저장 경로부터)
         function _consNorm(p) { p = String(p || '').trim(); while (p.length > 1 && p.endsWith('/')) p = p.slice(0, -1); return p; }
-        function _consSame(a, b) { return _consNorm(a).normalize('NFC').toLowerCase() === _consNorm(b).normalize('NFC').toLowerCase(); }   // APFS 는 대소문자 · 정규화를 가리지 않는다
-        // 한쪽이 다른 쪽이거나 그 안인가(글자로 — 도우미는 inode 로 다시 본다). 겹치는 받은 곳을 켜 두면 미리 보기가 '겹칩니다' 로 막힌다
+        // ★ 같은 곳 · 겹침 — 글자는 그대로(NFC) 견주고, 같은 폴더의 다른 이름(대소문자를 가리지 않는 디스크의 'Save' · 'save' · 링크)은
+        //   백엔드가 잰 정체(장치 · inode — id, 위 폴더들의 정체 chain)로 본다. 예전엔 글자를 작게 맞춰 견주어, 대소문자를 가리는 외장의
+        //   다른 두 폴더를 한 곳으로 보고 하나를 빼거나 꺼 두었다(검토 5회차). 도우미도 inode 로 다시 본다
+        function _consKeyOf(p) { return _consNorm(p).normalize('NFC'); }
+        function _consI(p) { return _consInfo[_consKeyOf(p)] || null; }
+        function _consSame(a, b) {
+            const x = _consKeyOf(a), y = _consKeyOf(b);
+            if (x === y) return true;
+            const i = _consI(x), j = _consI(y);
+            return !!(i && j && i.id && i.id === j.id);
+        }
+        // 한쪽이 다른 쪽이거나 그 안인가. 겹치는 받은 곳을 켜 두면 미리 보기가 '겹칩니다' 로 막힌다
+        function _consInsideStr(p, c) { return c === p || c.startsWith(p === '/' ? '/' : p + '/'); }
         function _consOverlap(a, b) {
-            const x = _consNorm(a).normalize('NFC').toLowerCase(), y = _consNorm(b).normalize('NFC').toLowerCase();
+            const x = _consKeyOf(a), y = _consKeyOf(b);
             if (!x || !y) return false;
-            const inside = (p, c) => c === p || c.startsWith(p === '/' ? '/' : p + '/');
-            return inside(x, y) || inside(y, x);
+            if (_consInsideStr(x, y) || _consInsideStr(y, x)) return true;
+            const i = _consI(x), j = _consI(y);
+            return !!(i && j && i.id && j.id && ((j.chain || []).indexOf(i.id) >= 0 || (i.chain || []).indexOf(j.id) >= 0));
         }
         // 받은 곳 둘이 정말 겹치나(도우미의 sources_clash 와 같은 규칙 — 도우미는 inode 로 다시 본다). 안쪽이 바깥쪽의 플랫폼 폴더
         //   (수집기가 쓰는 이름 그대로 — twitter · youtube … · x · bsky) 안이면 겹친다. 바깥쪽의 다른 탭 뿌리(~/Downloads/YouTube —
@@ -7660,12 +7672,13 @@
         function _consClash(a, b) {
             if (_consSame(a, b)) return true;
             if (!_consOverlap(a, b)) return false;
-            const A = _consNorm(a).normalize('NFC'), B = _consNorm(b).normalize('NFC');
+            const A = _consKeyOf(a), B = _consKeyOf(b);
             const [outer, inner] = A.length <= B.length ? [A, B] : [B, A];
+            if (!_consInsideStr(outer, inner)) return true;   // 정체로만 겹침(이름이 다름) — 어느 플랫폼 폴더 안인지 글자로 알 수 없다: 겹침으로
             const first = inner.slice(outer === '/' ? 1 : outer.length + 1).split('/')[0];
             if (CONS_PLAT_DIRS.includes(first)) return true;
             if (!CONS_PLAT_DIRS.includes(first.toLowerCase())) return false;
-            const info = _consInfo[_consNorm(outer)];
+            const info = _consI(outer);
             return !(info && (info.nested || []).includes(first));
         }
         let _consHome = '';            // 도우미가 알려 준 홈 — 탭 경로 · 内閣会 경로의 '~' 를 풀어 받은 곳(풀린 경로)과 견준다
@@ -7675,11 +7688,22 @@
         }
         // 이 경로가 그 판의 받은 곳 가운데 하나인가(같은 비교 — _consSame)
         function _consIsSource(p, sources, home) { const x = _consExpand(p, home); return !!x && (sources || []).some(s => _consSame(x, _consExpand(s, home))); }
-        // 内閣会 감시 가운데 경로가 받은 곳인 것들(경로가 비면 기본 ~/Downloads — addNaikakukaiWatch 와 같다)
+        // 内閣会 감시가 실제로 받는 곳 — 경로가 비면 백엔드의 기본: 니코동은 니코동 탭의 저장 경로(그것도 비면 ~/Downloads),
+        //   다른 플랫폼은 ~/Downloads(addNaikakukaiWatch 가 넣는 값). ★ '저장 경로 바꾸기' 는 이것을 예전 값으로 적는다 — 빈 값을 적으면
+        //   되돌릴 때 도는 内閣会가 빈 경로를 받지 않아 모을 곳에 그대로 받았다(검토 5회차)
+        function _consNkPath(w) {
+            const p = String((w && w.path) || '').trim();
+            if (p) return p;
+            if (w && w.platform === 'niconico') { const e = document.getElementById('niconico-path'); const v = e && e.value.trim(); if (v) return v; }
+            return '~/Downloads';
+        }
+        // 内閣会 감시 가운데 경로가 받은 곳인 것들
         function _consNkWatchesOn(sources, home, plats) {
             if (typeof naikakukaiWatches === 'undefined' || !Array.isArray(naikakukaiWatches)) return [];
-            return naikakukaiWatches.filter(w => w && (!plats || plats.indexOf(w.platform) >= 0) && _consIsSource(w.path || '~/Downloads', sources, home));
+            return naikakukaiWatches.filter(w => w && (!plats || plats.indexOf(w.platform) >= 0) && _consIsSource(_consNkPath(w), sources, home));
         }
+        // 内閣会가 받는 플랫폼(백엔드 startNaikakukai 가 거르는 것과 같다) — 内閣会 기본 경로는 이 가운데 하나를 합쳤을 때만 바꾼다
+        const CONS_NK_PLATS = ['twitter', 'bluesky', 'tumblr', 'niconico'];
         // ★ 탭 저장 경로가 '진짜 정한 값' 인가 — 손대지 않은 칸은 HTML 기본값(~/Downloads …)을 그대로 든다. 그런 칸을 '쓰는 곳' 으로
         //   세면 기본 탭 넷이 ~/Downloads 를 모을 곳 후보 맨 앞에 올려, 사용자의 NAS 를 내장 디스크로 옮기자고 했다(검토 2026-12-11)
         function _consTabReal(el) {
@@ -7750,7 +7774,7 @@
             _consButtons();
         }
         function _consInfoText(p) {
-            const i = _consInfo[_consNorm(p)];
+            const i = _consI(p);
             if (!i) return ['', ''];
             if (!i.present) return ['연결 안 됨', 'cons-bad'];
             if (!i.exists) return ['폴더 없음', 'cons-bad'];
@@ -7816,7 +7840,8 @@
         function consolidateLoadSuggest() { if (!_consRunning) _consProbe(true); }
         window.onConsolidateRoots = function(raw) {
             let r; try { r = JSON.parse(raw); } catch (e) { return; }
-            (r.roots || []).forEach(x => { _consInfo[_consNorm(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')) }; });
+            (r.roots || []).forEach(x => { _consInfo[_consKeyOf(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')),
+                id: String(x.id || ''), chain: Array.isArray(x.chain) ? x.chain.map(String) : [] }; });
             _consTargets = (r.targets || []).filter(x => x.exists);
             if (_consWantAdd) {
                 _consWantAdd = false;
@@ -7962,9 +7987,59 @@
         // ★ 마지막 합치기(consConf.last)의 받은 곳 · 플랫폼 · 모을 곳으로만 — 탭의 지금 경로가 그 판의 받은 곳이고 그 탭의 플랫폼을 그 판이
         //   합쳤을 때만 바꾼다. 内閣会 감시도 경로가 받은 곳이고 그 플랫폼을 합쳤으면, 内閣会 기본 경로는 받은 곳이면 바꾼다.
         //   예전엔 체크된 플랫폼 탭을 모두(받은 곳이 아니던 탭까지) 바꿔, 그 탭이 빈 자리에서 처음부터 다시 받았다(검토 2026-12-11)
+        // 정리하기의 받은 곳(계정마다 · 따로 추가한 규칙의 source)이 이 판의 받은 곳 안의 합친 플랫폼 폴더면 → 모을 곳의 같은 자리
+        //   (<모을 곳>/<플랫폼>/<나머지> — 옛 이름 x · bsky 는 도우미처럼 지금 이름으로). 아니면 ''
+        function _consMovedTo(v, last, home) {
+            const x = _consKeyOf(_consExpand(v, home)), t = _consKeyOf(last.target);
+            if (!x || !t) return '';
+            for (const s of last.sources) {
+                const r = _consKeyOf(_consExpand(s, home));
+                if (!r || r === x || !_consInsideStr(r, x)) continue;
+                const rest = x.slice(r === '/' ? 1 : r.length + 1).split('/');
+                if (CONS_PLAT_DIRS.indexOf(rest[0]) < 0) continue;   // 수집기가 쓰는 이름 그대로만(검토 4회차 규칙)
+                const pl = rest[0] === 'x' ? 'twitter' : rest[0] === 'bsky' ? 'bluesky' : rest[0];
+                if (last.platforms.indexOf(pl) < 0) continue;
+                return (t === '/' ? '' : t) + '/' + [pl].concat(rest.slice(1)).join('/');
+            }
+            return '';
+        }
+        function _consOrgMoves(last, home) {
+            const out = [];
+            if (typeof organizeConf === 'undefined' || !organizeConf) return out;
+            Object.keys(organizeConf.overrides || {}).forEach(k => {
+                const v = String((organizeConf.overrides[k] || {}).source || '').trim();
+                const to = v && _consMovedTo(v, last, home);
+                if (to) out.push({ kind: 'override', key: k, label: '정리하기 받은 곳 (' + k + ')', from: v, to: to });
+            });
+            (typeof organizeRules !== 'undefined' && Array.isArray(organizeRules) ? organizeRules : []).forEach(r => {
+                const v = String((r && r.source) || '').trim();
+                const to = v && _consMovedTo(v, last, home);
+                if (to) out.push({ kind: 'rule', id: r.id, label: '정리하기 규칙 (' + (r.target || r.name || r.id) + ')', from: v, to: to });
+            });
+            return out;
+        }
+        function _consOrgSet(x, val) {
+            if (x.kind === 'override') { const o = organizeConf.overrides[x.key]; if (o) { o.source = val; return true; } return false; }
+            const r = (organizeRules || []).find(r => r && r.id === x.id);
+            if (r) { r.source = val; return true; }
+            return false;
+        }
+        function _consOrgGet(x) {
+            if (typeof organizeConf === 'undefined' || !organizeConf) return null;
+            if (x.kind === 'override') { const o = organizeConf.overrides[x.key]; return o ? String(o.source || '') : null; }
+            const r = (organizeRules || []).find(r => r && r.id === x.id);
+            return r ? String(r.source || '') : null;
+        }
+        function _consOrgRefresh() {
+            organizeSave();
+            try { renderOrganizeRules(); } catch (e) {}
+            try { renderOrganizeAccounts(); } catch (e) {}
+        }
         function _consRepathPlan() {
             const last = consConf.last;
             if (!last || !last.runId || last.undone || !Array.isArray(last.sources) || !Array.isArray(last.platforms)) return null;
+            // ★ 모을 곳에 아무것도 두지 않은 판(같음뿐 · 만든 폴더뿐)으로는 바꾸지 않는다(검토 5회차)
+            if (last.did === false) return null;
             const t = _consNorm(last.target), home = last.home || _consHome;
             const tabs = [], seen = new Set();
             last.platforms.forEach(p => {
@@ -7975,23 +8050,35 @@
                 const lab = (CONS_TAB_PATHS.find(kv => kv[0] === id) || [id, id])[1];
                 tabs.push({ id: id, label: lab, from: el.value.trim() });
             });
+            // 内閣会 기본 경로 — 이 판이 内閣会가 받는 플랫폼(트위터 · 블루스카이 · 텀블러 · 니코동)을 합쳤을 때만(검토 5회차: 유튜브만
+            //   합쳐도 바꿔, 다음에 더하는 트위터 감시가 빈 모을 곳에 처음부터 받았다)
             const nkp = document.getElementById('naikakukai-path');
-            if (nkp && nkp.value.trim() && _consIsSource(nkp.value, last.sources, home))
+            if (nkp && nkp.value.trim() && last.platforms.some(p => CONS_NK_PLATS.indexOf(p) >= 0) && _consIsSource(nkp.value, last.sources, home))
                 tabs.push({ id: 'naikakukai-path', label: '内閣会 기본 경로', from: nkp.value.trim() });
             const watches = _consNkWatchesOn(last.sources, home, last.platforms);
-            return { target: t, tabs: tabs, watches: watches };
+            // 정리하기의 받은 곳 — 합친 받은 곳의 계정 폴더를 가리키면 모을 곳의 같은 자리로(검토 5회차: 그대로 두면 정리하기가 옮겨 간
+            //   빈 자리를 '받은 것 없음' 으로 보거나, 복사면 더는 늘지 않는 옛 사본을 정리했다)
+            const orgs = _consOrgMoves(last, home);
+            return { target: t, tabs: tabs, watches: watches, orgs: orgs };
         }
         function consolidateRepath() {
             const plan = _consRepathPlan();
-            if (!plan || !plan.target) { appendLog('마지막 합치기의 받은 곳을 몰라 저장 경로를 바꾸지 않습니다 — 탭에서 직접 바꾸십시오', 'warning', 'consolidate'); return; }
+            if (!plan || !plan.target) {
+                const l = consConf.last;
+                appendLog(l && l.runId && l.did === false ? '마지막 합치기는 모을 곳에 둔 것이 없어 저장 경로를 바꾸지 않습니다'
+                    : '마지막 합치기의 받은 곳을 몰라 저장 경로를 바꾸지 않습니다 — 탭에서 직접 바꾸십시오', 'warning', 'consolidate');
+                document.getElementById('cons-after').hidden = true;
+                return;
+            }
             const t = plan.target;
-            if (!plan.tabs.length && !plan.watches.length) {
-                appendLog('바꿀 저장 경로가 없습니다 — 이번에 합친 받은 곳을 쓰는 탭 · 内閣会 감시가 없습니다', 'info', 'consolidate');
+            if (!plan.tabs.length && !plan.watches.length && !plan.orgs.length) {
+                appendLog('바꿀 저장 경로가 없습니다 — 이번에 합친 받은 곳을 쓰는 탭 · 内閣会 감시 · 정리하기 받은 곳이 없습니다', 'info', 'consolidate');
                 document.getElementById('cons-after').hidden = true;
                 return;
             }
             const lines = plan.tabs.map(x => '· ' + x.label + ': ' + x.from)
-                .concat(plan.watches.map(w => '· 内閣会 감시 ' + w.platform + ' @' + w.target + ': ' + (w.path || '~/Downloads')));
+                .concat(plan.watches.map(w => '· 内閣会 감시 ' + w.platform + ' @' + w.target + ': ' + _consNkPath(w)))
+                .concat(plan.orgs.map(x => '· ' + x.label + ': ' + x.from + ' → ' + x.to));
             if (!confirm('이 저장 경로들을 ' + t + ' 로 바꿀까요?\n\n' + lines.join('\n') + '\n\n(이번에 합친 받은 곳을 쓰던 것만 — 다른 탭은 그대로)')) return;
             // ★ 바꾸기 전 값을 그 판의 기록(consConf.last.repath)에 — 그 판을 되돌리면 저장 경로도 예전으로 되돌릴지 묻는다. 예전엔 되돌린 뒤에도
             //   탭 · 内閣会 감시가 비워진 모을 곳을 가리켜, 다음 수집이 장부 없는 자리에 처음부터 다시 받았다(검토 3회차)
@@ -7999,7 +8086,10 @@
             if (last) {
                 const rp = last.repath && last.repath.target && _consSame(last.repath.target, t) ? last.repath : { target: t, tabs: [], watches: [] };
                 plan.tabs.forEach(x => { if (!rp.tabs.some(y => y.id === x.id)) rp.tabs.push({ id: x.id, label: x.label, from: x.from }); });
-                plan.watches.forEach(w => rp.watches.push({ platform: w.platform, target: w.target, from: w.path || '' }));
+                // ★ 실제로 받던 곳(빈 경로면 백엔드의 기본)을 적는다 — 되돌릴 때 도는 内閣会에도 그 값을 넘긴다(검토 5회차)
+                plan.watches.forEach(w => rp.watches.push({ platform: w.platform, target: w.target, from: _consNkPath(w) }));
+                rp.orgs = rp.orgs || [];
+                plan.orgs.forEach(x => { if (!rp.orgs.some(y => y.kind === x.kind && y.key === x.key && y.id === x.id)) rp.orgs.push(Object.assign({}, x)); });
                 rp.at = Date.now();
                 last.repath = rp;
                 consolidateSave();
@@ -8010,6 +8100,10 @@
                 try { renderNaikakukaiList(); } catch (e) {}
                 saveConfig();       // 감시 목록 영구 저장
                 _nkPushLive();      // 도는 内閣会에도 다음 폴링부터
+            }
+            if (plan.orgs.length) {
+                plan.orgs.forEach(x => _consOrgSet(x, x.to));
+                _consOrgRefresh();
             }
             appendLog('저장 경로를 모을 곳으로 바꿨습니다 — ' + lines.length + '곳 → ' + _orgEsc(t) + ' (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
             document.getElementById('cons-after').hidden = true;
@@ -8025,14 +8119,17 @@
             const nk = (typeof naikakukaiWatches !== 'undefined' && Array.isArray(naikakukaiWatches)) ? naikakukaiWatches : [];
             const used = new Set();
             const ws = (rp.watches || []).map(x => {
-                const w = nk.find(w => w && !used.has(w) && w.platform === x.platform && w.target === x.target && atT(w.path || '~/Downloads'));
+                const w = nk.find(w => w && !used.has(w) && w.platform === x.platform && w.target === x.target && atT(_consNkPath(w)));
                 if (w) used.add(w);
                 return { x: x, w: w };
             }).filter(o => o.w);
+            // 정리하기 받은 곳 — 지금도 바꾼 값(모을 곳의 그 자리)인 것만
+            const orgs = (rp.orgs || []).filter(x => { const cur = _consOrgGet(x); return cur !== null && _consSame(_consExpand(cur, home), _consExpand(x.to, home)); });
             delete last.repath;
-            if (!tabs.length && !ws.length) { consolidateSave(); return; }
+            if (!tabs.length && !ws.length && !orgs.length) { consolidateSave(); return; }
             const lines = tabs.map(x => '· ' + (x.label || x.id) + ': ' + x.from)
-                .concat(ws.map(o => '· 内閣会 감시 ' + o.x.platform + ' @' + o.x.target + ': ' + (o.x.from || '~/Downloads')));
+                .concat(ws.map(o => '· 内閣会 감시 ' + o.x.platform + ' @' + o.x.target + ': ' + (o.x.from || _consNkPath({ platform: o.x.platform }))))
+                .concat(orgs.map(x => '· ' + (x.label || x.key || x.id) + ': ' + x.from));
             const ok = confirm('합치기를 되돌렸습니다. 그 판 뒤에 모을 곳(' + rp.target + ')으로 바꾼 저장 경로도 예전으로 되돌릴까요?\n\n' + lines.join('\n')
                 + (leftovers ? '\n\n(되돌리지 못하고 모을 곳에 남은 것 ' + leftovers + '개가 있습니다)' : ''));
             if (!ok) {
@@ -8042,8 +8139,13 @@
             }
             tabs.forEach(x => { const el = document.getElementById(x.id); if (el) { el.value = x.from; el.dispatchEvent(new Event('change')); } });
             if (ws.length) {
-                ws.forEach(o => { o.w.path = o.x.from; });
+                // 옛 기록(빈 값을 적음)은 실제로 받던 곳으로 — 빈 값은 도는 内閣会가 옛 판에선 받지 않았다
+                ws.forEach(o => { o.w.path = o.x.from || _consNkPath({ platform: o.x.platform }); });
                 try { renderNaikakukaiList(); } catch (e) {}
+            }
+            if (orgs.length) {
+                orgs.forEach(x => _consOrgSet(x, x.from));
+                _consOrgRefresh();
             }
             saveConfig();       // 감시 목록 · 설정 영구 저장
             _nkPushLive();      // 도는 内閣会에도 다음 폴링부터
@@ -8135,7 +8237,7 @@
                         mode: ev.mode || (keep ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode)), at: Date.now(), stopped: true, undone: false,
                         sources: Array.isArray(ev.sources) ? ev.sources.slice() : (keep && prev.sources) || null,
                         platforms: Array.isArray(ev.platforms) ? ev.platforms.slice() : (keep && prev.platforms) || null,
-                        home: ev.home || (keep && prev.home) || '' };
+                        home: ev.home || (keep && prev.home) || '', did: !!(keep && prev.did) };
                     consolidateSave();
                     _consButtons();
                 }
@@ -8199,11 +8301,13 @@
                         if (_consPrevLast !== undefined) consConf.last = _consPrevLast;
                     } else if (ev.runId) {
                         const prev = consConf.last && consConf.last.runId === ev.runId ? consConf.last : null;
+                        // 모을 곳에 무엇을 두었나(놓음 · 장부 · 숨은 장부 · 옮기기의 휴지통) — 이어 하기는 앞 부분의 것도
+                        const did = !!(c.placed || c.merged || c.unions || c.trashed) || !!(prev && prev.did);
                         consConf.last = { runId: ev.runId, target: prev ? prev.target : _consNorm(consConf.target),
                             mode: prev ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode), at: Date.now(), stopped: !!ev.stopped, undone: false,
                             sources: Array.isArray(ev.sources) ? ev.sources.slice() : (prev && prev.sources) || null,
                             platforms: Array.isArray(ev.platforms) ? ev.platforms.slice() : (prev && prev.platforms) || null,
-                            home: ev.home || (prev && prev.home) || '' };
+                            home: ev.home || (prev && prev.home) || '', did: did };
                     }   // runId 없는 끝(내림 · 실패) — 'start' 가 적은 '멈춤' 을 그대로 둔다(이어 하기로 마저)
                     _consPrevLast = undefined;
                     if (ev.stopped) appendLog('합치기를 멈췄습니다 — <b>이어 하기</b> 로 마저 끝낼 수 있습니다' + (ev.why ? ' (' + _orgEsc(ev.why) + ')' : ''), 'warning', 'consolidate');
@@ -8213,7 +8317,10 @@
                             + (c.trashed ? ' · 휴지통으로 ' + c.trashed + '개' : '') + (c.kept_source ? ' · 확인이 맞지 않아 받은 곳에 둔 것 ' + c.kept_source + '개' : '')
                             + (c.marks ? ' · 걸음 표시 ' + c.marks + '개를 비움(다음 수집이 그 계정을 끝까지 한 번 봅니다)' : '')
                             + (c.errors ? ' · 문제 ' + c.errors + '개' : ''), c.errors ? 'warning' : 'success', 'consolidate');
-                        document.getElementById('cons-after').hidden = !ev.ok;
+                        // ★ 저장 경로 바꾸기는 이 판이 모을 곳에 무엇을 두었을 때만 — 한 일 없는 판(empty)은 숨긴다. 예전엔 보여서 앞 판의
+                        //   받은 곳 · 모을 곳으로 바꿨다(그 사이 칸을 바꿨으면 엉뚱한 곳으로 — 검토 5회차)
+                        const L = consConf.last;
+                        document.getElementById('cons-after').hidden = !(ev.ok && !ev.empty && ev.runId && L && L.runId === ev.runId && L.did);
                     }
                     // 미리 보기는 이제 낡았다 — 다시 보면 남은 것(보통 0)이 보인다
                     _consPlan = null;

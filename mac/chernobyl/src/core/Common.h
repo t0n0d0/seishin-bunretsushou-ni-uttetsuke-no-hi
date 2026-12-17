@@ -350,4 +350,16 @@ void killProcessByPid(qint64 pid);
 //   who: 무엇인지 알려 줄 이름 (예: "cookie", "auth_token")
 QString maskSecret(const QString &value, const QString &who = QString());
 
+// ── 합치기(tools/consolidate.py)의 경로 규칙 — 백엔드가 쓰고 ut_common 이 본다(검토 5회차 2026-12-17) ──
+// 정리하기의 '받은 곳'(계정 폴더 <뿌리>/<플랫폼>/<계정>/…) → 그 수집 뿌리. platform(그 규칙 · 칸의 플랫폼 — 비면 모두)의 폴더 이름
+//   (수집기가 쓰는 그대로 — twitter · x · bsky …)이 '뿌리에 가장 가까운' 자리를 고른다. 끝에서 찾으면 플랫폼 이름의 계정 폴더
+//   (@twitter → <뿌리>/twitter/twitter)를 플랫폼 폴더로 읽어 <뿌리>/twitter 를 뿌리라 했다. '/' · /Volumes · /Users 는 뿌리가 아니다
+//   (디스크 · 사용자 이름이 플랫폼 이름일 때). 디스크를 보지 않는다(설정 값만 — 끊긴 NAS 에 걸리지 않게). 플랫폼 폴더가 없으면 바로 위 폴더.
+QString consRootOfSource(const QString &source, const QString &platform = QString());
+// 경로의 정체 — 'dev:ino'(링크를 따라). 없거나 못 보면 빈 것. 대소문자 · 정규화 · 링크가 달라도 같은 폴더면 같다 —
+//   외장(대소문자 구분)에선 'Save' 와 'save' 가 다른 폴더라 글자를 작게 맞춰 견주면 안 된다(검토 5회차)
+QString pathIdentity(const QString &path);
+// 그 경로와 위 폴더들의 정체(자기부터 '/' 까지) — 한쪽이 다른 쪽 안인가를 inode 로 본다
+QStringList pathIdentityChain(const QString &path);
+
 } // namespace Common

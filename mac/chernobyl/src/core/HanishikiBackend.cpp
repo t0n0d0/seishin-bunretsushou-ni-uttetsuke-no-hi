@@ -791,8 +791,9 @@ void HanishikiBackend::setNaikakukaiOptions(const QString &json)
             if (n["platform"] == w["platform"] && n["target"] == w["target"]) {
                 if (n.contains("options")) w["options"] = n["options"]; else w.remove("options");
                 // ★ 저장 경로도 — 합치기의 '저장 경로 바꾸기' 가 감시 경로를 모을 곳으로 바꾸면 도는 内閣会도 다음 폴링부터 그리로
-                //   받는다(옛 뿌리에 처음부터 다시 받지 않게 — 검토 2026-12-11)
-                if (!n["path"].toString().trimmed().isEmpty()) w["path"] = n["path"];
+                //   받는다(옛 뿌리에 처음부터 다시 받지 않게 — 검토 2026-12-11). ★ 화면의 목록이 주인이다 — 칸이 있으면 빈 값이어도
+                //   그대로(되돌리기가 '비어 있던' 경로로 돌려놓을 때 도는 内閣会만 모을 곳에 남던 것 — 검토 5회차). 칸이 없으면 그대로 둔다
+                if (n.contains("path")) w["path"] = n["path"].toString().trimmed();
                 break;
             }
         }
@@ -24187,16 +24188,8 @@ static int consPlatformChild(const QString &root, const QString &name)
     return 0;
 }
 
-// 정리하기의 '받은 곳'(계정 폴더 <뿌리>/<플랫폼>/<계정>/…) → 그 뿌리. 플랫폼 폴더가 없으면 바로 위 폴더.
-static QString consRootOfSource(const QString &source)
-{
-    static const QStringList dirs = kConsPlatforms + QStringList{QStringLiteral("x"), QStringLiteral("bsky")};
-    const QString clean = QDir::cleanPath(source);
-    const QStringList parts = clean.split(QLatin1Char('/'));
-    for (int i = parts.size() - 1; i > 0; --i)
-        if (dirs.contains(parts.at(i).toLower())) return parts.mid(0, i).join(QLatin1Char('/'));
-    return QFileInfo(clean).absolutePath();
-}
+// 정리하기의 '받은 곳'(계정 폴더 <뿌리>/<플랫폼>/<계정>/…) → 그 뿌리 — Common::consRootOfSource(뿌리에 가장 가까운 그 플랫폼 폴더 ·
+//   검토 5회차: 끝에서 찾아 플랫폼 이름의 계정 폴더를 플랫폼 폴더로 읽었다)
 
 void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
 {
@@ -24205,7 +24198,10 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
     //   ★ 아는 수집 탭의 칸만 — 예전엔 '-path' 로 끝나는 칸을 모두 넣어 디스크 설정의 임시 폴더(settings-disk-path · 흔히 저장 경로의
     //     위 폴더 /Volumes/SSD)가 켠 받은 곳으로 들어가 '겹칩니다' 로 미리 보기를 막았다. 크롤(crawl-path) · trad(trad-path)도 수집기
     //     폴더(<뿌리>/<플랫폼>/)를 만들지 않는다 — 넣지 않는다(검토 3회차 2026-12-12)
-    struct Item { QString path; QStringList labels; bool tab = false; int uses = 0; };
+    // ★ 같은 곳인가 — 여기(메인 스레드)서는 글자 그대로(NFC)만 견주고, 같은 폴더의 다른 이름(대소문자를 가리지 않는 디스크의
+    //   'Save' · 'save' · 링크)은 아래 스레드가 장치 · inode 로 합친다. 예전엔 글자를 작게 맞춰 견주어, 대소문자를 가리는 외장의
+    //   다른 두 폴더를 하나로 합쳤다(검토 5회차)
+    struct Item { QString path; QStringList labels; QStringList tabLabels; bool tab = false; };
     QList<Item> items;
     auto expand = [](QString p) {
         p = p.trimmed();
@@ -24213,17 +24209,18 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         return p.isEmpty() ? p : QDir::cleanPath(p);
     };
     auto add = [&](const QString &raw, const QString &label, bool tab) {
-        const QString p = expand(raw);
+        const QString p = expand(raw).normalized(QString::NormalizationForm_C);
         if (p.isEmpty() || !p.startsWith(QLatin1Char('/'))) return;
         for (Item &it : items) {
-            if (it.path.compare(p, Qt::CaseInsensitive) == 0) {   // APFS 는 대소문자를 가리지 않는다
+            if (it.path == p) {
                 // 같은 탭이 설정과 화면 양쪽에서 오면 한 번만 센다(많이 쓰는 저장 경로를 모을 곳 후보 맨 앞에)
-                if (!label.isEmpty() && !it.labels.contains(label)) { it.labels << label; it.uses += tab ? 1 : 0; }
+                if (!label.isEmpty() && !it.labels.contains(label)) { it.labels << label; if (tab) it.tabLabels << label; }
                 it.tab = it.tab || tab;
                 return;
             }
         }
-        items.append(Item{p, label.isEmpty() ? QStringList() : QStringList{label}, tab, tab ? 1 : 0});
+        items.append(Item{p, label.isEmpty() ? QStringList() : QStringList{label},
+                          (tab && !label.isEmpty()) ? QStringList{label} : QStringList(), tab});
     };
     static const QList<QPair<QString, QString>> tabLabels = {
         {"twitter-path", "Twitter 탭"}, {"bsky-path", "Bluesky 탭"}, {"youtube-path", "YouTube 탭"},
@@ -24240,7 +24237,7 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
     const QJsonObject form = m_config->formData();
     for (const auto &kv : tabLabels) {
         const QString v = form.value(kv.first).toString();
-        const bool isDefault = expand(v).compare(expand(tabDefaults.value(kv.first)), Qt::CaseInsensitive) == 0;
+        const bool isDefault = expand(v).normalized(QString::NormalizationForm_C) == expand(tabDefaults.value(kv.first)).normalized(QString::NormalizationForm_C);
         add(v, isDefault ? kv.second + QStringLiteral("(기본값)") : kv.second, !isDefault);
     }
     add(m_config->secondaryPath(), QStringLiteral("보조 경로(설정)"), false);
@@ -24251,13 +24248,14 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
     const QJsonObject ov = m_config->organize().value("overrides").toObject();
     for (auto it = ov.constBegin(); it != ov.constEnd(); ++it) {
         const QString src = it.value().toObject().value("source").toString().trimmed();
-        if (!src.isEmpty()) add(consRootOfSource(expand(src)), QString("정리하기 받은 곳 (%1)").arg(it.key()), false);
+        if (!src.isEmpty())   // 열쇠 '플랫폼:핸들' — 그 플랫폼의 폴더만 플랫폼 폴더로 본다
+            add(Common::consRootOfSource(expand(src), it.key().section(QLatin1Char(':'), 0, 0)), QString("정리하기 받은 곳 (%1)").arg(it.key()), false);
     }
     for (const QJsonValue &v : m_config->organizeRules()) {
         const QJsonObject r = v.toObject();
         const QString src = r.value("source").toString().trimmed();
         if (!src.isEmpty())
-            add(consRootOfSource(expand(src)), QString("정리하기 규칙 (%1)").arg(r.value("target").toString().isEmpty()
+            add(Common::consRootOfSource(expand(src), r.value("platform").toString()), QString("정리하기 규칙 (%1)").arg(r.value("target").toString().isEmpty()
                                                                          ? r.value("name").toString() : r.value("target").toString()), false);
     }
     // 화면이 함께 보낸 곳 — 지금 목록 · 모을 곳 · 아직 저장되지 않은 탭 경로(칸에 막 친 값)
@@ -24272,15 +24270,37 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         //   ★ 둘 다 같으면(또는 정한 탭이 없으면) 갈리지 않는다(ambiguous) — 화면이 모을 곳을 저절로 고르지 않는다(검토 2026-12-11)
         struct Cand { QJsonObject o; int uses; int data; };
         QList<Cand> cands;
-        QStringList known;
-        for (const Item &it : items) known << it.path;
-        QList<QJsonObject> extraRoots;   // 뿌리 안의 다른 탭 뿌리(~/Downloads/YouTube) — 따로 된 받은 곳 후보로
+        // ★ 같은 폴더(장치 · inode)면 한 줄로 — 대소문자를 가리지 않는 디스크의 'Save' · 'save', 링크로 닿는 같은 폴더.
+        //   글자가 다르면 다른 줄(대소문자를 가리는 외장의 두 폴더). 화면에는 정체(id)와 위 폴더들의 정체(chain)를 보낸다 —
+        //   화면은 이것으로 같은 곳 · 겹침을 본다(글자를 작게 맞춰 견주지 않는다 · 검토 5회차)
+        struct Probe { Item it; bool present = false; QString id; };
+        QList<Probe> probes;
+        QHash<QString, int> byId;
         for (const Item &it : items) {
             if (Common::appQuitting()) return;
             const bool present = Common::saveVolumePresent(it.path);
+            const QString id = present ? Common::pathIdentity(it.path) : QString();
+            if (!id.isEmpty() && byId.contains(id)) {
+                Item &base = probes[byId.value(id)].it;
+                for (const QString &l : it.labels) if (!base.labels.contains(l)) base.labels << l;
+                for (const QString &l : it.tabLabels) if (!base.tabLabels.contains(l)) base.tabLabels << l;
+                base.tab = base.tab || it.tab;
+                continue;
+            }
+            if (!id.isEmpty()) byId.insert(id, probes.size());
+            probes.append(Probe{it, present, id});
+        }
+        QSet<QString> knownIds;
+        for (const Probe &pr : probes) if (!pr.id.isEmpty()) knownIds.insert(pr.id);
+        QList<QJsonObject> extraRoots;   // 뿌리 안의 다른 탭 뿌리(~/Downloads/YouTube) — 따로 된 받은 곳 후보로
+        for (const Probe &pr : probes) {
+            if (Common::appQuitting()) return;
+            const Item &it = pr.it;
+            const bool present = pr.present;
             const bool exists = present && QFileInfo(it.path).isDir();
             QJsonObject o{{"path", it.path}, {"label", it.labels.join(" · ")}, {"present", present}, {"exists", exists},
-                          {"free", double(present ? Common::freeSpace(it.path) : 0)}};
+                          {"free", double(present ? Common::freeSpace(it.path) : 0)}, {"id", pr.id},
+                          {"chain", exists ? QJsonArray::fromStringList(Common::pathIdentityChain(it.path)) : QJsonArray()}};
             int data = 0;   // <뿌리>/<플랫폼>/ 아래의 숨지 않은 항목 수(계정 폴더 · 유튜브 파일) — 끊긴 NAS 는 위에서 걸렀다
             QJsonArray nested;
             if (exists) {
@@ -24294,13 +24314,13 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
                     } else if (k == 2) {
                         nested.append(top);
                         const QString np = it.path + QLatin1Char('/') + top;
-                        bool have = false;
-                        for (const QString &kp : known) have = have || kp.compare(np, Qt::CaseInsensitive) == 0;
-                        if (!have) {
-                            known << np;
+                        const QString nid = Common::pathIdentity(np);
+                        if (!nid.isEmpty() && !knownIds.contains(nid)) {
+                            knownIds.insert(nid);
                             extraRoots.append(QJsonObject{{"path", np}, {"label", QString("%1 안의 다른 저장 폴더").arg(QFileInfo(np).fileName())},
                                                           {"present", true}, {"exists", true}, {"nestedIn", it.path},
-                                                          {"free", double(Common::freeSpace(np))}});
+                                                          {"free", double(Common::freeSpace(np))}, {"id", nid},
+                                                          {"chain", QJsonArray::fromStringList(Common::pathIdentityChain(np))}});
                         }
                     }
                 }
@@ -24308,9 +24328,10 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
             o["nested"] = nested;
             roots.append(o);
             if (!it.tab || !exists) continue;
-            o["uses"] = it.uses;
+            const int uses = it.tabLabels.size();
+            o["uses"] = uses;
             o["data"] = data;
-            cands.append(Cand{o, it.uses, data});
+            cands.append(Cand{o, uses, data});
         }
         for (const QJsonObject &x : extraRoots) roots.append(x);
         std::stable_sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {

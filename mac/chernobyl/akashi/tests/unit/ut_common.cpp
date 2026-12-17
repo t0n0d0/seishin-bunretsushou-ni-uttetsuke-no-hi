@@ -573,6 +573,50 @@ static void testUa()
     check("https 에 실을 힌트의 판 번호가 UA 와 같다", ua.contains("Chrome/" + h.value("sec-ch-ua").section("v=\"", 1, 1).section('"', 0, 0) + "."), h.value("sec-ch-ua"));
 }
 
+// 합치기의 경로 규칙(검토 5회차) — 정리하기 받은 곳 → 수집 뿌리(뿌리에 가장 가까운 그 플랫폼 폴더) · 경로의 정체(장치 · inode)
+static void testConsPaths(const QString &base)
+{
+    struct Case { const char *src, *plat, *want; };
+    const Case cases[] = {
+        {"/save/twitter/twitter", "twitter", "/save"},                  // @twitter 계정 — 끝에서 찾으면 /save/twitter 였다
+        {"/save/twitter/twitter/media", "", "/save"},
+        {"/save/x/alice", "twitter", "/save"},                          // 옛 이름 폴더
+        {"/save/bsky/youtube", "bluesky", "/save"},                     // 플랫폼 이름의 블루스카이 핸들
+        {"/Volumes/twitter/twitter/alice", "twitter", "/Volumes/twitter"},   // 디스크 이름이 플랫폼 이름 — /Volumes 는 뿌리가 아니다
+        {"/Volumes/twitter/save/twitter/alice", "twitter", "/Volumes/twitter/save"},
+        {"/Users/twitter/Downloads/twitter/alice", "twitter", "/Users/twitter/Downloads"},
+        {"/dl/YouTube/youtube/Chan", "youtube", "/dl/YouTube"},         // 탭 뿌리(큰 글자)는 플랫폼 폴더가 아니다
+        {"/save/pixiv/123_n", "pixiv#2", "/save"},                      // 병렬 키
+        {"/a/b/alice", "", "/a/b"},                                     // 플랫폼 폴더가 없으면 바로 위
+    };
+    for (const Case &c : cases) {
+        const QString got = Common::consRootOfSource(QString::fromUtf8(c.src), QString::fromUtf8(c.plat));
+        check(qPrintable(QString("합치기 뿌리 %1 (%2) → %3").arg(c.src, c.plat, c.want)), got == QString::fromUtf8(c.want), got);
+    }
+    const QString d = base + "/consid";
+    QDir().mkpath(d + "/Save/sub");
+    QFile::link(d + "/Save", d + "/link");
+    const bool ci = QFileInfo::exists(d + "/save");
+    const QString id = Common::pathIdentity(d + "/Save");
+    check("경로의 정체 — 링크로 닿아도 같다", !id.isEmpty() && Common::pathIdentity(d + "/link") == id, id);
+    check(ci ? "경로의 정체 — 대소문자를 가리지 않는 디스크면 'save' 도 같은 폴더" : "경로의 정체 — 대소문자를 가리는 디스크면 'save' 는 없다",
+          ci ? Common::pathIdentity(d + "/save") == id : Common::pathIdentity(d + "/save").isEmpty());
+    check("경로의 정체 — 없는 곳은 빈 것", Common::pathIdentity(d + "/nope").isEmpty());
+    const QStringList ch = Common::pathIdentityChain(d + "/link/sub");
+    check("위 폴더들의 정체 — 링크를 풀고 자기부터 '/' 까지(그 안인가를 inode 로)",
+          ch.size() >= 3 && ch.first() == Common::pathIdentity(d + "/Save/sub") && ch.at(1) == id && ch.contains(Common::pathIdentity(base))
+          && ch.last() == Common::pathIdentity("/"), ch.join(' '));
+    // 대소문자를 가리는 디스크(외장 — 시험 폴더 AKASHI_TEST_DIR 가 그런 디스크일 때)에서 'Save' 와 'save' 는 다른 두 폴더 — 정체가 다르다
+    const QString extRoot = qEnvironmentVariable("AKASHI_TEST_DIR");
+    QTemporaryDir ext(extRoot.isEmpty() ? QString() : extRoot + "/ut_consid_XXXXXX");
+    if (!extRoot.isEmpty() && ext.isValid() && QDir().mkpath(ext.path() + "/CaseProbe") && !QFileInfo::exists(ext.path() + "/caseprobe")) {
+        QDir().mkpath(ext.path() + "/Save");
+        QDir().mkpath(ext.path() + "/save");
+        const QString a = Common::pathIdentity(ext.path() + "/Save"), b = Common::pathIdentity(ext.path() + "/save");
+        check("경로의 정체 — 대소문자를 가리는 디스크의 Save · save 는 다른 폴더", !a.isEmpty() && !b.isEmpty() && a != b, a + " / " + b);
+    }
+}
+
 int main(int argc, char **argv)
 {
     qputenv("PYTHONDONTWRITEBYTECODE", "1");   // 앱과 같다(main.cpp) — 시험이 부르는 파이썬도 .pyc 를 남기지 않게
@@ -591,6 +635,7 @@ int main(int argc, char **argv)
     testExcelSave(td.path());
     testCarryOver(td.path());
     testUa();
+    testConsPaths(td.path());
     std::printf("%s\n", g_fail ? "실패" : "통과");
     return g_fail ? 1 : 0;
 }

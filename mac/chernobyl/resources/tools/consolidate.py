@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import json
 import os
 import re
@@ -426,13 +427,57 @@ def _move_rename(src: str, dst: str) -> bool:
     return org.publish(src, dst)
 
 
-# ── 이름 맞추기(NFC/NFD) ──────────────────────────────────────────────────────────────────────────────────────────
-class DirCache:
-    """폴더마다 '정규화한 이름 → 실제 이름'. APFS 는 NFC/NFD 를 같은 이름으로 보지만 NAS(SMB · 리눅스)는 다르게 본다 —
-    거기서 'ガ'(NFC)와 'ガ'(NFD)가 두 폴더로 갈라지지 않게 있는 이름을 쓴다. 새로 만드는 이름은 NFC."""
+# ── 이름 맞추기(NFC/NFD · 대소문자) ─────────────────────────────────────────────────────────────────────────────
+_PC_CASE_SENSITIVE = 11   # <unistd.h> _PC_CASE_SENSITIVE(다윈) — 파이썬의 pathconf_names 에 없다
 
-    def __init__(self):
+
+def case_insensitive(path: str) -> bool:
+    """path(없으면 있는 가장 가까운 위 폴더)의 디스크가 큰/작은 글자를 가리지 않나 — 맥 기본 APFS 는 가리지 않고, 외장 · NAS 는
+    가릴 수 있다. ★ 아무것도 쓰지 않고 잰다(미리 보기는 아무것도 바꾸지 않는다): pathconf(_PC_CASE_SENSITIVE), 못 하면(SMB 등)
+    있는 이름의 큰/작은 글자를 바꿔 같은 파일이 보이나. 둘 다 모르면 '가린다'(예전 동작 — 합치지 않고 '(2)' 로 둔다)."""
+    a = _anchor(path)
+    try:
+        return os.pathconf(a, _PC_CASE_SENSITIVE) == 0
+    except (OSError, ValueError):
+        pass
+    tries = []
+    try:
+        tries = [os.path.join(a, n) for n in sorted(os.listdir(a))[:200]]
+    except OSError:
+        pass
+    tries.append(a)
+    for p in tries:
+        d, n = os.path.split(p)
+        flip = n.swapcase()
+        if not n or flip == n:
+            continue
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        try:
+            fl = os.lstat(os.path.join(d, flip))
+        except OSError:
+            return False   # 바꾼 이름이 없다 — 가리는 디스크
+        return (fl.st_dev, fl.st_ino) == (st.st_dev, st.st_ino)
+    return False
+
+
+class DirCache:
+    """폴더마다 '맞춘 이름 → 실제 이름'. APFS 는 NFC/NFD 를 같은 이름으로 보지만 NAS(SMB · 리눅스)는 다르게 본다 —
+    거기서 'ガ'(NFC)와 'ガ'(NFD)가 두 폴더로 갈라지지 않게 있는 이름을 쓴다. 새로 만드는 이름은 NFC.
+    ★ ci — 모을 곳의 디스크가 큰/작은 글자를 가리지 않는다(맥 기본 APFS · 검토 5회차). 그 디스크에선 'Alice' 와 'alice' 가 한
+      폴더 · 한 장부다 — 같은 자리로 맞춰(있는 이름 · 이 판이 먼저 정한 이름) 장부는 합치고 파일은 같음/겹침으로 본다.
+      예전엔 다른 자리로 세어 미리 보기는 '새로' 둘, 실행은 같은 자리에 부딪혀 장부를 '(2)' 로 옆에 두었다."""
+
+    def __init__(self, ci: bool = False):
+        self.ci = ci
         self.m: dict = {}
+        self.v: dict = {}   # (폴더, 맞춘 이름) → 이 판이 처음 정한 이름(아직 디스크에 없는 것)
+
+    def key(self, name: str) -> str:
+        n = _nfc(name)
+        return n.lower() if self.ci else n
 
     def names(self, d: str) -> dict:
         if d not in self.m:
@@ -440,16 +485,27 @@ class DirCache:
                 ls = os.listdir(d)
             except OSError:
                 ls = []
-            self.m[d] = {_nfc(n): n for n in ls}
+            self.m[d] = {}
+            for n in sorted(ls):
+                self.m[d].setdefault(self.key(n), n)
         return self.m[d]
 
+    def get(self, d: str, name: str) -> str:
+        """디스크에 있는 이름(맞춰 찾음) — 없으면 ''."""
+        return self.names(d).get(self.key(name)) or ''
+
     def resolve(self, d: str, name: str) -> str:
-        return os.path.join(d, self.names(d).get(_nfc(name)) or _nfc(name))
+        k = self.key(name)
+        real = self.names(d).get(k) or self.v.get((d, k))
+        if not real:
+            real = _nfc(name)
+            self.v[(d, k)] = real
+        return os.path.join(d, real)
 
     def add(self, path: str) -> None:
         d, n = os.path.split(path)
         if d in self.m:
-            self.m[d][_nfc(n)] = n
+            self.m[d].setdefault(self.key(n), n)
 
 
 # ── 엑셀 ─────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1169,8 +1225,9 @@ class Plan:
         self.need = 0
         self.free = 0
         self.tdev = None
+        self.ci = False              # 모을 곳의 디스크가 큰/작은 글자를 가리지 않나(build 가 한 번 잰다)
         self.dirs = DirCache()
-        self.planned: dict = {}     # NFC 경로 → (받은 곳 경로, stat) — 이번에 둘 것
+        self.planned: dict = {}     # 맞춘 경로(pkey) → (받은 곳 경로, stat) — 이번에 둘 것
         self.hc: dict = {}          # 경로 → (크기, 시각, inode, 지문)
         self.alive: list = []
         self.last_emit = 0.0
@@ -1187,17 +1244,22 @@ class Plan:
         self.hc[path] = (st.st_size, st.st_mtime_ns, st.st_ino, h)
         return h
 
+    def pkey(self, path: str) -> str:
+        """이번에 둘 자리의 열쇠 — NFC, 큰/작은 글자를 가리지 않는 모을 곳이면 작은 글자로(같은 자리)."""
+        k = _nfc(path)
+        return k.lower() if self.ci else k
+
     def where(self, path: str):
         """(None | 'planned' | 'disk', 실제 경로 또는 계획 기록)."""
-        k = _nfc(path)
+        k = self.pkey(path)
         if k in self.planned:
             return 'planned', self.planned[k]
-        if os.path.lexists(path):
-            return 'disk', path
         d, n = os.path.split(path)
-        real = self.dirs.names(d).get(_nfc(n))
+        real = self.dirs.get(d, n)
         if real:
             return 'disk', os.path.join(d, real)
+        if os.path.lexists(path):
+            return 'disk', path
         return None, None
 
     def identical(self, w, ref, size: int, src: str, st) -> bool:
@@ -1220,7 +1282,7 @@ class Plan:
 
     def add_place(self, op: dict, dst: str, st) -> None:
         op['act'], op['dst'] = 'place', dst
-        self.planned[_nfc(dst)] = (op['src'], st)
+        self.planned[self.pkey(dst)] = (op['src'], st)
         self.ops.append(op)
         self.totals['bytes'] += st.st_size
         p = self.stats[op['plat']]
@@ -1415,6 +1477,9 @@ class Plan:
             return self
         anchor = _anchor(t)
         self.tdev = _dev(anchor)
+        # ★ 모을 곳의 디스크가 큰/작은 글자를 가리나 — 한 번 잰다(쓰지 않고). 가리지 않으면 'Alice' · 'alice' 계정 · 장부가 한 자리다
+        self.ci = case_insensitive(t)
+        self.dirs = DirCache(self.ci)
         for s in self.cfg['sources']:
             ok, why = org.root_state(s['path'])
             if not ok:   # ★ 떨어진 마운트는 들여다보지 않는다 — 끊긴 NAS 에 listdir 을 걸면 멈춘다
@@ -1559,7 +1624,7 @@ class Parker:
 
 
 class Runner:
-    def __init__(self, plan: Plan, run_id: str, journal: Journal, backed=()):
+    def __init__(self, plan: Plan, run_id: str, journal: Journal, ents=None):
         self.p = plan
         self.mode = plan.mode
         self.target = plan.target
@@ -1570,7 +1635,19 @@ class Runner:
         # ★ 'same' 은 이 판이 센 것 — 복사는 같은 바이트라 할 일이 없는 파일을 미리 보기 없이 이 판의 계획에서 센다(화면은 이것만 쓴다 ·
         #   예전엔 앞의 미리 보기 숫자를 섞어 보였다 — 검토 2026-12-11)
         self.c['same'] = plan.same_noop
-        self.backed = set(backed)
+        # 장부(엑셀 · 숨은 장부)마다 이 판이 마지막으로 떠 둔 원본과 마지막으로 놓은 것의 지문 — 이어 하기는 일지에서 되살린다.
+        #   ★ 같은 장부에 두 번째로 합칠 때, 그 사이 장부가 이 판이 놓은 그대로면(사슬이 이어짐) 첫 원본을 그대로 쓰고, 다르면
+        #     (멈춘 뒤 수집기가 썼다) 그때의 장부를 새로 떠 둔다(검토 5회차)
+        self.backups: dict = {}
+        self.afters: dict = {}
+        for seq in sorted(ents or {}):
+            e = ents[seq]
+            if e.get('op') in ('merge', 'union') and e.get('dst'):
+                k = plan.pkey(e['dst'])
+                if e.get('backup'):
+                    self.backups[k] = e['backup']
+                if e.get('state') == 'done' and e.get('after'):
+                    self.afters[k] = e['after']
         self.n = 0
         self.files_done, self.bytes_done = 0, 0
         self.files_total = len(plan.ops)
@@ -1607,7 +1684,7 @@ class Runner:
         if os.path.lexists(path):
             return path
         d, n = os.path.split(path)
-        real = self.p.dirs.names(d).get(_nfc(n))
+        real = self.p.dirs.get(d, n)
         return os.path.join(d, real) if real and os.path.lexists(os.path.join(d, real)) else ''
 
     def ensure_dir(self, d: str) -> None:
@@ -1642,19 +1719,43 @@ class Runner:
         if free < left + MARGIN:
             self.halt = '%s — 남은 %s, 더 필요 %s + 여유 10GB(여기서 멈춥니다 · 이어서 하려면 공간을 비운 뒤 이어 하기)' % (NEED, _gb(free), _gb(left))
 
-    def backup(self, dst: str, kind: str) -> str:
-        """합치기 전 모을 곳의 장부를 한 번만 떠 둔다(같은 판에 두 번째 합치기는 첫 원본을 둔다)."""
-        b = os.path.join(self.target, WORK_DIR, self.run_id, kind, os.path.relpath(dst, self.target))
-        if b in self.backed or os.path.lexists(b):
-            self.backed.add(b)
-            return b
-        os.makedirs(os.path.dirname(b), exist_ok=True)
-        tmp = b + '.part'
+    def backup(self, dst: str, kind: str, cur: str) -> str:
+        """합치기 전 모을 곳의 장부(지금 지문 cur)를 떠 둔다 — 같은 판의 두 번째 합치기는, 장부가 앞 합치기가 놓은 그대로(사슬이
+        이어짐)면 첫 원본을 그대로 쓴다. ★ 그 사이 장부가 바뀌었으면(멈춘 뒤 수집기가 줄을 보탬 → 이어 하기) 그때의 장부를 'name (2)'
+        로 새로 떠 둔다 — 예전엔 첫 원본을 다시 써서, 되돌리기가 그 원본으로 수집기가 보탠 줄까지 덮었다(검토 5회차)."""
+        k = self.p.pkey(dst)
+        b = self.backups.get(k)
+        try:
+            if b and os.path.isfile(b) and (cur == self.afters.get(k) or self.p.hash(b) == cur):
+                return b
+        except OSError:
+            pass
+        base = os.path.join(self.target, WORK_DIR, self.run_id, kind, os.path.relpath(dst, self.target))
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        n = 1
+        while True:
+            cand = numbered_path(base, n)
+            if not os.path.lexists(cand):
+                break
+            try:   # 일지에 적기 전에 끊긴 판이 떠 둔 것 — 지금 장부와 같으면 그것을 쓴다
+                if cand != b and os.path.isfile(cand) and not os.path.islink(cand) and self.p.hash(cand) == cur:
+                    self.backups[k] = cand
+                    return cand
+            except OSError:
+                pass
+            n += 1
+        tmp = cand + '.part'
         _unlink_quiet(tmp)
-        org.clone_or_copy(dst, tmp)
-        os.rename(tmp, b)
-        self.backed.add(b)
-        return b
+        try:
+            org.clone_or_copy(dst, tmp)
+            if sha256_of(tmp) != cur:   # 뜨는 사이 바뀌었다 — 이 원본으로는 되돌릴 수 없다
+                raise OSError(errno.EIO, '장부의 원본을 떠 두는 사이 장부가 바뀌었습니다', dst)
+            os.rename(tmp, cand)
+        except BaseException:
+            _unlink_quiet(tmp)
+            raise
+        self.backups[k] = cand
+        return cand
 
     def keep_src(self, src: str, why: str) -> None:
         """받은 곳의 파일을 그대로 둔다(휴지통으로 보내지 않는다) — 세고 알린다."""
@@ -1840,14 +1941,31 @@ class Runner:
         옆에 둔 '(from X).xlsx'(copy_only)는 수집기가 읽지 않는다. 일지에도 적는다(park) — 이어 하기가 같은 규칙으로 옮긴다."""
         return not copy_only and op.get('cls') in PARK_CLS
 
-    def write_atomic(self, dst: str, data: bytes) -> None:
+    def ready(self, seq: int, after: str) -> None:
+        """바꿔 끼우기 바로 전 — 놓을 것의 지문을 일지에 적고 디스크까지 내린다. 끊겨도 이어 하기는 모을 곳의 장부가 이 지문일 때만
+        '끝남' 으로 본다(그 사이 다른 까닭으로 바뀐 장부를 이 판이 합친 것으로 적지 않는다 — 검토 5회차)."""
+        self.j.put(seq=seq, state='ready', after=after)
+        self.j.sync()
+
+    def tmp_for(self, dst: str, ext: str = '') -> str:
         self.n += 1
-        tmp = os.path.join(os.path.dirname(dst), '.cons-%s-%d-%d.part' % (self.run_id, os.getpid(), self.n))
-        with open(tmp, 'xb') as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, dst)
+        return os.path.join(os.path.dirname(dst), '.cons-%s-%d-%d%s.part' % (self.run_id, os.getpid(), self.n, ext))
+
+    def write_atomic(self, dst: str, data: bytes, seq: int, tmp: str) -> str:
+        """data 를 숨은 임시 파일 tmp(일지의 start 에 적어 둔 것 — 끊기면 이어 하기가 치운다)로 써서 dst 와 바꿔 끼운다.
+        놓은 것의 지문을 돌려준다."""
+        ah = hashlib.sha256(data).hexdigest()
+        try:
+            with open(tmp, 'xb') as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            self.ready(seq, ah)
+            os.replace(tmp, dst)
+        except Exception:
+            _unlink_quiet(tmp)
+            raise
+        return ah
 
     def union(self, op: dict) -> None:
         src, dst = op['src'], op['dst']
@@ -1863,13 +1981,19 @@ class Runner:
             self.keep_src(src, '숨은 장부를 합치지 못해 모을 곳 것을 그대로 둡니다 — %s' % bad)
             return
         if data is not None:
-            backup = self.backup(dst, 'state_backup')
             before = sha256_of(dst)
+            backup = self.backup(dst, 'state_backup', before)
             # park=False — 숨은 장부(다시 받을 목록 · yt-dlp 장부)는 '받아 둔 것' 이 아니다(검토 3회차 규칙 · 표시를 그대로 둔다).
             #   이어 하기는 이 값을 보고 같은 규칙으로 가린다
-            seq = self.j.start('union', src=src, dst=dst, backup=backup, before=before, shash=sh, park=False)
-            self.write_atomic(dst, data)
-            self.j.done(seq, after=sha256_of(dst))
+            tmp = self.tmp_for(dst)
+            seq = self.j.start('union', src=src, dst=dst, backup=backup, before=before, shash=sh, park=False, tmp=tmp)
+            try:
+                after = self.write_atomic(dst, data, seq, tmp)
+            except Exception:
+                self.j.void(seq)
+                raise
+            self.j.done(seq, after=after)
+            self.afters[self.p.pkey(dst)] = after
             self.c['unions'] += 1
         if self.mode == 'move':
             # ★ 합친 것을 다시 읽어 받은 곳의 모든 항목이 들었을 때만 휴지통으로 — 아니면 받은 곳에 둔다
@@ -1905,10 +2029,9 @@ class Runner:
         checked = dst
         part = ''
         if added or filled or cols:
-            backup = self.backup(dst, 'xlsx_backup')
             before = sha256_of(dst)
-            self.n += 1
-            part = os.path.join(os.path.dirname(dst), '.cons-%s-%d-%d.xlsx.part' % (self.run_id, os.getpid(), self.n))
+            backup = self.backup(dst, 'xlsx_backup', before)
+            part = self.tmp_for(dst, '.xlsx')
             seq = self.j.start('merge', src=src, dst=dst, backup=backup, before=before, tmp=part, shash=h, park=bool(added))
             try:
                 wb.save(part)
@@ -1930,11 +2053,19 @@ class Runner:
             if g not in gaps:
                 gaps.insert(0, g)
         if part:
-            if added:   # 장부에 ID 가 는다 — 그 계정의 걸음 표시를 버린다(빈칸만 채운 것은 '받아 둔 것' 이 그대로다).
-                #   ★ 확인을 마친 장부를 바꿔 끼우기 '전에'(검토 4회차 — 바꿔 끼운 뒤 죽으면 표시가 남았다)
-                self.touched(dst)
-            os.replace(part, dst)
-            self.j.done(seq, after=sha256_of(dst), added=added, filled=filled, cols=cols)
+            try:
+                after = org.sha256_of(part)   # 놓을 것의 지문(복사 확인용 sha256_of 와 따로 — 시험은 그것만 바꿔 끼운다)
+                if added:   # 장부에 ID 가 는다 — 그 계정의 걸음 표시를 버린다(빈칸만 채운 것은 '받아 둔 것' 이 그대로다).
+                    #   ★ 확인을 마친 장부를 바꿔 끼우기 '전에'(검토 4회차 — 바꿔 끼운 뒤 죽으면 표시가 남았다)
+                    self.touched(dst)
+                self.ready(seq, after)   # ★ 놓을 지문을 먼저 적는다 — 이어 하기는 장부가 이 지문일 때만 '끝남'(검토 5회차)
+                os.replace(part, dst)
+            except Exception:
+                _unlink_quiet(part)
+                self.j.void(seq)
+                raise
+            self.j.done(seq, after=after, added=added, filled=filled, cols=cols)
+            self.afters[self.p.pkey(dst)] = after
             self.c['merged'] += 1
             self.c['merged_rows'] += added
         emit('xlsx', target=dst, source=src, merged_rows=added, filled=filled, added_cols=cols[:20], dropped_cols=dropped[:20])
@@ -2059,11 +2190,10 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
         run_id = new_run_id()
     jpath = resume_path or os.path.join(t, WORK_DIR, run_id + '.jsonl')
     j = Journal(jpath)
-    backed = set()
+    ents = {}
     if resume_path:
         metas, ents = read_journal(jpath)
         j.seq = max(ents) if ents else 0
-        backed = {e['backup'] for e in ents.values() if e.get('backup')}
     else:
         j.put(op='run', state='start', run=run_id, cfg=cfg)
     j.sync()
@@ -2072,7 +2202,7 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
     emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode, **_run_info(cfg))
     if made_target:
         j.once('mkdir', dst=t)
-    r = Runner(p, run_id, j, backed)
+    r = Runner(p, run_id, j, ents)
     r.c['marks'] += (pre_counts or {}).get('marks', 0)   # 이어 하기가 맞추며 옮긴 걸음 표시
     plats = sorted({op['plat'] for op in p.ops})
     locks, why = _lock_all(r, plats)
@@ -2172,7 +2302,7 @@ def cmd_resume(cfg: dict) -> dict:
     hc = Plan(rcfg)
     for seq in sorted(ents):
         e = ents[seq]
-        if e.get('state') != 'start':
+        if e.get('state') not in ('start', 'ready'):
             continue
         tmp = e.get('tmp') or ''
         if tmp and os.path.basename(tmp).startswith('.cons-') and contains(t, os.path.dirname(tmp)) \
@@ -2192,9 +2322,14 @@ def cmd_resume(cfg: dict) -> dict:
                 else:
                     j.void(seq, resumed=True)
             elif op in ('merge', 'union'):
-                if dst and os.path.isfile(dst) and hc.hash(dst) != e.get('before'):
-                    j.put(seq=seq, state='done', after=hc.hash(dst), resumed=True)
+                # ★ 바꿔 끼우기 전에 적은 지문(ready)과 지금 장부가 같을 때만 '끝남' — 예전엔 '원본과 다르면 끝남' 으로 보아, 멈춘 사이
+                #   수집기가 쓴 장부를 이 판이 합친 것으로 적고 되돌리기가 그 위에 원본을 덮었다(검토 5회차). 다르면 버린다
+                #   (새 미리 보기가 받은 곳 장부를 지금 장부에 다시 합친다)
+                ah = e.get('after') if e.get('state') == 'ready' else ''
+                if ah and dst and os.path.isfile(dst) and not os.path.islink(dst) and hc.hash(dst) == ah:
+                    j.put(seq=seq, state='done', after=ah, resumed=True)
                     j.real += 1
+                    fixed += 1
                 else:
                     j.void(seq, resumed=True)
             elif op == 'mark':
@@ -2283,6 +2418,12 @@ def cmd_undo(cfg: dict) -> dict:
     again = any(m.get('op') == 'undo' and m.get('state') == 'partial' for m in metas)
     c = {'restored': 0, 'removed': 0, 'conflicts': 0, 'errors': 0, 'marks': 0}
     hc = Plan({'target': t, 'mode': 'copy', 'sources': [], 'platforms': list(CANON)})
+    # 같은 장부의 기록끼리 묶는 열쇠 — 큰/작은 글자를 가리지 않는 모을 곳이면 'Alice/…' 와 'alice/…' 가 한 장부다
+    ci = case_insensitive(t)
+
+    def ukey(p: str) -> str:
+        k = _nfc(p)
+        return k.lower() if ci else k
     conflicts = []
     failed_accts = set()   # 되돌리지 못한 것이 남은 계정 — 그 계정의 걸음 표시는 돌려놓지 않는다(보탠 줄 · 파일이 남았다)
 
@@ -2446,18 +2587,26 @@ def cmd_undo(cfg: dict) -> dict:
                     else:
                         conflict('휴지통에서 찾지 못했습니다', dst or src)
                 elif op in ('merge', 'union'):
-                    if dst in restored_dst:
+                    gk = ukey(dst)
+                    if gk in restored_dst:
                         continue
-                    restored_dst.add(dst)
-                    group = [x for x in live.values() if x.get('dst') == dst and x.get('op') == op]
-                    first = min(group, key=lambda x: x['seq'])
-                    b = e.get('backup', '')
+                    restored_dst.add(gk)
+                    # ★ 같은 장부의 합치기들은 한 사슬이다 — seq 차례로 늘 앞 일의 '놓은 것(after)' 위에 다음 일이 합쳤어야(before) 한다.
+                    #   한 고리라도 끊겼으면(멈춘 뒤 수집기가 장부에 줄을 보탠 다음 이어 하기가 다시 합침) 첫 원본으로 되돌리면 그 사이
+                    #   보탠 줄을 잃는다 — 되돌리지 않고 지금 장부를 두고 알린다(검토 5회차)
+                    group = sorted((x for x in live.values() if x.get('op') == op and ukey(x.get('dst', '')) == gk), key=lambda x: x['seq'])
+                    first, e = group[0], group[-1]
+                    broken = [y for x, y in zip(group, group[1:]) if not y.get('before') or y.get('before') != x.get('after')]
+                    b = first.get('backup', '')
                     # ★ 합친 장부에는 받은 곳에서 온 줄이 들어 있다 — 받은 곳 것이 그대로(같은 지문) 있을 때만 원본으로 되돌린다.
                     #   (옮기기면 받은 곳 것은 휴지통에서 먼저 돌아와 있다 — 기록을 거꾸로 되돌린다.) 받은 곳 것이 없거나 바뀌었으면
                     #   합친 장부가 그 줄의 유일한 사본일 수 있다 — 두고 알린다
                     srcs_ok = all((not x.get('shash') and os.path.lexists(x.get('src', ''))) or same(x.get('src', ''), x.get('shash', ''))
                                   for x in group)
-                    if first.get('before') and same(dst, first.get('before', '')) and not same(dst, e.get('after', '')):
+                    if broken:
+                        conflict('합친 사이 장부가 다른 까닭으로 바뀌었습니다(멈춘 뒤 수집 등) — 원본으로 덮지 않고 지금 장부를 두었습니다'
+                                 '(원본: %s)' % ' · '.join(dict.fromkeys(x.get('backup', '') for x in group if x.get('backup'))), dst, dst)
+                    elif first.get('before') and same(dst, first.get('before', '')) and not same(dst, e.get('after', '')):
                         done_seq(*[x['seq'] for x in group])   # 이미 원본으로 돌아와 있다(앞 되돌리기가 돌려놓고 끊겼다)
                     elif not same(dst, e.get('after', '')):
                         conflict('합친 뒤 장부가 바뀌었습니다 — 두었습니다(원본: %s)' % b, dst, dst)

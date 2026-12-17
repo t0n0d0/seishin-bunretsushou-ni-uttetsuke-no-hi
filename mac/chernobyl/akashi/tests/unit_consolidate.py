@@ -1167,6 +1167,284 @@ def regressions4(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
+def _run_stop_after(sources, T, pred, mode='copy'):
+    """pred(op) 인 일을 마치자마자 멈춘다(사용자의 중지) — 'stopped' 판."""
+    real = cons.Runner.run_op
+
+    def f(self, op):
+        real(self, op)
+        if pred(op):
+            org.STOP.set()
+    cons.Runner.run_op = f
+    try:
+        done, _p = go('run', sources, T, mode=mode)
+    finally:
+        cons.Runner.run_op = real
+        org.STOP.clear()
+    return done
+
+
+def _run_kill_replace(sources, T, suffix, mode='copy'):
+    """확인한 장부를 바꿔 끼우는 os.replace 에서 죽는다(앱 종료의 SIGKILL · 전원 흉내) — 'ready' 까지 적힌 판."""
+    real = cons.os.replace
+
+    def rep(src, dst, *a, **kw):
+        if os.path.basename(str(src)).startswith('.cons-') and str(dst).endswith(suffix):
+            raise KeyboardInterrupt
+        return real(src, dst, *a, **kw)
+    cons.os.replace = rep
+    killed = False
+    EVENTS.clear()
+    try:
+        cons.handle(dict(cmd='run', target=str(T), mode=mode, sources=[{'path': str(p), 'label': l} for p, l in sources]))
+    except KeyboardInterrupt:
+        killed = True
+    finally:
+        cons.os.replace = real
+    return killed
+
+
+def _jkeys(p: Path) -> list:
+    return sorted(json.loads(p.read_text()))
+
+
+def _ledger_ids(p: Path) -> list:
+    return sorted(r[0][0] for r in wb_rows(p))
+
+
+def _case_merge_checks(check, base: Path) -> None:
+    """검토 5회차 3 — 큰/작은 글자만 다른 계정 · 장부 이름. 대소문자를 가리지 않는 모을 곳(맥 기본 APFS)에선 한 폴더 · 한 장부다:
+    장부는 합치고 파일은 같음/겹침 — '(2)' · '(from X)' 사본을 만들지 않고, 미리 보기와 실행의 숫자가 같다. 가리는 디스크에선 따로."""
+    X = base / 'casemerge'
+    A, B, T = X / 'A', X / 'B', X / 'T'
+    ci = cons.case_insensitive(str(base))
+    probe = base / 'CaseProbe5'
+    probe.mkdir(parents=True, exist_ok=True)
+    really = (base / 'caseprobe5').exists()
+    probe.rmdir()
+    tag = '대소문자 무시' if really else '대소문자 구분'
+    check('3 (%s) 디스크 재기 — pathconf 가 mkdir 로 잰 것과 같다(쓰지 않고)' % tag, ci == really, (ci, really))
+    real_pc = os.pathconf
+
+    def no_pc(*_a):
+        raise OSError(errno.EINVAL, 'no pathconf')
+    mk(base / 'Probe5File.txt', b'p')
+    os.pathconf = no_pc
+    try:
+        fb = cons.case_insensitive(str(base))
+    finally:
+        os.pathconf = real_pc
+    (base / 'Probe5File.txt').unlink()
+    check('3 (%s) pathconf 를 못 쓰는 디스크(SMB)는 있는 이름의 큰/작은 글자를 바꿔 본다' % tag, fb == really, (fb, really))
+    mk(A / 'twitter' / 'alice' / 'm' / 'x.jpg', b'X')
+    mk(A / 'twitter' / 'alice' / 'm' / 'y.jpg', b'Y-A')
+    mk(B / 'twitter' / 'Alice' / 'm' / 'x.jpg', b'X')
+    mk(B / 'twitter' / 'Alice' / 'm' / 'y.jpg', b'Y-B')
+    mk(A / 'twitter' / 'alice' / '.hanishiki_media_retry_alice.json', json.dumps({'1': {}}).encode())
+    mk(B / 'twitter' / 'Alice' / '.hanishiki_media_retry_Alice.json', json.dumps({'2': {}}).encode())
+    if XL:
+        wb_write(A / 'twitter' / 'alice' / 'alice_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+        wb_write(B / 'twitter' / 'Alice' / 'Alice_complete.xlsx', ['id', 'tweet_url'], [['2', 'u2']])
+        wb_write(T / 'twitter' / 'bob' / 'bob_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5']])
+        wb_write(A / 'twitter' / 'BOB' / 'bob_complete.xlsx', ['id', 'tweet_url'], [['6', 'u6']])
+    T.mkdir(parents=True, exist_ok=True)
+    t0 = snap(T)
+    S = [(A, 'A'), (B, 'B')]
+    done, plan = go('plan', S, T)
+    tot = plan['totals']
+    done, _p = go('run', S, T)
+    c = done['counts']
+    got = [k for k in files(T) if cons.WORK_DIR not in k]
+    if really:
+        want = ['twitter/alice/.hanishiki_media_retry_alice.json', 'twitter/alice/m/x.jpg', 'twitter/alice/m/y (2).jpg', 'twitter/alice/m/y.jpg']
+        if XL:
+            want = sorted(want + ['twitter/alice/alice_complete.xlsx', 'twitter/bob/bob_complete.xlsx'])
+        check('3 (대소문자 무시) Alice · alice · BOB · bob 은 한 폴더 — 같은 파일은 한 번 · 다른 것만 (2) · 장부는 하나(사본 없음)',
+              done['ok'] and got == want and sorted(n for n in os.listdir(T / 'twitter') if not n.startswith('.')) == ['alice', 'bob'], (done.get('why'), got))
+        check('3 (대소문자 무시) 미리 보기와 실행이 같다 — 겹침 1 · 같음 1 · 합친 장부(엑셀 2 · 숨은 장부 1) · 옆에 둔 장부 0',
+              tot['conflict'] == 1 and tot['same'] == 1 and c['conflict'] == 1 and c['kept_as'] == 0 and c['unions'] == 1
+              and (not XL or (tot['xlsx'] == 2 and c['merged'] == 2)), ({k: tot[k] for k in ('conflict', 'same', 'xlsx')}, c))
+        check('3 (대소문자 무시) 숨은 장부 · 엑셀 장부의 ID 를 합친다',
+              _jkeys(T / 'twitter' / 'alice' / '.hanishiki_media_retry_alice.json') == ['1', '2']
+              and (not XL or (_ledger_ids(T / 'twitter' / 'alice' / 'alice_complete.xlsx') == ['1', '2']
+                              and _ledger_ids(T / 'twitter' / 'bob' / 'bob_complete.xlsx') == ['5', '6'])))
+    else:
+        want = ['twitter/Alice/.hanishiki_media_retry_Alice.json', 'twitter/Alice/m/x.jpg', 'twitter/Alice/m/y.jpg',
+                'twitter/alice/.hanishiki_media_retry_alice.json', 'twitter/alice/m/x.jpg', 'twitter/alice/m/y.jpg']
+        if XL:
+            want = sorted(want + ['twitter/Alice/Alice_complete.xlsx', 'twitter/BOB/bob_complete.xlsx', 'twitter/alice/alice_complete.xlsx',
+                                  'twitter/bob/bob_complete.xlsx'])
+        check('3 (대소문자 구분) Alice · alice 는 다른 폴더 — 따로 둔다(합치지 않음 · 겹침 없음)',
+              done['ok'] and got == want and c['conflict'] == 0 and tot['conflict'] == 0, (done.get('why'), got, c))
+    d2, _p = go('undo', [], T)
+    check('3 (%s) 되돌리면 모을 곳이 처음 그대로' % tag, d2['ok'] and snap(T) == t0, (d2, sorted(set(snap(T)) ^ set(t0))))
+
+
+def regressions5(check, work: Path) -> None:
+    """검토 5회차(2026-12-17)의 도우미 쪽 — 같은 장부의 합치기 사슬 · 이어 하기의 '끝남' 판정 · 큰/작은 글자만 다른 이름."""
+    R = work / 'regr5'
+    shutil.rmtree(R, ignore_errors=True)
+    cons.trash_dir_for = lambda p: str(R / 'trash')
+    kinds = [('json', '.hanishiki_media_retry_al.json')] + ([('xlsx', 'al_complete.xlsx')] if XL else [])
+
+    def put(p: Path, kind: str, ids: list) -> None:
+        if kind == 'json':
+            mk(p, json.dumps({i: {} for i in ids}).encode())
+        else:
+            wb_write(p, ['id', 'tweet_url'], [[i, 'u' + i] for i in ids])
+
+    def ids_of(p: Path, kind: str) -> list:
+        return _jkeys(p) if kind == 'json' else _ledger_ids(p)
+
+    # ── 1. 멈춤 → 수집기가 장부에 씀 → 이어 하기 → 되돌리기: 끊긴 사슬이면 떠 둔 원본으로 덮지 않는다(수집기의 줄이 남는다)
+    for kind, name in kinds:
+        for collector in (True, False):
+            X = R / ('chain_%s_%s' % (kind, 'w' if collector else 'n'))
+            A, B, T = X / 'A', X / 'B', X / 'T'
+            put(T / 'twitter' / 'al' / name, kind, ['1'])
+            put(A / 'twitter' / 'al' / name, kind, ['1', '9'])
+            put(B / 'twitter' / 'al' / name, kind, ['1', '8'])
+            tl = T / 'twitter' / 'al' / name
+            d1 = _run_stop_after([(A, 'A'), (B, 'B')], T, lambda op, n=name: op['src'].endswith(os.sep + n) and '/A/' in op['src'])
+            ok1 = d1.get('stopped') and ids_of(tl, kind) == ['1', '9']
+            if collector:
+                put(tl, kind, ['1', '7', '9'])   # 멈춘 사이 수집기가 7 을 보탰다
+            d2, _p = go('resume', [], T)
+            rid = d2.get('runId', '')
+            want2 = ['1', '7', '8', '9'] if collector else ['1', '8', '9']
+            bdir = T / cons.WORK_DIR / rid / ('state_backup' if kind == 'json' else 'xlsx_backup') / 'twitter' / 'al'
+            backs = sorted(os.listdir(bdir)) if bdir.exists() else []
+            check('1 [%s · %s] (준비) 멈춤 · 이어 하기 — 장부 %s' % (kind, '수집기가 씀' if collector else '그대로', want2),
+                  ok1 and d2['ok'] and ids_of(tl, kind) == want2, (d1, d2, ids_of(tl, kind)))
+            if collector:
+                stem, ext = os.path.splitext(name)
+                check('1 [%s] 그 사이 바뀐 장부는 새로 떠 둔다(%s (2)%s = 수집기가 쓴 장부)' % (kind, stem, ext),
+                      backs == sorted([name, '%s (2)%s' % (stem, ext)]) and ids_of(bdir / ('%s (2)%s' % (stem, ext)), kind) == ['1', '7', '9'], backs)
+            else:
+                check('1 [%s] 사슬이 이어지면 원본은 한 벌(처음 것)' % kind, backs == [name], backs)
+            d3, _p = go('undo', [], T)
+            if collector:
+                check('1 [%s] 되돌리기 — 끊긴 사슬이라 원본으로 덮지 않고 알린다(수집기가 보탠 7 이 남는다)' % kind,
+                      not d3['ok'] and d3['counts']['conflicts'] >= 1 and ids_of(tl, kind) == want2
+                      and any('다른 까닭으로' in m for m in logs('warning')), (d3, ids_of(tl, kind)))
+            else:
+                check('1 [%s] 되돌리기 — 이어진 사슬은 처음 원본으로' % kind, d3['ok'] and ids_of(tl, kind) == ['1'], (d3, ids_of(tl, kind)))
+
+    # ── 2. 바꿔 끼우다 죽음('ready' 까지) → 수집기가 장부에 씀 → 이어 하기: '끝남' 으로 적지 않고 버린다 · 다시 합친다 ·
+    #       되돌리면 수집기가 쓴 장부로(원본으로 덮지 않음)
+    for kind, name in kinds:
+        X = R / ('ready_' + kind)
+        A, T = X / 'A', X / 'T'
+        tl = T / 'twitter' / 'al' / name
+        put(tl, kind, ['1'])
+        put(A / 'twitter' / 'al' / name, kind, ['1', '9'])
+        killed = _run_kill_replace([(A, 'A')], T, name)
+        jp = cons.journals(str(T))[0]
+        _m, ents = cons.read_journal(jp)
+        e = next(x for x in ents.values() if x.get('op') in ('merge', 'union'))
+        check('2 [%s] (준비) 바꿔 끼우기 전에 놓을 지문을 적었다(ready)' % kind, killed and e.get('state') == 'ready' and e.get('after')
+              and ids_of(tl, kind) == ['1'], (killed, e))
+        put(tl, kind, ['1', '7'])
+        d2, _p = go('resume', [], T)
+        _m, ents = cons.read_journal(jp)
+        e2 = ents[e['seq']]
+        check('2 [%s] 이어 하기 — 장부가 그 지문이 아니라 끝남으로 적지 않는다(void) · 받은 곳 장부를 다시 합친다 · 임시 파일 없음' % kind,
+              d2['ok'] and e2.get('state') == 'void' and ids_of(tl, kind) == ['1', '7', '9'] and not temps(T), (d2, e2, ids_of(tl, kind), temps(T)))
+        d3, _p = go('undo', [], T)
+        check('2 [%s] 되돌리기 — 수집기가 쓴 장부(1 · 7)로 돌아온다(처음 원본 1 로 덮지 않음)' % kind,
+              d3['ok'] and ids_of(tl, kind) == ['1', '7'], (d3, ids_of(tl, kind)))
+    # 바꿔 끼운 뒤 죽음 — 장부가 그 지문이면 끝남(되돌릴 수 있게)
+    X = R / 'ready_landed'
+    A, T = X / 'A', X / 'T'
+    tl = T / 'twitter' / 'al' / '.hanishiki_media_retry_al.json'
+    put(tl, 'json', ['1'])
+    put(A / 'twitter' / 'al' / tl.name, 'json', ['1', '9'])
+    undo_kill = _kill_on('union')
+    try:
+        cons.handle(dict(cmd='run', target=str(T), mode='copy', sources=[{'path': str(A), 'label': 'A'}]))
+        killed = False
+    except KeyboardInterrupt:
+        killed = True
+    finally:
+        undo_kill()
+    d2, _p = go('resume', [], T)
+    _m, ents = cons.read_journal(cons.journals(str(T))[0])
+    e = next(x for x in ents.values() if x.get('op') == 'union')
+    check("2 바꿔 끼운 뒤 죽은 판 — 장부가 적은 지문이면 이어 하기가 '끝남' 으로(되돌릴 수 있게)", killed and d2['ok'] and e.get('state') == 'done'
+          and e.get('resumed') and _jkeys(tl) == ['1', '9'], (killed, e))
+    d3, _p = go('undo', [], T)
+    check('2 그 판을 되돌리면 처음 장부로', d3['ok'] and _jkeys(tl) == ['1'], (d3, _jkeys(tl)))
+
+    # ── 3. 큰/작은 글자만 다른 계정 · 장부 — 이 디스크와 대소문자를 가리지 않는 디스크(맥 기본 APFS) 둘 다
+    _case_merge_checks(check, R / 'case_here')
+    ci, detach = _case_insensitive_dir(R)
+    try:
+        if ci:
+            _case_merge_checks(check, ci / 'case_ci5')
+        else:
+            print('  ⚠ 대소문자를 가리지 않는 디스크를 만들지 못해(hdiutil) 3 은 이 디스크의 것만 봅니다', flush=True)
+    finally:
+        detach()
+    shutil.rmtree(R, ignore_errors=True)
+
+
+JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
+UI_PRELUDE = r"""
+var window = globalThis;
+var LOGS = [], PUSHED = [], CONFIRMS = [], ORG_SAVED = { n: 0 };
+var _els = {};
+function mkEl(id) {
+    return { id: id, value: '', defaultValue: '', hidden: false, disabled: false, textContent: '', innerHTML: '', title: '', checked: false,
+             style: {}, dataset: {}, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+             dispatchEvent() {}, addEventListener() {}, setAttribute() {}, getAttribute() { return null; }, appendChild() {},
+             querySelector() { return mkEl('q'); }, querySelectorAll() { return []; } };
+}
+function el(id) { return _els[id] || (_els[id] = mkEl(id)); }
+var document = { getElementById: el, querySelector() { return mkEl('q'); }, querySelectorAll() { return []; }, createElement() { return mkEl('c'); } };
+var backend = null;
+function Event(type) { this.type = type; }
+function appendLog(m) { LOGS.push(String(m)); }
+function _orgEsc(s) { return String(s); }
+function _orgPlat(p) { return [p, p]; }
+function confirm(m) { CONFIRMS.push(String(m)); return true; }
+var naikakukaiWatches = [];
+function renderNaikakukaiList() {}
+function saveConfig() {}
+function _nkPushLive() { PUSHED.push(JSON.parse(JSON.stringify({ watches: naikakukaiWatches }))); }
+var organizeConf = { overrides: {}, seen: {} }, organizeRules = [];
+function organizeSave() { ORG_SAVED.n++; }
+function renderOrganizeRules() {}
+function renderOrganizeAccounts() {}
+"""
+
+
+def regressions_ui(check, work: Path) -> None:
+    """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
+    import re
+    import subprocess
+    if not os.path.exists(JSC):
+        print('  ⚠ jsc 가 없어 화면 조각 시험을 건너뜁니다', flush=True)
+        return
+    html = (CHERNOBYL / 'resources' / 'html' / 'index.html').read_text(encoding='utf-8')
+    a = html.index('        // ── 합치기 — 여러 곳에 나눠 받은 저장 폴더를 한 곳으로')
+    b = html.index('        // ── 크롤링 ──', a)
+    consts = [re.search(r'const ORG_PLATFORMS = \[.*?\]\];', html, re.S).group(0), re.search(r'const pathIdMap = \{.*?\};', html, re.S).group(0)]
+    body = (HERE / 'unit' / 'ut_consolidate_ui.js').read_text(encoding='utf-8')
+    js = work / 'ut_consolidate_ui.run.js'
+    js.write_text(UI_PRELUDE + '\n'.join(consts) + '\n' + html[a:b] + '\n' + body, encoding='utf-8')
+    # ★ jsc 는 ASCII 가 아닌 경로를 열지 못한다(외장 이름 とけてる) — 그 폴더에서 이름만 넘긴다
+    r = subprocess.run([JSC, js.name], cwd=str(work), capture_output=True, text=True, timeout=60)
+    out = r.stdout
+    n = 0
+    for ln in out.splitlines():
+        t = ln.strip()
+        if t.startswith(('✔', '✘')):
+            name, _sep, det = t[1:].strip().partition('  — ')
+            check('화면 ' + name, t.startswith('✔'), det)
+            n += 1
+    check('화면 조각 시험이 끝까지 돌았다(jsc)', r.returncode == 0 and 'END' in out and n >= 15, (r.returncode, (r.stderr or out)[-600:]))
+
+
 def main() -> int:
     check = C.Checks()
     if not XL:
@@ -1470,6 +1748,8 @@ def main() -> int:
         regressions2(check, work)
     regressions3(check, work)
     regressions4(check, work)
+    regressions5(check, work)
+    regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash
     check('진짜 휴지통 자리 — 홈 디스크면 ~/.Trash', real_trash(str(Path.home())) == os.path.join(str(Path.home()), '.Trash'))
