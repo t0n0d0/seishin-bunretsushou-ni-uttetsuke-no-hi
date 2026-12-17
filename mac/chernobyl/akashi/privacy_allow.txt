@@ -27,5 +27,7 @@ mac/chernobyl/akashi/tests/fixtures/xweb/xweb_sign_chunk.js:비밀 같은 긴 �
 # 인텔판(r58): python-build-standalone 의 공개 내려받기 주소(%2B 가 든 긴 파일 이름)와 환경 변수 이름(HANISHIKI_BIN_TOOLS_DIR) — 비밀 아님
 mac/chernobyl/scripts/bundle_python.sh:비밀 같은 긴 글
 mac/chernobyl/sync_resources.sh:비밀 같은 긴 글
-# r59: 핫픽스 채널 주소의 GitHub 소유자(t0n0d0) — 저장소를 새 계정으로 옮긴 공개 주소(raw.githubusercontent.com/t0n0d0/…). 사용자가 정한 공개 계정 이름이라 비밀 아님(2026-12-17)
+# r59: 핫픽스 채널 주소의 GitHub 소유자 — 저장소를 옮긴 새 공개 계정의 이름(raw.githubusercontent.com 주소). 사용자가 정한 공개 계정 이름이라 비밀 아님(2026-12-17)
 mac/chernobyl/src/core/HanishikiBackend.cpp:이 맥의 이름
+# r59: 합치기 뿌리 찾기 시험의 가짜 사용자 폴더 경로 — 맥 사용자 이름이 플랫폼 이름과 같을 때를 보는 지어낸 값(2026-12-17)
+mac/chernobyl/akashi/tests/unit/ut_common.cpp:개인 경로

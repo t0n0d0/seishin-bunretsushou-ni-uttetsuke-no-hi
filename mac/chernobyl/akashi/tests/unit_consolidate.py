@@ -1432,7 +1432,7 @@ def regressions_ui(check, work: Path) -> None:
     body = (HERE / 'unit' / 'ut_consolidate_ui.js').read_text(encoding='utf-8')
     js = work / 'ut_consolidate_ui.run.js'
     js.write_text(UI_PRELUDE + '\n'.join(consts) + '\n' + html[a:b] + '\n' + body, encoding='utf-8')
-    # ★ jsc 는 ASCII 가 아닌 경로를 열지 못한다(외장 이름 とけてる) — 그 폴더에서 이름만 넘긴다
+    # ★ jsc 는 ASCII 가 아닌 경로를 열지 못한다(디스크 이름이 일본어 · 한글이면) — 그 폴더에서 이름만 넘긴다
     r = subprocess.run([JSC, js.name], cwd=str(work), capture_output=True, text=True, timeout=60)
     out = r.stdout
     n = 0
