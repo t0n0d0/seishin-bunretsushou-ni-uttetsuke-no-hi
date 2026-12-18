@@ -1,9 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" xmlns:c2pa="http://c2pa.org/manifest">
-<defs>
-<filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="10" stdDeviation="10" flood-color="#000" flood-opacity="0.3"/></filter>
-</defs>
-<rect x="100" y="100" width="824" height="824" rx="185.4" ry="185.4" fill="#D8695E" filter="url(#sh)"/>
-<g transform="translate(512 512) scale(2.6087) translate(-200 -200)">
+<rect x="0" y="0" width="1024" height="1024" fill="#D8695E"/>
+<g transform="translate(512 512) scale(3.2419) translate(-200 -200)">
 <circle cx="200" cy="200" r="138" fill="#EFE6D2"/>
 <circle cx="200" cy="200" r="122" fill="none" stroke="#1A1714" stroke-width="12"/>
 <g fill="#1A1714">
