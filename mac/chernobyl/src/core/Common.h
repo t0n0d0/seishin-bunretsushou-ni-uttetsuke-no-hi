@@ -397,16 +397,20 @@ private:
 // 플랫폼 이름을 합치기의 이름으로(x → twitter · bsky → bluesky · 'twitter#2' → twitter)
 QString consCanonPlatform(const QString &platform);
 // 합치기 'done'(도우미의 끝 신호 JSON)으로 보류 목록을 고친다 — run · resume(옮기기 · 둔 것이 있음): 그 판의 받은 곳을 보류(같은 판의 앞
-//   보류는 바꿈). undo(되돌린 것이 있음): 그 판의 보류를 거두고 모을 곳을 보류. 그 밖(미리 보기 · 복사 · 한 일 없음)은 그대로.
+//   보류는 바꿈). undo(되돌린 것이 있음): 다 끝났으면 그 판의 보류를 거두고 done 의 repathed(앱이 단 값 — 그 판 뒤에 저장 경로를
+//   모을 곳으로 바꿨음)일 때만 모을 곳을 보류 · 멈춘(partial · stopped · failed) 되돌리기는 그 판의 옮기기 보류를 두고 모을 곳 보류를
+//   곁에 단다(검토 11회차). 그 밖(미리 보기 · 복사 · 한 일 없음)은 그대로.
 //   mode — 그 판의 방식(done 에 없을 때 · 앱이 보낸 요청의 값), target — 요청의 모을 곳(done 에 없을 때)
 QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, const QString &mode, const QString &target);
 // 이 감시(플랫폼 · 실제로 받는 경로 — '~' 를 편 것 · 열쇠)가 보류인가. 경로는 정체(dev:ino — 다른 철자 · 링크)로, 못 보면 글자로 견준다
 bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey = QString());
 // 못 옮긴 캡쳐의 배달 자리(dest)가 보류 중인 옮기기의 받은 곳 <플랫폼>/… 안인가 — 그 자리는 합치기가 비웠다(다시 만들지 않는다)
 bool consDeliveryHeld(const QJsonArray &holds, const QString &dest);
-// 캡쳐 자리의 주인 폴더(…/<계정>/captures/… 의 <계정> — captures 가 없으면 두 단계 위)가 없는가. 없으면 owner 에 그 경로.
-//   배달은 이것이 없으면 폴더를 새로 만들지 않는다(합치기가 옮겼거나 사용자가 지웠다 — 검토 10회차)
-bool consCaptureOwnerMissing(const QString &dest, QString *owner = nullptr);
+// 캡쳐 자리의 주인 폴더(…/<계정>/captures/… 의 <계정> — captures 가 없으면 두 단계 위 · owner 에 그 경로)가 없고, 합치기가 그 주인을
+//   옮겼거나 쉬게 했는가 — 보류(옮기기 · 되돌리기 모두)의 뿌리 <플랫폼>/… 안이거나, 옆 기록을 합치기가 고쳐 적었다(retargeted — 옆
+//   기록의 cons_run). 그러면 배달은 폴더를 새로 만들지 않는다(검토 10회차). 합치기와 상관없이 없던 폴더(처음 받는 계정 · 크롤 폴더)는
+//   false — 예전처럼 만들어 배달한다(검토 11회차)
+bool consCaptureOwnerMissing(const QString &dest, const QJsonArray &holds, bool retargeted, QString *owner = nullptr);
 // '새 트윗 확인' 이 기억한 계정 폴더(userDir)가 지금 설정의 트위터 저장 경로(twitterPath — '~' 그대로 받는다) 안(<경로>/twitter/…)에
 //   있고 지금도 있는가 — 정체(dev:ino)로 견준다(다른 철자 · 링크). 아니면 받지 않는다(검토 10회차: 합친 뒤 옛 받은 곳에 다시 받았다)
 bool consTwitterDirCurrent(const QString &userDir, const QString &twitterPath);

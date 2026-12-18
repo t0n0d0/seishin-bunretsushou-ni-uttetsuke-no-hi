@@ -2545,6 +2545,98 @@ def regressions10(check, work: Path) -> None:
           dim_of(wrong) == 'A1:B2' and b'<x:sheetPr/><x:dimension ref="A1:C4"/><x:sheetData>' in px, (dim_of(wrong), px[:200]))
 
 
+def regressions11(check, work: Path) -> None:
+    """검토 11회차(2026-12-19) — 1 _sheet_extent 가 1MB 조각 경계가 마지막 줄의 <row> 꼬리표와 첫 칸 사이에 오면 그 줄을 빠뜨렸다
+    (fix_dimensions 가 한 줄 짧은 <dimension> 을 쓰거나, 바이트가 밀린 뒤의 확인이 '크기가 다름' 으로 합치기를 버렸다)."""
+    import zipfile
+    R = work / 'regr11'
+    shutil.rmtree(R, ignore_errors=True)
+    R.mkdir(parents=True)
+    B = 1 << 20
+    NS = b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+
+    def cells(r: int, cols: str, pad: bytes = b'') -> bytes:
+        return b''.join(b'<c r="%s%d" t="inlineStr"><is><t>%s</t></is></c>' % (c.encode(), r, (pad if c == cols[0] else b'v'))
+                        for c in cols)
+
+    def sheet_last_row_at(off: int, nrows: int = 47, cols: str = 'ABCDEFG', dim: bytes = b'') -> bytes:
+        """마지막 줄의 <row r="N"> 꼬리표가 바이트 B+off 에서 끝나게 첫 칸의 글을 늘린 시트 XML."""
+        head = NS + dim + b'<sheetData>'
+        mid = b''.join(b'<row r="%d">' % r + cells(r, cols) + b'</row>' for r in range(2, nrows))
+        last = b'<row r="%d">' % nrows
+        r1 = lambda pad: b'<row r="1">' + cells(1, cols, pad) + b'</row>'   # noqa: E731
+        pad = B + off - len(head + r1(b'') + mid + last)
+        body = head + r1(b'P' * pad) + mid + last
+        assert len(body) == B + off, (len(body), B + off)
+        return body + cells(nrows, cols) + b'</row></sheetData></worksheet>'
+
+    def put(name: str, xml: bytes) -> Path:
+        p = R / name
+        with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
+            z.writestr('xl/worksheets/sheet1.xml', xml)
+        return p
+
+    got = {}
+    for off in (0, -1, -3, -10, -30, 5):
+        p = put('last%d.xlsx' % off, sheet_last_row_at(off))
+        with zipfile.ZipFile(p) as z:
+            got[off] = cons._sheet_extent(z, 'xl/worksheets/sheet1.xml')[1]
+    check('장부 크기 — 1MB 조각 경계가 마지막 줄의 꼬리표 끝 · 첫 칸 안(0 · -1 · -3 · -10 · -30 · +5바이트)이어도 그 줄을 센다(A1:G47)',
+          all(v == 'A1:G47' for v in got.values()), got)
+    # 크기를 단 뒤의 확인 — 단 꼬리표만큼 바이트가 밀려도(경계가 어디 오든) 같은 크기로 본다
+    bad = {}
+    for off in (0, -1, -3, -10, -30):
+        p = put('fix%d.xlsx' % off, sheet_last_row_at(off))
+        cons.fix_dimensions(str(p))
+        with zipfile.ZipFile(p) as z:
+            dim = cons._sheet_extent(z, 'xl/worksheets/sheet1.xml')[0]
+        why = cons.dimension_bad(str(p))
+        if why or dim != 'A1:G47':
+            bad[off] = (dim, why)
+    check('장부 크기 — fix_dimensions 가 단 크기가 실제와 같고 바로 다음 확인(dimension_bad)도 맞다', not bad, bad)
+    # 꼬리표 dimension 이 이미 있을 때 — 경계가 마지막 줄에 와도 '다름' 으로 보지 않는다(합치기를 버리지 않는다)
+    bad = {}
+    for off in (0, -3, -10):
+        p = put('dim%d.xlsx' % off, sheet_last_row_at(off, dim=b'<dimension ref="A1:G47"/>'))
+        why = cons.dimension_bad(str(p))
+        if why:
+            bad[off] = why
+    check("장부 크기 — 맞는 <dimension> 을 경계 때문에 '다름' 으로 보지 않는다", not bad, bad)
+    # 첫(유일한) 줄의 칸이 다음 조각으로 넘어가도 — 가장 작은 줄 번호(lo_r)로도 센다
+    tag = b'<row r="5">'
+    head = NS + b'<!--' + b'P' * (B - len(NS) - len(b'<!----><sheetData>') - len(tag)) + b'--><sheetData>'
+    xml = head + tag + cells(5, 'BC') + b'</row></sheetData></worksheet>'
+    assert len(head + tag) == B
+    p = put('lo.xlsx', xml)
+    with zipfile.ZipFile(p) as z:
+        lo = cons._sheet_extent(z, 'xl/worksheets/sheet1.xml')[1]
+    check('장부 크기 — 하나뿐인 줄의 칸이 다음 조각으로 넘어가도 그 줄(B5:C5)', lo == 'B5:C5', lo)
+
+    # ── 4. 못 옮긴 캡쳐의 옆 기록 — 합치기가 고쳐 적으면 cons_run(앱은 이 표시가 있을 때만 없는 주인 폴더를 다시 만들지 않는다).
+    #   되돌리면 예전 값(앞 판이 단 표시 포함)으로
+    trash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(trash)
+    X = R / 'staged'
+    A, T, T2, CAP = X / 'A', X / 'T', X / 'T2', X / 'cap'
+    mk(A / 'twitter' / 'alice' / 'media' / 'a.jpg', b'A1')
+    mk(CAP / '1_cap.html', b'<html>1')
+    side = CAP / '1_cap.html.dest.json'
+    orig = {'dest': str(A / 'twitter' / 'alice' / 'captures' / 'c.html'), 'url': 'https://x.invalid/1', 'bytes': 7}
+    side.write_text(json.dumps(orig))
+    d1, _p = go('run', [(A, 'A')], T, mode='move', platforms=['twitter'], staged_dirs=[str(CAP)])
+    r1 = json.loads(side.read_text())
+    check("11-4 옮기기가 고쳐 적은 옆 기록에 그 판의 표시(cons_run) · 자리는 모을 곳", d1['ok'] and r1.get('cons_run') == d1.get('runId')
+          and r1['dest'] == str(T / 'twitter' / 'alice' / 'captures' / 'c.html'), r1)
+    d2, _p = go('run', [(T, 'T')], T2, mode='move', platforms=['twitter'], staged_dirs=[str(CAP)])
+    r2 = json.loads(side.read_text())
+    check('11-4 다시 옮기면 새 판의 표시', d2['ok'] and r2.get('cons_run') == d2.get('runId') and r2['dest'].startswith(str(T2)), r2)
+    d3, _p = go('undo', [], T2)
+    r3 = json.loads(side.read_text())
+    check('11-4 뒤 판을 되돌리면 앞 판의 표시 · 자리로', d3['ok'] and r3 == r1, (r3, r1))
+    d4, _p = go('undo', [], T)
+    check('11-4 앞 판도 되돌리면 처음 옆 기록 그대로(표시 없음)', d4['ok'] and json.loads(side.read_text()) == orig, json.loads(side.read_text()))
+
+
 def regressions_ui(check, work: Path) -> None:
     """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
     import re
@@ -2881,6 +2973,7 @@ def main() -> int:
     regressions8(check, work)
     regressions9(check, work)
     regressions10(check, work)
+    regressions11(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

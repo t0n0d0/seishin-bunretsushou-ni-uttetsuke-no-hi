@@ -417,5 +417,44 @@ ev({ ev: 'done', cmd: 'undo', ok: true, runId: 'r22c', counts: { restored: 1 }, 
 confirm = realConfirm;
 check('22 되돌린 뒤 경로 되돌리기를 아니오 — 경로는 모을 곳 그대로 · 보류는 거둔다(사용자가 답함)', naikakukaiWatches[0].path === '/T'
       && RELEASED.some(r => r.runId === 'r22c'), [naikakukaiWatches[0].path, RELEASED]);
+// ── 23. 검토 11회차 — 되돌린 뒤의 보류는 consConf.last 를 몰라도 거둔다 · 멈춘 되돌리기는 거두지 않는다 · 저장 경로 기록이 있을 때만
+//   백엔드에 repathed 를 보낸다(백엔드는 그때만 모을 곳을 보류)
+reset();
+RELEASED.length = 0;
+naikakukaiWatches = [{ platform: 'twitter', target: 'zed', path: '/T' }];
+consConf.target = '/T';
+consConf.last = null;
+CONFIRMS.length = 0;
+ev({ ev: 'done', cmd: 'undo', ok: true, runId: 'r23', target: '/T', mode: 'copy', sources: ['/A'], platforms: ['twitter'], counts: { restored: 0, removed: 1 }, conflicts: [] });
+check('23 모르던 판(consConf.last 없음)을 되돌림 — 묻지 않고 그 판의 보류를 거둔다(감시가 영영 쉬지 않게)',
+      CONFIRMS.length === 0 && RELEASED.some(r => r.runId === 'r23') && consConf.last && consConf.last.runId === 'r23' && consConf.last.undone === true,
+      [CONFIRMS, RELEASED, consConf.last]);
+reset();
+RELEASED.length = 0;
+consConf.target = '/T';
+consConf.last = { runId: 'r23b', target: '/T', mode: 'move', at: 1, stopped: false, undone: false, sources: ['/A'], platforms: ['twitter'] };
+ev({ ev: 'done', cmd: 'undo', ok: false, runId: 'r23b', partial: true, stopped: true, target: '/T', mode: 'move', counts: { restored: 1 }, conflicts: [] });
+check('23 멈춘(partial) 되돌리기 — 보류를 거두지 않는다(받은 곳 · 모을 곳이 반쯤)', RELEASED.length === 0 && consConf.last.undone === false, RELEASED);
+consConf.last = null;
+ev({ ev: 'done', cmd: 'undo', ok: false, runId: 'r23c', partial: true, stopped: true, target: '/T', mode: 'move', counts: { restored: 1 }, conflicts: [] });
+ev({ ev: 'done', cmd: 'undo', ok: false, runId: 'r23d', needResume: true, counts: {}, why: 'x' });
+check('23 모르던 판의 멈춘 되돌리기 · 아무것도 되돌리지 않은 되돌리기(needResume)도 거두지 않는다', RELEASED.length === 0, RELEASED);
+// 되돌리기 요청 — 저장 경로 기록(repath)이 있는 판만 repathed
+var UNDO_REQ = [];
+backend = { consolidateUndo(j) { UNDO_REQ.push(JSON.parse(j)); }, consolidateHoldRelease(j) { RELEASED.push(JSON.parse(j)); }, consolidateHolds() {} };
+reset();
+consConf.target = '/T';
+_consRunning = false;
+consConf.last = { runId: 'r23e', target: '/T', mode: 'move', at: 1, stopped: false, undone: false, repath: { target: '/T', tabs: [], watches: [] } };
+consolidateUndoNow();
+_consRunning = false;
+consConf.last = { runId: 'r23f', target: '/T', mode: 'copy', at: 1, stopped: false, undone: false };
+consolidateUndoNow();
+_consRunning = false;
+consConf.last = null;
+consolidateUndoNow();
+_consRunning = false;
+check('23 되돌리기 요청 — 저장 경로를 바꿨던 판만 repathed(모르는 판 · 바꾸지 않은 판은 없음)', UNDO_REQ.length === 3 && UNDO_REQ[0].repathed === true
+      && UNDO_REQ[0].runId === 'r23e' && !UNDO_REQ[1].repathed && UNDO_REQ[1].runId === 'r23f' && !UNDO_REQ[2].repathed && !UNDO_REQ[2].runId, UNDO_REQ);
 backend = null;
 print('END');

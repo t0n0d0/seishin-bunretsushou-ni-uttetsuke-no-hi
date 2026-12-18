@@ -738,17 +738,56 @@ static void testConsHolds(const QString &base)
     check("배달 — 합치지 않은 플랫폼 · 모을 곳 · 다른 곳은 막지 않는다", !Common::consDeliveryHeld(h, A + "/pixiv/1_p/captures/p.html")
           && !Common::consDeliveryHeld(h, T + "/twitter/alice/captures/c.html") && !Common::consDeliveryHeld(h, R + "/B/twitter/z/captures/z.html"));
     QString owner;
-    const bool gone = Common::consCaptureOwnerMissing(R + "/A/twitter/bob/captures/likes/x.html", &owner);
-    check("배달 — 캡쳐의 주인(계정) 폴더가 없으면 다시 만들지 않는다 · 있으면 된다(captures 가 아직 없어도)",
-          gone && owner == R + "/A/twitter/bob" && !Common::consCaptureOwnerMissing(R + "/T/twitter/alice/captures/x.html"), owner);
-    // 되돌리기 — 그 판의 받은 곳 보류를 거두고 모을 곳을 보류
-    QJsonObject undo{{"cmd", "undo"}, {"runId", "r1"}, {"ok", true}, {"target", T}, {"platforms", QJsonArray{"twitter"}},
+    const bool gone = Common::consCaptureOwnerMissing(R + "/A/twitter/bob/captures/likes/x.html", h, false, &owner);
+    check("배달 — 옮긴 받은 곳(보류)의 캡쳐 주인(계정) 폴더가 없으면 다시 만들지 않는다 · 있으면 된다(captures 가 아직 없어도)",
+          gone && owner == R + "/A/twitter/bob" && !Common::consCaptureOwnerMissing(R + "/T/twitter/alice/captures/x.html", h, false)
+          && !Common::consCaptureOwnerMissing(R + "/T/twitter/alice/captures/x.html", h, true), owner);
+    // 검토 11회차 — 합치기와 상관없이 없던 주인 폴더(처음 받는 계정 · 디스크가 빠진 사이의 크롤 폴더)는 막지 않는다(예전처럼 만들어 배달)
+    QString owner2;
+    check("배달 — 합치기가 없으면(보류 없음 · 고쳐 적은 옆 기록 아님) 없는 주인 폴더도 막지 않는다(처음 받는 계정 · 크롤 폴더)",
+          !Common::consCaptureOwnerMissing(R + "/B/twitter/newbie/captures/likes/x.html", QJsonArray(), false, &owner2)
+          && owner2 == R + "/B/twitter/newbie"
+          && !Common::consCaptureOwnerMissing(R + "/B/crawl_20261219_120000/captures/page_001.html", QJsonArray(), false)
+          && !Common::consCaptureOwnerMissing(R + "/B/twitter/newbie/captures/x.html", h, false)       // 다른 받은 곳(보류 밖)
+          && !Common::consCaptureOwnerMissing(R + "/A/pixiv/2_q/captures/p.html", h, false), owner2);  // 합치지 않은 플랫폼
+    check("배달 — 합치기가 고쳐 적은 옆 기록(cons_run)이면 보류가 없어도 없는 주인 폴더를 만들지 않는다",
+          Common::consCaptureOwnerMissing(R + "/B/twitter/newbie/captures/x.html", QJsonArray(), true));
+    // 되돌리기(다 끝남) — 그 판의 보류를 모두 거둔다. 저장 경로를 바꿨던 판(repathed)만 모을 곳을 보류(화면이 답을 받은 뒤 거둔다)
+    QJsonObject undo{{"cmd", "undo"}, {"runId", "r1"}, {"ok", true}, {"target", T}, {"mode", "move"}, {"platforms", QJsonArray{"twitter"}},
                      {"counts", QJsonObject{{"restored", 3}}}};
-    const QJsonArray hu = Common::consHoldsAfterDone(h, undo, QString(), T);
-    check("보류 — 되돌리면 받은 곳은 풀고 모을 곳을 보류(배달은 막지 않음)", hu.size() == 1 && !Common::consHoldMatches(hu, "twitter", A)
-          && Common::consHoldMatches(hu, "twitter", T) && !Common::consDeliveryHeld(hu, T + "/twitter/alice/captures/c.html"));
+    const QJsonArray hu0 = Common::consHoldsAfterDone(h, undo, QString(), T);
+    check("보류 — 경로를 바꾸지 않은(모르는) 판을 되돌리면 보류가 하나도 남지 않는다(받은 곳 · 모을 곳 모두 받음)",
+          hu0.isEmpty() && !Common::consHoldMatches(hu0, "twitter", A) && !Common::consHoldMatches(hu0, "twitter", T));
+    QJsonObject copyUndo = undo;
+    copyUndo["runId"] = "r2";
+    copyUndo["mode"] = "copy";
+    copyUndo["counts"] = QJsonObject{{"removed", 1}};
+    check("보류 — 복사 판을 되돌려도 모을 곳을 보류하지 않는다", Common::consHoldsAfterDone(QJsonArray(), copyUndo, "copy", T).isEmpty());
+    QJsonObject undoRp = undo;
+    undoRp["repathed"] = true;
+    const QJsonArray hu = Common::consHoldsAfterDone(h, undoRp, QString(), T);
+    check("보류 — 저장 경로를 바꿨던 판(repathed)을 되돌리면 받은 곳은 풀고 모을 곳을 보류(배달은 새 폴더만 막음)", hu.size() == 1
+          && !Common::consHoldMatches(hu, "twitter", A) && Common::consHoldMatches(hu, "twitter", T)
+          && !Common::consDeliveryHeld(hu, T + "/twitter/alice/captures/c.html")
+          && Common::consCaptureOwnerMissing(T + "/twitter/gone/captures/c.html", hu, false)
+          && !Common::consCaptureOwnerMissing(T + "/twitter/alice/captures/c.html", hu, false));
     QJsonObject needResume{{"cmd", "undo"}, {"runId", "r1"}, {"ok", false}, {"needResume", true}, {"counts", QJsonObject()}};
     check("보류 — 아무것도 되돌리지 않은 되돌리기(needResume)는 그대로", Common::consHoldsAfterDone(h, needResume, QString(), T) == h);
+    // 검토 11회차 — 멈춘(partial · stopped) 되돌리기: 받은 곳(옮기기 보류)은 그대로 쉬고 모을 곳도 쉰다. 다시 멈춰도 둘. 다 끝나면 거둠
+    QJsonObject stopped{{"cmd", "undo"}, {"runId", "r1"}, {"ok", false}, {"partial", true}, {"stopped", true}, {"target", T}, {"mode", "move"},
+                        {"platforms", QJsonArray{"twitter"}}, {"counts", QJsonObject{{"restored", 1}}}};
+    const QJsonArray hp = Common::consHoldsAfterDone(h, stopped, QString(), T);
+    const QJsonArray hp2 = Common::consHoldsAfterDone(hp, stopped, QString(), T);
+    check("보류 — 멈춘 되돌리기는 받은 곳 보류를 그대로 두고 모을 곳 보류를 곁에(다시 멈춰도 둘)", hp.size() == 2
+          && Common::consHoldMatches(hp, "twitter", A, "twitter\ncarol") && Common::consHoldMatches(hp, "twitter", T)
+          && Common::consDeliveryHeld(hp, A + "/twitter/alice/captures/c.html") && hp2.size() == 2
+          && Common::consHoldMatches(hp2, "twitter", A) && Common::consHoldMatches(hp2, "twitter", T));
+    QJsonObject failed = stopped;
+    failed.remove("stopped");
+    failed.remove("partial");
+    failed["failed"] = true;
+    check("보류 — 도우미가 끝을 적지 못한 되돌리기(failed)도 받은 곳 보류를 둔다", Common::consHoldMatches(Common::consHoldsAfterDone(h, failed, QString(), T), "twitter", A));
+    check("보류 — 멈춘 뒤 마저 다 되돌리면 그 판의 보류를 모두 거둔다(경로를 바꾸지 않은 판)", Common::consHoldsAfterDone(hp2, undo, QString(), T).isEmpty());
     // 5. '새 트윗 확인' — 기억한 계정 폴더가 지금 트위터 저장 경로 안인가
     check("새 트윗 확인 — 지금 경로 안의 계정 폴더면 된다(링크 철자 · 끝 '/' 도)", Common::consTwitterDirCurrent(A + "/twitter/alice", A)
           && Common::consTwitterDirCurrent(A + "/twitter/alice", L + "/"));

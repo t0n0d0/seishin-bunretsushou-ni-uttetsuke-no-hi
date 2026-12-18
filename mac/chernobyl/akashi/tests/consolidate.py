@@ -400,6 +400,13 @@ def main() -> int:
             check('마지막 합치기 되돌리기 — 받은 곳 나무가 처음과 같다(이름 · 내용 · 시각) · 모을 곳엔 원래 것만',
                   meta4 == '되돌림' and snapshot(M) == m_before and tree(T2) == [dv + '20261108_1200_e (8).jpg'], (meta4, tree(T2), sorted(snapshot(M))))
             check('되돌린 뒤 같은 판은 다시 되돌리지 않음', p.eval("document.getElementById('cons-undo-btn').disabled") is True)
+            # 회귀 11-2 — 경로를 바꿨던 옮기기를 되돌림: 답(예)을 받은 뒤 그 판의 보류(모을 곳)가 남지 않는다 · dave 감시가 쉬지 않는다
+            p.eval('consolidateHoldsRefresh()')
+            time.sleep(0.8)
+            hs = p.eval('_consHoldState') or {}
+            rid5 = p.eval('consConf.last && consConf.last.runId')
+            check('회귀 11-2 경로를 바꿨던 판을 되돌리고 답한 뒤 — 그 판의 보류 · 쉬는 감시가 없다',
+                  rid5 and not hs.get('held') and not [h for h in hs.get('holds') or [] if h.get('runId') == rid5], (rid5, hs))
             # 회귀 3-2 · 3-4 — 멈춘(partial) 되돌리기: '되돌림' 으로 적지 않고(단추가 풀린 채) 이어서 하라고 알리며 저장 경로는 묻지 않는다
             p.eval("window._consMsgs=[]; clearLog('consolidate');"
                    "consConf.last = {runId:'20261212_000000_feed00', target:%s, mode:'move', at:Date.now(), stopped:false, undone:false,"
@@ -434,6 +441,7 @@ def main() -> int:
             time.sleep(0.3)
             check('회귀 5 마지막 합치기를 몰라도 되돌리기 · 이어 하기 단추가 풀림(모을 곳만 있으면)',
                   p.eval("document.getElementById('cons-undo-btn').disabled") is False and p.eval("document.getElementById('cons-resume-btn').disabled") is False)
+            p.eval("clearLog('consolidate'); consolidateHoldsRefresh();")
             p.eval('consolidateUndoNow()')
             meta6, _ = wait_idle(p)
             back = [x for x in tree(T) if not x.endswith('.hanishiki_consolidate.lock')]
@@ -441,6 +449,17 @@ def main() -> int:
                   meta6 == '되돌림' and back == t_orig and all(snapshot(R[x]) == before[x] for x in ('A', 'B', 'C'))
                   and p.eval('consConf.last && consConf.last.runId') == run1 and p.eval('consConf.last.undone') is True,
                   (meta6, sorted(set(back) ^ set(t_orig)), p.eval('consConf.last')))
+            # 회귀 11-2 — 모르던 판을 되돌려도 内閣会 감시(carol — 경로가 모을 곳 T)가 쉬지 않는다 · 보류가 남지 않는다 · '쉬게 했습니다' 를 적지 않는다
+            time.sleep(1.5)
+            p.eval('consolidateHoldsRefresh()')
+            time.sleep(0.8)
+            hs = p.eval('_consHoldState') or {}
+            hf = paths.data_dir(C.ISO / 'home') / 'consolidate_holds.json'
+            disk = json.loads(hf.read_text(encoding='utf-8')) if hf.exists() else []
+            check('회귀 11-2 runId 없이 되돌린 뒤 — 쉬는 감시 없음 · 그 판의 보류가 화면 · 디스크 모두에 없음 · 쉬게 했다고 적지 않음',
+                  not hs.get('held') and not [h for h in hs.get('holds') or [] if h.get('runId') == run1]
+                  and not [h for h in disk if h.get('runId') == run1] and '쉬게 했습니다' not in log_text(p),
+                  (hs, disk, log_text(p)[-300:]))
 
             # 7) 수집이 돌고 있으면 거절 — 진짜 수집 시작(계정 없음이라 곧 끝남) 바로 뒤에. 바쁨이 아니어도 받은 곳이 없어 아무것도 안 한다
             (C.ISO / 'tmp' / 'cons_run').mkdir(parents=True, exist_ok=True)

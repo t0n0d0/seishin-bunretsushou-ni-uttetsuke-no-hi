@@ -2643,6 +2643,7 @@ QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, 
     auto n = [&c](const char *k) { return c.value(QLatin1String(k)).toInt(); };
     QJsonArray roots;
     QString kind;
+    bool partial = false;
     if (cmd == QLatin1String("run") || cmd == QLatin1String("resume")) {
         const QString m = done.value(QStringLiteral("mode")).toString(mode);
         const bool did = done.value(QStringLiteral("did")).toBool() || n("placed") || n("trashed") || n("merged") || n("unions")
@@ -2653,15 +2654,27 @@ QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, 
     } else if (cmd == QLatin1String("undo")) {
         if (done.value(QStringLiteral("needResume")).toBool() || (!n("restored") && !n("removed") && !done.value(QStringLiteral("ok")).toBool()))
             return holds;
-        const QString t = done.value(QStringLiteral("target")).toString(target);
-        if (!t.isEmpty()) roots.append(t);
+        // ★ 검토 11회차 — 멈춘 · 다 하지 못한(partial · stopped · failed) 되돌리기는 받은 곳(옮기기 보류)도 모을 곳도 반쯤이다. 그 판의
+        //   옮기기 보류를 그대로 두고 모을 곳 보류를 곁에 단다(예전엔 옮기기 보류를 지워 内閣会가 반쯤 돌아온 받은 곳을 폴링했다).
+        //   다 끝난 되돌리기는 그 판의 보류를 모두 거두고, 그 판 뒤에 저장 경로를 모을 곳으로 바꿨을 때(repathed — 앱이 요청에 단 값)만
+        //   모을 곳을 보류한다 — 화면이 예전 경로로 되돌릴지 물은 뒤 거둔다. 바꾸지 않았으면(복사 · 옮기기 · 모르는 판) 되돌리기가
+        //   모을 곳을 그 판 전으로 돌려 놓았으니 보류하지 않는다(예전엔 늘 보류해 화면이 그 판을 모르면 영영 남았다)
+        partial = done.value(QStringLiteral("partial")).toBool() || done.value(QStringLiteral("stopped")).toBool()
+                  || done.value(QStringLiteral("failed")).toBool();
+        if (partial || done.value(QStringLiteral("repathed")).toBool()) {
+            const QString t = done.value(QStringLiteral("target")).toString(target);
+            if (!t.isEmpty()) roots.append(t);
+        }
         kind = QStringLiteral("undo");
     } else {
         return holds;
     }
     QJsonArray out;
-    for (const QJsonValue &v : holds)
-        if (v.toObject().value(QStringLiteral("runId")).toString() != rid) out.append(v);   // 같은 판의 앞 보류는 바꾼다
+    for (const QJsonValue &v : holds) {
+        const QJsonObject h = v.toObject();
+        if (h.value(QStringLiteral("runId")).toString() != rid) out.append(v);   // 같은 판의 앞 보류는 바꾼다
+        else if (partial && h.value(QStringLiteral("kind")).toString() == QLatin1String("move")) out.append(v);   // 멈춘 되돌리기 — 받은 곳은 그대로 쉰다
+    }
     if (roots.isEmpty()) return out;
     QJsonArray ids, plats;
     for (const QJsonValue &r : roots) ids.append(pathIdentity(consNormPath(r.toString())));
@@ -2696,7 +2709,8 @@ bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QSt
     return false;
 }
 
-bool consDeliveryHeld(const QJsonArray &holds, const QString &dest)
+// dest 가 보류(moveOnly 면 옮기기 보류만)의 뿌리 <플랫폼>/… 안인가 — 뿌리는 정체(dev:ino)로, 못 보면 글자로 견준다
+static bool consHoldsCover(const QJsonArray &holds, const QString &dest, bool moveOnly)
 {
     if (holds.isEmpty()) return false;
     const QString d = consNormPath(dest);
@@ -2711,7 +2725,7 @@ bool consDeliveryHeld(const QJsonArray &holds, const QString &dest)
     }
     for (const QJsonValue &v : holds) {
         const QJsonObject h = v.toObject();
-        if (h.value(QStringLiteral("kind")).toString() != QLatin1String("move")) continue;
+        if (moveOnly && h.value(QStringLiteral("kind")).toString() != QLatin1String("move")) continue;
         const QJsonArray plats = h.value(QStringLiteral("platforms")).toArray();
         const QJsonArray roots = h.value(QStringLiteral("roots")).toArray(), ids = h.value(QStringLiteral("ids")).toArray();
         for (int i = 0; i < roots.size(); ++i) {
@@ -2729,7 +2743,12 @@ bool consDeliveryHeld(const QJsonArray &holds, const QString &dest)
     return false;
 }
 
-bool consCaptureOwnerMissing(const QString &dest, QString *owner)
+bool consDeliveryHeld(const QJsonArray &holds, const QString &dest)
+{
+    return consHoldsCover(holds, dest, true);
+}
+
+bool consCaptureOwnerMissing(const QString &dest, const QJsonArray &holds, bool retargeted, QString *owner)
 {
     const QString d = QDir::cleanPath(dest);
     QString o;
@@ -2737,7 +2756,10 @@ bool consCaptureOwnerMissing(const QString &dest, QString *owner)
     if (at > 0) o = d.left(at);
     else o = QFileInfo(QFileInfo(d).absolutePath()).absolutePath();
     if (owner) *owner = o;
-    return !o.isEmpty() && !QFileInfo(o).isDir();
+    if (o.isEmpty() || QFileInfo(o).isDir()) return false;
+    // ★ 검토 11회차 — 합치기가 그 주인을 옮겼거나 쉬게 한 때만(보류의 뿌리 <플랫폼>/… 안 · 합치기가 고쳐 적은 옆 기록). 그 밖(처음 받는
+    //   계정 · 크롤 폴더가 디스크가 빠진 사이 만들어지지 못함)은 예전처럼 폴더를 만들어 배달한다(10회차는 모든 캡쳐를 막았다)
+    return retargeted || consHoldsCover(holds, d, false);
 }
 
 bool consTwitterDirCurrent(const QString &userDir, const QString &twitterPath)

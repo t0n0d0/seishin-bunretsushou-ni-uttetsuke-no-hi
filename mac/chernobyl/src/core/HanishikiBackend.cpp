@@ -8123,8 +8123,9 @@ bool HanishikiBackend::deliverStagedFile(const QString &staged, const QString &d
     };
     const QString dir = QFileInfo(dest).absolutePath();
     // ★ 합치기가 비운 자리에 계정 폴더를 다시 만들지 않는다(검토 10회차) — 옮기기를 마친 받은 곳(보류 중)이거나, 캡쳐의 주인 폴더
-    //   (…/<계정>/captures 의 <계정>)가 없으면 두고 알린다. 예전엔 mkpath 로 옮겨 간 계정 폴더를 다시 만들어 캡쳐를 놓았다(카드는
-    //   모을 곳에). 쉬지 않는다 — 저장 경로를 바꾸거나 다시 받으면 바로 옮긴다
+    //   (…/<계정>/captures 의 <계정>)가 없는데 합치기가 그 주인을 옮겼거나 쉬게 했으면(보류 · 고쳐 적은 옆 기록) 두고 알린다. 예전엔
+    //   mkpath 로 옮겨 간 계정 폴더를 다시 만들어 캡쳐를 놓았다(카드는 모을 곳에). 합치기와 상관없이 없던 폴더는 예전처럼 만든다
+    //   (검토 11회차). 쉬지 않는다 — 저장 경로를 바꾸거나 다시 받으면 바로 옮긴다
     {
         QJsonArray holds;
         {
@@ -8137,8 +8138,15 @@ bool HanishikiBackend::deliverStagedFile(const QString &staged, const QString &d
             *why = QStringLiteral("합치기로 옮긴 받은 곳입니다 — 저장 경로를 모을 곳으로 바꾸면 그쪽으로 옮깁니다 (%1)").arg(dir);
             return false;
         }
-        if (Common::consCaptureOwnerMissing(dest, &owner)) {
-            *why = QStringLiteral("계정 폴더가 없습니다(합치기로 옮겼거나 지움) — 다시 만들지 않고 임시 디스크에 둡니다 (%1)").arg(owner);
+        // 합치기가 고쳐 적은 옆 기록(cons_run)인가 — 그 주인이 없어졌으면 합치기 뒤의 일이다
+        bool retargeted = false;
+        {
+            QFile sf(stagedSidecarPath(staged));
+            if (sf.open(QIODevice::ReadOnly))
+                retargeted = !QJsonDocument::fromJson(sf.readAll()).object().value(QStringLiteral("cons_run")).toString().isEmpty();
+        }
+        if (Common::consCaptureOwnerMissing(dest, holds, retargeted, &owner)) {
+            *why = QStringLiteral("계정 폴더가 없습니다(합치기로 옮겼거나 되돌림) — 다시 만들지 않고 임시 디스크에 둡니다 (%1)").arg(owner);
             return false;
         }
     }
@@ -24142,11 +24150,13 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         req["staged_dirs"] = sd;
     }
     const QString reqMode = req["mode"].toString(), reqTarget = req["target"].toString();
+    // 되돌리기 — 화면이 그 판 뒤에 저장 경로를 모을 곳으로 바꾼 기록이 있다고 알렸나(그때만 되돌린 뒤 모을 곳을 보류 · 검토 11회차)
+    const bool reqRepathed = cmd == QLatin1String("undo") && req["repathed"].toBool();
     consHoldsLoad();
     const QByteArray init = QJsonDocument(req).toJson(QJsonDocument::Compact);
     // ★ 끝날 때까지 맥을 붙든다(정리하기와 같다) — 스레드가 끝나면 releaseAwake 가 다른 일이 남았는지 보고 놓는다
     if (m_window) m_window->holdAwake(false);
-    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, release, reqMode, reqTarget]() {
+    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, release, reqMode, reqTarget, reqRepathed]() {
         auto forward = [this](const QByteArray &line) {
             const QByteArray l = line.trimmed();
             if (l.isEmpty() || !l.startsWith('{') || Common::appQuitting()) return;
@@ -24232,7 +24242,9 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         // ★ 보류 · 캡쳐 · 트위터 기억 — 실행 표시를 내리기 '전에' 보류를 고친다(내린 뒤 첫 틱이 옛 받은 곳을 폴링하지 않게 · 검토 10회차)
         if (!doneLine.isEmpty()) {
             const QJsonObject d = QJsonDocument::fromJson(doneLine.trimmed()).object();
-            holdFrom(d, reqMode, reqTarget);
+            QJsonObject dh = d;
+            if (reqRepathed) dh["repathed"] = true;
+            holdFrom(dh, reqMode, reqTarget);
             const QString dc = d.value("cmd").toString();
             const bool none = d.value("empty").toBool()
                               || ((dc == QLatin1String("run") || dc == QLatin1String("resume")) && !d.value("did").toBool());
@@ -24396,7 +24408,14 @@ void HanishikiBackend::consolidateAfterDone(const QJsonObject &done, const QStri
     QJsonArray held;
     for (const QJsonValue &v : m_consUiWatches.isEmpty() ? m_naikakukaiWatches : m_consUiWatches)
         if (naikakukaiWatchHeld(v.toObject())) held.append(v);
-    if (!held.isEmpty())
+    // ★ 지금 남은 보류로만 센다 — 보류가 없으면 적지 않는다(검토 11회차: 보류하지 않는 되돌리기에도 '쉬게 했습니다' 를 적었다)
+    if (!held.isEmpty() && cmd == QLatin1String("undo"))
+        log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 되돌린 모을 곳 · 받은 곳을 받는 감시입니다. %2").arg(held.size())
+                .arg(done.value("partial").toBool() || done.value("stopped").toBool() || done.value("failed").toBool()
+                         ? QStringLiteral("되돌리기를 마칠 때까지(다시 누르면 이어서 되돌립니다) 받지 않습니다")
+                         : QStringLiteral("저장 경로를 예전으로 되돌릴지 답하거나 内閣会 목록에서 '다시 켜기' 를 누를 때까지 받지 않습니다")),
+            "warning", "consolidate");
+    else if (!held.isEmpty())
         log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 합치기로 옮긴 곳을 받는 감시입니다. '저장 경로 바꾸기' 를 누르거나 内閣会 목록에서 "
                     "'다시 켜기' 를 누를 때까지 받지 않습니다").arg(held.size()), "warning", "consolidate");
     QSet<QString> plats;

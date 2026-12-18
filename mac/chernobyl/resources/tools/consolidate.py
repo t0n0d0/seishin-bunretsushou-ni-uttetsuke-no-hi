@@ -1568,6 +1568,11 @@ def _sheet_extent(zf, name: str):
                     lo = _col_num(min(letters, key=_col_key))
                     hi = _col_num(max(letters, key=_col_key))
                     rows = [int(x) for x in _FAST_ROW_CELLS.findall(seg)]
+                    # ★ 조각이 줄 꼬리표 없이 칸으로 시작하면 — 앞 조각의 끝 줄(<row r="N"> 이 앞 조각 끝에 붙고 칸만 넘어옴)의 칸이다.
+                    #   그 줄 번호도 센다(검토 11회차: 1MB 경계가 마지막 줄의 꼬리표와 첫 칸 사이에 오면 그 줄을 빠뜨려 크기가 한 줄 짧았다)
+                    fr = seg.find(b'<row ')
+                    if cur_r and (fr < 0 or _FAST_CELL_COL.search(seg).start() < fr):
+                        rows.append(cur_r)
                     if rows:
                         lo_r = min(rows) if lo_r is None else min(lo_r, min(rows))
                         hi_r = max(hi_r, max(rows))
@@ -2827,9 +2832,11 @@ class Runner:
                 new = self.staged_dest(dest, roots, plats)
                 if not new or new == dest:
                     continue
-                seq = self.j.start('staged', src=side, dst=new, before=dest)
+                # ★ cons_run — 합치기가 고쳐 적었다는 표시(검토 11회차). 앱은 이 표시가 있는 캡쳐의 주인 폴더가 없으면 다시 만들지 않는다
+                #   (합치기와 상관없이 없던 폴더 — 처음 받는 계정 · 크롤 폴더 — 는 예전처럼 만든다). 되돌리면 예전 값(before_cons)으로
+                seq = self.j.start('staged', src=side, dst=new, before=dest, before_cons=rec.get('cons_run'))
                 try:
-                    _write_json_atomic(side, dict(rec, dest=new))
+                    _write_json_atomic(side, dict(rec, dest=new, cons_run=self.run_id))
                 except OSError as ex:
                     self.j.void(seq, why=str(ex.strerror or ex))
                     log('못 옮긴 캡쳐의 자리를 모을 곳으로 고치지 못했습니다 — %s (%s)' % (side, ex.strerror or ex), 'warning')
@@ -4006,7 +4013,12 @@ def cmd_undo(cfg: dict) -> dict:
                     #   없음) 모을 곳의 캡쳐는 그대로 둔다 — 카드가 받은 곳으로 돌아가도 캡쳐는 모을 곳의 그 계정 폴더에 있다(알린다)
                     rec = _side_rec(src)
                     if rec.get('dest') == dst and e.get('before'):
-                        _write_json_atomic(src, dict(rec, dest=e['before']))
+                        back = dict(rec, dest=e['before'])
+                        if e.get('before_cons'):
+                            back['cons_run'] = e['before_cons']
+                        else:
+                            back.pop('cons_run', None)
+                        _write_json_atomic(src, back)
                     elif not os.path.lexists(src) and os.path.lexists(dst):
                         log('못 옮겼던 캡쳐가 합친 뒤 모을 곳에 배달되어 그대로 둡니다 — %s' % dst, 'warning')
                     done_seq(seq)
