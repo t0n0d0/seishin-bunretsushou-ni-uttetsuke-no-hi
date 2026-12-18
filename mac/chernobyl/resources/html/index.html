@@ -7635,13 +7635,17 @@
             ['niconico-path', 'ニコニコ 탭'], ['discord-path', 'Discord 탭'], ['instagram-path', 'Instagram 탭'], ['pixiv-path', 'Pixiv 탭'],
             ['fanbox-path', 'Fanbox 탭'], ['tumblr-path', 'Tumblr 탭'], ['spinspin-path', 'SpinSpin 탭'], ['asked-path', 'Asked 탭'],
             ['naikakukai-path', '内閣会 기본 경로']];
-        function _consBlank() { return { sources: [], target: '', platforms: CONS_PLATFORMS.map(p => p[0]), mode: 'copy', last: null }; }
+        // pending — 아무것도 두기 전에 멈춘 새 판(일지가 있어 이어 하기로 마저 할 수 있다). last 는 그대로 앞의 마지막 합치기(검토 9회차)
+        function _consBlank() { return { sources: [], target: '', platforms: CONS_PLATFORMS.map(p => p[0]), mode: 'copy', last: null, pending: null }; }
         let consConf = _consBlank();
         let _consRunning = false, _consCmd = '', _consPlan = null, _consPlanKey = '';
         // 잼 요청 번호 — 답이 부른 차례로 오지 않는다(스레드마다 따로). 불러오기의 답은 그 번호로만 가린다(검토 6회차)
         let _consReqSeq = 0, _consAddReq = 0, _consInfoReq = 0;
         let _consProg = null;          // {t0, b0} — 남은 시간(ETA)을 재는 기준
         let _consPrevLast;             // 'start' 를 받기 전의 마지막 합치기 — 한 일이 없는 판(empty)이면 되돌린다
+        let _consPrevPending;          // 그때의 pending — 같이 되돌린다
+        // 판 기록의 사본(앞 판으로 돌아갈 자리 fallback 은 한 겹만 — 설정에 사슬이 쌓이지 않게)
+        function _consStrip(r) { if (!r || typeof r !== 'object') return null; const o = Object.assign({}, r); delete o.fallback; return o; }
         const CONS_NO_PLAT = '플랫폼을 하나 이상 고르십시오';   // 체크를 모두 끄면 '모든 플랫폼' 이 아니라 '없음'(검토 2026-12-11)
         const _consInfo = {};          // 경로 → {present, exists, free}(백엔드가 잰 것)
         let _consTargets = [];         // 모을 곳 후보(많이 쓰는 탭 저장 경로부터)
@@ -7725,6 +7729,7 @@
             if (!Array.isArray(consConf.platforms)) consConf.platforms = CONS_PLATFORMS.map(p => p[0]);
             consConf.mode = consConf.mode === 'move' ? 'move' : 'copy';
             if (!consConf.last || typeof consConf.last !== 'object') consConf.last = null;
+            if (!consConf.pending || typeof consConf.pending !== 'object' || !consConf.pending.runId) consConf.pending = null;
             _consRender();
         };
         // 미리 보기 · 합치기에 넘길 것 — 모을 곳과 같은 받은 곳은 뺀다(겹침으로 막히지 않게. 그 자리의 것은 이미 모을 곳에 있다)
@@ -7758,7 +7763,9 @@
             const last = consConf.last;
             // 마지막 합치기를 모르면(설정이 없음 · 옛 판) 도우미에게 맡긴다 — runId 없이 보내면 가장 새 '끝나지 않은' · '되돌리지 않은' 기록을 고른다
             const unknown = !(last && last.runId) && !!_consNorm(consConf.target);
-            set('cons-resume-btn', _consRunning || !(unknown || (last && last.runId && last.stopped && !last.undone)));
+            const pend = consConf.pending;
+            set('cons-resume-btn', _consRunning || !(unknown || (last && last.runId && last.stopped && !last.undone)
+                || (pend && pend.runId && pend.stopped && !pend.undone)));
             set('cons-undo-btn', _consRunning || !(unknown || (last && last.runId && !last.undone)));
         }
         function _consRender() {
@@ -7982,15 +7989,17 @@
         }
         // ★ 이어 하기 · 되돌리기 — 마지막 합치기의 runId 를 알면 그 판을, 모르면 runId 없이(도우미가 모을 곳의 가장 새 '끝나지 않은' ·
         //   '되돌리지 않은' 기록을 고른다). 플랫폼 칸은 보내지 않는다(기록이 정한다)
-        function _consLastReq() {
-            const last = consConf.last;
+        function _consLastReq(forResume) {
+            // ★ 이어 하기는 아무것도 두기 전에 멈춘 새 판(pending)이 있으면 그 판을 — 되돌리기는 늘 마지막 합치기(검토 9회차)
+            const p = consConf.pending;
+            const last = forResume && p && p.runId && p.stopped && !p.undone ? p : consConf.last;
             const known = !!(last && last.runId);
             const req = { target: _consNorm((known && last.target) || consConf.target), sources: [] };
             if (known) req.runId = last.runId;
             return [req, known ? last : null];
         }
         function consolidateResumeNow() {
-            const [req] = _consLastReq();
+            const [req] = _consLastReq(true);
             if (!req.target) return;
             _consStart('resume', req);
         }
@@ -8008,12 +8017,23 @@
         //   예전엔 체크된 플랫폼 탭을 모두(받은 곳이 아니던 탭까지) 바꿔, 그 탭이 빈 자리에서 처음부터 다시 받았다(검토 2026-12-11)
         // 정리하기의 받은 곳(계정마다 · 따로 추가한 규칙의 source)이 이 판의 받은 곳 안의 합친 플랫폼 폴더면 → 모을 곳의 같은 자리
         //   (<모을 곳>/<플랫폼>/<나머지> — 옛 이름 x · bsky 는 도우미처럼 지금 이름으로). 아니면 ''
+        // ★ 받은 곳은 글자만이 아니라 정체(백엔드가 잰 id — 같은 폴더의 다른 이름 aliases · 링크)로도 찾는다: v 의 위 폴더 가운데 받은 곳과
+        //   같은 곳(_consSame)을 찾아, v 를 실제로 앞에 둔 그 이름으로 나머지를 뗀다. 예전엔 글자 앞부분만 보아, 탭 경로가 ~/downloads 이고
+        //   정리하기 받은 곳이 폴더 창으로 고른 ~/Downloads(홈 폴더를 풀어 쓴 전체 경로)/… 이면 탭만 바뀌고 정리하기는 비운 폴더를 계속 읽었다(검토 9회차)
+        function _consUnder(x, r) {
+            if (!r || r === x) return '';
+            if (_consInsideStr(r, x)) return r;
+            for (let p = x.slice(0, x.lastIndexOf('/')); p.length > 1; p = p.slice(0, p.lastIndexOf('/'))) {
+                if (_consSame(p, r)) return p;
+            }
+            return '';
+        }
         function _consMovedTo(v, last, home) {
             const x = _consKeyOf(_consExpand(v, home)), t = _consKeyOf(last.target);
             if (!x || !t) return '';
             for (const s of last.sources) {
-                const r = _consKeyOf(_consExpand(s, home));
-                if (!r || r === x || !_consInsideStr(r, x)) continue;
+                const r = _consUnder(x, _consKeyOf(_consExpand(s, home)));
+                if (!r) continue;
                 const rest = x.slice(r === '/' ? 1 : r.length + 1).split('/');
                 if (CONS_PLAT_DIRS.indexOf(rest[0]) < 0) continue;   // 수집기가 쓰는 이름 그대로만(검토 4회차 규칙)
                 const pl = rest[0] === 'x' ? 'twitter' : rest[0] === 'bsky' ? 'bluesky' : rest[0];
@@ -8251,8 +8271,11 @@
                 // ★ 도우미가 기록을 만들었다 — 'done' 이 오지 않아도(앱이 끝남 · 멈춤이 늦어 내림 · 도우미가 죽음) 이 판을 '멈춘 마지막
                 //   합치기' 로 바로 적어 둔다. 끝나면 done 이 stopped 를 고친다(한 일이 없는 판이면 앞의 것으로 되돌린다)
                 if (ev.runId && (_consCmd === 'run' || _consCmd === 'resume')) {
-                    const prev = consConf.last;
-                    _consPrevLast = prev ? Object.assign({}, prev) : null;
+                    const cur = consConf.last;
+                    const pend = consConf.pending && consConf.pending.runId === ev.runId ? consConf.pending : null;
+                    const prev = pend || cur;
+                    _consPrevLast = cur ? Object.assign({}, cur) : null;
+                    _consPrevPending = consConf.pending ? Object.assign({}, consConf.pending) : null;
                     const keep = _consCmd === 'resume' && prev && prev.runId === ev.runId;
                     if (ev.home) _consHome = ev.home;
                     // ★ 이 판의 받은 곳 · 플랫폼 · 홈도 적는다 — '저장 경로 바꾸기' 가 이 판의 받은 곳을 쓰던 탭만 고친다(검토 2026-12-11)
@@ -8266,13 +8289,19 @@
                         skipped: Array.isArray(ev.skipped) ? ev.skipped.slice() : [] };
                     // ★ 같은 판을 이어 하면 그 판에 적어 둔 저장 경로 기록(repath)도 그대로 — 되돌릴 때 예전 경로로 돌릴 수 있게(검토 7회차)
                     if (keep && prev.repath) consConf.last.repath = prev.repath;
+                    // ★ 앞의 마지막 합치기를 함께 적어 둔다(fallback) — 이 판이 아무것도 두지 않고 멈추면(또는 'done' 을 받지 못하고 앱이 끝난 뒤
+                    //   이어 하기가 한 일 없이 끝나면) 그 판(저장 경로 기록 포함)으로 돌아간다. 예전엔 멈춘 빈 판이 마지막 합치기를 갈아 치워 앞 판을
+                    //   되돌릴 수도, 저장 경로를 예전으로 돌릴 수도 없었다(검토 9회차)
+                    const fb = keep ? (pend ? _consStrip(cur) : prev.fallback) : _consStrip(cur);
+                    if (fb) consConf.last.fallback = fb;
+                    consConf.pending = null;   // 새 판은 앞의 멈춘 빈 판을 대신한다(새 판이 다시 살핀다) · 이어 하는 판은 last 로
                     consolidateSave();
                     _consButtons();
                 }
             } else if (ev.ev === 'plan') {
                 if (ev.home) _consHome = ev.home;
                 if (_consCmd === 'plan') { _consPlan = ev; _consRenderPlan(); }
-                else if (!ev.ok) appendLog('시작하지 못했습니다 — ' + _orgEsc(ev.why || ''), 'error', 'consolidate');
+                else if (!ev.ok && !ev.stopped) appendLog('시작하지 못했습니다 — ' + _orgEsc(ev.why || ''), 'error', 'consolidate');
             } else if (ev.ev === 'progress') {
                 if (ev.phase === 'plan') { meta.textContent = '살피는 중 — ' + (ev.files_done || 0) + '개'; return; }
                 const tot = ev.bytes_total || 0, done = ev.bytes_done || 0;
@@ -8296,9 +8325,10 @@
                 const cmd = _consCmd, c = ev.counts || {};
                 _consSetRunning(false);
                 if (cmd === 'plan') {
-                    meta.textContent = ev.ok ? '미리 봄' : '막힘';
+                    meta.textContent = ev.ok ? '미리 봄' : ev.planStop ? '미리 보기 멈춤' : '막힘';
                     if (!_consPlan) _consRenderPlan('하지 못했습니다 — ' + (ev.why || ''));
                     if (ev.ok) appendLog('미리 보기 — 새로 ' + (c.new || 0) + ' · 같음 ' + (c.same || 0) + ' · 이름 겹침 ' + (c.conflict || 0) + ' · 장부 ' + (c.xlsx || 0), 'info', 'consolidate');
+                    else if (ev.planStop) appendLog('미리 보기를 멈췄습니다', 'warning', 'consolidate');
                     else appendLog('미리 보기에서 막혔습니다 — ' + _orgEsc(ev.why || ''), 'error', 'consolidate');
                     _consButtons();
                     return;
@@ -8322,32 +8352,63 @@
                     else if (partial) appendLog('되돌리기를 다 하지 못했습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : '') + ')', 'warning', 'consolidate');
                     else appendLog('되돌리기 — ' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : ''), ev.ok ? 'success' : 'warning', 'consolidate');
                     if (undoneLast && undoneLast.repath) _consRepathRestore(undoneLast, c.conflicts || 0);
+                } else if (ev.planStop) {
+                    // ★ 미리 살피는 중의 멈춤 — 한 일이 없다. 미리 본 숫자 · 100% 막대 · '끝(문제 있음)' 을 보이지 않는다. 마지막 합치기 ·
+                    //   이어 할 판(pending)도 그대로('start' 전이다 — 검토 9회차)
+                    document.getElementById('cons-eta').textContent = '';
+                    meta.textContent = '미리 살피다 멈춤';
+                    _consPrevLast = undefined;
+                    _consPrevPending = undefined;
+                    appendLog('미리 살피는 중에 멈췄습니다 — 아무것도 옮기거나 복사하지 않았습니다' + (ev.runId ? '(이어 하기로 마저 할 수 있습니다)' : ''), 'warning', 'consolidate');
+                    _consPlan = null;
+                    _consRenderPlan('미리 살피다 멈췄습니다 — 다시 미리 보기를 누르십시오.');
                 } else {
                     _consKv(c);
-                    document.getElementById('cons-progress-fill').style.width = ev.stopped ? document.getElementById('cons-progress-fill').style.width : '100%';
+                    document.getElementById('cons-progress-fill').style.width = ev.stopped || ev.finished ? document.getElementById('cons-progress-fill').style.width : '100%';
                     document.getElementById('cons-eta').textContent = '';
-                    meta.textContent = ev.stopped ? '멈춤' : ev.failed ? '실패' : ev.ok ? '끝' : '끝(문제 있음)';
+                    meta.textContent = ev.finished ? (ev.undone ? '되돌린 판' : '끝나 있던 판') : ev.stopped ? '멈춤' : ev.failed ? '실패' : ev.ok ? '끝' : '끝(문제 있음)';
                     if (ev.empty) {
                         // 한 일이 없는 판 — 도우미가 기록을 지웠다. 'start' 에서 적어 둔 것을 거두고 앞의 마지막 합치기를 그대로 둔다
                         if (_consPrevLast !== undefined) consConf.last = _consPrevLast;
+                        if (_consPrevPending !== undefined) consConf.pending = _consPrevPending;
                     } else if (ev.runId) {
-                        const prev = consConf.last && consConf.last.runId === ev.runId ? consConf.last : null;
+                        const fromPend = consConf.pending && consConf.pending.runId === ev.runId ? consConf.pending : null;
+                        const prev = consConf.last && consConf.last.runId === ev.runId ? consConf.last : fromPend;
                         // 모을 곳에 무엇을 두었나(놓음 · 장부 · 숨은 장부 · 옮기기의 휴지통) — 이어 하기는 앞 부분의 것도
                         //   ★ 도우미가 일지 전체로 잰 did 를 먼저 — 'done' 전에 끊긴 판을 이어 하면 이번 숫자는 0(앞 판이 다 놓음)이라
                         //     저장 경로 바꾸기가 숨고 막혔다(검토 6회차)
-                        const did = ev.did === true || !!(c.placed || c.merged || c.unions || c.trashed) || !!(prev && prev.did);
-                        consConf.last = { runId: ev.runId, target: prev ? prev.target : _consNorm(consConf.target),
-                            mode: prev ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode), at: Date.now(), stopped: !!ev.stopped, undone: false,
+                        //   ★ 끝나 있던 판(finished — 마지막 'done' 을 받지 못했다)은 도우미가 일지로 잰 것만(검토 9회차)
+                        const did = ev.finished ? ev.did === true : ev.did === true || !!(c.placed || c.merged || c.unions || c.trashed) || !!(prev && prev.did);
+                        const rec = { runId: ev.runId, target: prev ? prev.target : _consNorm(consConf.target),
+                            mode: prev ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode), at: Date.now(), stopped: !!ev.stopped && !ev.finished,
+                            undone: !!(ev.finished && ev.undone),
                             sources: Array.isArray(ev.sources) ? ev.sources.slice() : (prev && prev.sources) || null,
                             platforms: Array.isArray(ev.platforms) ? ev.platforms.slice() : (prev && prev.platforms) || null,
                             home: ev.home || (prev && prev.home) || '', did: did,
                             skipped: Array.isArray(ev.skipped) ? ev.skipped.slice() : (prev && prev.skipped) || [] };
-                        if (prev && prev.repath) consConf.last.repath = prev.repath;   // 같은 판 — 저장 경로 기록을 잃지 않는다(검토 7회차)
+                        if (prev && prev.repath) rec.repath = prev.repath;   // 같은 판 — 저장 경로 기록을 잃지 않는다(검토 7회차)
+                        const fb = prev && prev.fallback;
+                        if (!did && fb && (ev.stopped || ev.finished || cmd === 'resume')) {
+                            // ★ 아무것도 두지 않은 판 — 앞의 마지막 합치기(저장 경로 기록 포함)를 그대로 둔다. 멈춘 판은 일지가 있으니 이어 하기로
+                            //   마저 할 수 있게 따로(pending) 적는다(검토 9회차)
+                            consConf.last = fb;
+                            consConf.pending = ev.stopped && !ev.finished ? rec : null;
+                        } else {
+                            if (fb && !did) rec.fallback = fb;
+                            consConf.last = rec;
+                            if (fromPend) consConf.pending = null;
+                        }
                         if (Array.isArray(ev.skipped) && ev.skipped.length)
                             appendLog('살피지 못한 받은 곳(빠진 디스크 · 읽을 수 없음)은 합치지 않았고 저장 경로 바꾸기에서도 뺍니다 — ' + _orgEsc(ev.skipped.join(' · ')), 'warning', 'consolidate');
                     }   // runId 없는 끝(내림 · 실패) — 'start' 가 적은 '멈춤' 을 그대로 둔다(이어 하기로 마저)
                     _consPrevLast = undefined;
-                    if (ev.stopped) appendLog('합치기를 멈췄습니다 — <b>이어 하기</b> 로 마저 끝낼 수 있습니다' + (ev.why ? ' (' + _orgEsc(ev.why) + ')' : ''), 'warning', 'consolidate');
+                    _consPrevPending = undefined;
+                    if (ev.finished) {
+                        // ★ 이어 할 것이 없던 판 — 도우미가 알려 준 진짜 상태로 맞췄다(이어 하기는 꺼진다 · 둔 것이 있으면 저장 경로 바꾸기가 보인다)
+                        appendLog(_orgEsc(ev.why || '이 합치기는 이미 끝나 있었습니다'), 'info', 'consolidate');
+                        const L = consConf.last;
+                        document.getElementById('cons-after').hidden = !(L && L.runId === ev.runId && L.did && !L.undone);
+                    } else if (ev.stopped) appendLog('합치기를 멈췄습니다 — <b>이어 하기</b> 로 마저 끝낼 수 있습니다' + (ev.why ? ' (' + _orgEsc(ev.why) + ')' : ''), 'warning', 'consolidate');
                     else if (ev.failed || (!ev.ok && !c.placed)) appendLog('합치지 못했습니다 — ' + _orgEsc(ev.why || '위 로그를 보십시오'), 'error', 'consolidate');
                     else {
                         appendLog('합치기 끝 — 새로 ' + (c.placed || 0) + '개 · 같아서 건너뜀 ' + (c.same || 0) + '개 · 이름 겹침 ' + (c.conflict || 0) + '개 · 장부 ' + (c.merged || 0) + '개(' + (c.merged_rows || 0) + '줄)'

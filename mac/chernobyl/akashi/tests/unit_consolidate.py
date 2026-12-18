@@ -2086,6 +2086,256 @@ def regressions8(check, work: Path) -> None:
     shutil.rmtree(X, ignore_errors=True)
 
 
+def _t_xattrs(path) -> dict:
+    """시험의 확장 속성 읽기 — 고칠 대상(organize.xattrs)과 따로(ctypes · 시스템의 출처 · 격리 표시는 뺀다)."""
+    import ctypes
+    c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    c.listxattr.restype = c.getxattr.restype = ctypes.c_ssize_t
+    c.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    c.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    p = os.fsencode(str(path))
+    n = c.listxattr(p, None, 0, 1)
+    if n <= 0:
+        return {}
+    buf = ctypes.create_string_buffer(n)
+    n = c.listxattr(p, buf, n, 1)
+    out = {}
+    for raw in buf.raw[:n].split(b'\0'):
+        name = raw.decode()
+        if not raw or name in ('com.apple.provenance', 'com.apple.quarantine'):
+            continue
+        sz = c.getxattr(p, raw, None, 0, 0, 1)
+        vb = ctypes.create_string_buffer(max(sz, 1))
+        got = c.getxattr(p, raw, vb, sz, 0, 1)
+        out[name] = vb.raw[:got]
+    return out
+
+
+def _t_setx(path, name: str, value: bytes) -> None:
+    import ctypes
+    c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    c.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    if c.setxattr(os.fsencode(str(path)), name.encode(), value, len(value), 0, 1) != 0:
+        raise OSError(ctypes.get_errno(), 'setxattr', str(path))
+
+
+def regressions9(check, work: Path) -> None:
+    """검토 9회차(2026-12-18) — 1 다른 디스크의 복사 · 옮기기가 확장 속성(파인더 설명 · 글 주소 · EXIF 표시 · 폴더의 프로필 주소)을
+    잃었다(옮기기는 받은 곳까지 휴지통 · rmdir) · 2 흘려 쓰기가 차트 시트 · 줄 높이 · 숨김을 버렸다 · 3 32,767자를 넘는 칸이 말없이
+    잘렸다 · 6 미리 살피는 중의 멈춤이 판 숫자처럼 · 7 끝난 판을 이어 하기 하면 그 판의 진짜 상태를 알려 준다."""
+    R = work / 'regr9'
+    shutil.rmtree(R, ignore_errors=True)
+    trash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(trash)
+    xa, sx = _t_xattrs, _t_setx
+
+    def exdev(_s, _d):
+        raise OSError(errno.EXDEV, 'cross-device')
+
+    # ── 1. 확장 속성 — 다른 디스크(EXDEV · clonefile 도 안 됨)로 옮기기
+    X = R / 'xattr'
+    A, T = X / 'A', X / 'T'
+    WF = b'bplist00\xa1\x01_\x10\x1ehttps://bsky.app/p/rv9\x08\n\x00\x00\x00\x00\x00\x00\x01\x01'
+    p_new = mk(A / 'bluesky' / 'bob' / 'rv9_p.jpg', b'P-RV9')
+    for n, v in (('com.apple.metadata:kMDItemWhereFroms', WF), ('com.hanishiki.exif', b'1'),
+                 ('com.apple.metadata:kMDItemFinderComment', b'https://bsky.app/profile/bob/post/rv9')):
+        sx(str(p_new), n, v)
+    sx(str(mk(A / 'bluesky' / 'bob' / 'same.jpg', b'SAME')), 'com.hanishiki.exif', b'1')
+    mk(T / 'bluesky' / 'bob' / 'same.jpg', b'SAME')                       # 같은 바이트 · 표시 없음 → 달아 주고 받은 곳은 휴지통으로
+    sx(str(mk(A / 'bluesky' / 'bob' / 'diff.jpg', b'DIFF')), 'com.hanishiki.exif', b'1')
+    sx(str(mk(T / 'bluesky' / 'bob' / 'diff.jpg', b'DIFF')), 'com.hanishiki.exif', b'2')   # 값이 다르다 → 받은 곳에 둔다
+    sx(str(A / 'bluesky' / 'bob'), 'com.hanishiki.profile_url', b'https://p/bob')
+    mk(A / 'bluesky' / 'carol' / 'c.jpg', b'C')
+    sx(str(A / 'bluesky' / 'carol'), 'com.hanishiki.profile_url', b'https://p/carol')
+    mk(A / 'bluesky' / 'dave' / 'd.jpg', b'D')
+    sx(str(A / 'bluesky' / 'dave'), 'com.hanishiki.profile_url', b'https://p/dave-A')
+    (T / 'bluesky' / 'dave').mkdir(parents=True)
+    sx(str(T / 'bluesky' / 'dave'), 'com.hanishiki.profile_url', b'https://p/dave-T')
+    want_new = xa(str(p_new))
+    real_mr, real_lib = cons._move_rename, org._lib
+    cons._move_rename, org._lib = exdev, (lambda: None)   # 다른 디스크처럼 — 이름 바꾸기 · clonefile 모두 안 됨
+    try:
+        d, _p = go('run', [(A, 'A')], T, mode='move')
+    finally:
+        cons._move_rename, org._lib = real_mr, real_lib
+    tb = T / 'bluesky'
+    check('9-1 다른 디스크 옮기기 — 복사 길(clonefile 없이)로', d['counts']['copied'] >= 3 and d['counts']['renamed'] == 0, d['counts'])
+    check('9-1 사본에 파인더 설명 · 글 주소(WhereFroms) · EXIF 표시가 그대로 · 받은 곳 것은 휴지통으로(확장 속성과 함께)',
+          len(want_new) == 3 and xa(str(tb / 'bob' / 'rv9_p.jpg')) == want_new and not p_new.exists()
+          and xa(str(trash / 'rv9_p.jpg')) == want_new, (xa(str(tb / 'bob' / 'rv9_p.jpg')), want_new))
+    check('9-1 같은 바이트 — 모을 곳 것에 없는 표시를 달고 받은 곳 것은 휴지통으로', xa(str(tb / 'bob' / 'same.jpg')) == {'com.hanishiki.exif': b'1'}
+          and not (A / 'bluesky' / 'bob' / 'same.jpg').exists(), xa(str(tb / 'bob' / 'same.jpg')))
+    check('9-1 같은 바이트 · 확장 속성 값이 다름 — 덮지 않고 받은 곳 것을 그대로 둔다', (A / 'bluesky' / 'bob' / 'diff.jpg').exists()
+          and xa(str(tb / 'bob' / 'diff.jpg')) == {'com.hanishiki.exif': b'2'} and d['counts']['kept_source'] >= 1, d['counts'])
+    check('9-1 폴더의 확장 속성(프로필 주소)을 모을 곳 폴더로 — 있는 다른 값은 덮지 않는다',
+          xa(str(tb / 'bob')).get('com.hanishiki.profile_url') == b'https://p/bob' and xa(str(tb / 'carol')).get('com.hanishiki.profile_url') == b'https://p/carol'
+          and xa(str(tb / 'dave')).get('com.hanishiki.profile_url') == b'https://p/dave-T', (xa(str(tb / 'bob')), xa(str(tb / 'carol')), xa(str(tb / 'dave'))))
+    check('9-1 비운 폴더 — 모을 곳 폴더에 같은 값이 있으면 지우고(carol), 없거나 다르면 남긴다(dave)',
+          not (A / 'bluesky' / 'carol').exists() and (A / 'bluesky' / 'dave').is_dir() and not os.listdir(A / 'bluesky' / 'dave')
+          and xa(str(A / 'bluesky' / 'dave')).get('com.hanishiki.profile_url') == b'https://p/dave-A',
+          sorted(os.listdir(A / 'bluesky')) if (A / 'bluesky').is_dir() else '받은 곳의 bluesky 폴더가 통째로 지워짐')
+    d, _p = go('undo', [], T)
+    check('9-1 되돌리기 — 지운 폴더를 확장 속성과 함께 되살린다 · 파일은 확장 속성 그대로 제자리',
+          d['ok'] and xa(str(A / 'bluesky' / 'carol')).get('com.hanishiki.profile_url') == b'https://p/carol'
+          and xa(str(p_new)) == want_new and (A / 'bluesky' / 'carol' / 'c.jpg').exists(), (d, xa(str(A / 'bluesky' / 'carol'))))
+    check('9-1 되돌리기 — 이 판이 모을 곳에 단 확장 속성은 뗀다(있던 값은 그대로)', xa(str(tb / 'bob' / 'same.jpg')) == {}
+          and 'com.hanishiki.profile_url' not in xa(str(tb / 'bob')) and not (tb / 'carol').exists()
+          and xa(str(tb / 'dave')).get('com.hanishiki.profile_url') == b'https://p/dave-T', (xa(str(tb / 'bob' / 'same.jpg')), xa(str(tb / 'bob'))))
+    # copyfile(3) 이 없는 곳 — 확장 속성을 하나씩 옮긴다
+    q = mk(R / 'cf' / 'q.jpg', b'Q')
+    sx(str(q), 'com.hanishiki.exif', b'1')
+    real_sys = getattr(org, '_sys', None)
+    sysc = real_sys() if real_sys else None
+
+    class NoCopyfile:
+        def __getattr__(self, n):
+            return getattr(sysc, n)
+
+        @staticmethod
+        def copyfile(*_a):
+            return -1
+    org._sys, org._lib = (lambda: NoCopyfile()), (lambda: None)
+    try:
+        how = org.clone_or_copy(str(q), str(R / 'cf' / 'q2.jpg'))
+    finally:
+        org._lib = real_lib
+        if real_sys:
+            org._sys = real_sys
+        else:
+            del org._sys
+    check('9-1 copyfile 이 안 되면 확장 속성을 하나씩 옮긴다', how == 'copy' and xa(str(R / 'cf' / 'q2.jpg')) == {'com.hanishiki.exif': b'1'},
+          xa(str(R / 'cf' / 'q2.jpg')))
+
+    # ── 6. 미리 살피는 중의 멈춤 — 판 숫자 없이 planStop
+    X = R / 'planstop'
+    for i in range(30):
+        mk(X / 'A' / 'tumblr' / ('b%02d' % i) / 'p.jpg', b'P%d' % i)
+    mk(X / 'T' / 'tumblr' / 'b00' / 'p.jpg', b'P0')
+    real_walk = cons.Plan.walk
+
+    def walk_stop(self, src, plat, top):
+        org.STOP.set()
+        return real_walk(self, src, plat, top)
+    cons.Plan.walk = walk_stop
+    try:
+        d, plan = go('run', [(X / 'A', 'A')], X / 'T')
+        d2, plan2 = go('plan', [(X / 'A', 'A')], X / 'T')
+    finally:
+        cons.Plan.walk = real_walk
+        org.STOP.clear()
+    check('9-6 미리 살피다 멈춤 — planStop · 판 숫자 없음(미리 본 수를 보내지 않음) · runId 없음 · 한 일 없음',
+          not d['ok'] and d.get('planStop') and d.get('stopped') and d['counts'] == {} and not d.get('runId') and plan['stopped']
+          and not cons.journals(str(X / 'T')) and files(X / 'T') == ['tumblr/b00/p.jpg'], (d, files(X / 'T')))
+    check('9-6 미리 보기의 멈춤도 planStop', d2.get('planStop') and d2['counts'] == {}, d2)
+
+    # ── 7. 끝난 판을 이어 하기 — 그 판의 진짜 상태(finished · did · undone)를 runId 와 함께
+    X = R / 'finished'
+    mk(X / 'A' / 'fanbox' / 'cr' / 'f.jpg', b'F')
+    d, _p = go('run', [(X / 'A', 'A')], X / 'T')
+    rid = d.get('runId')
+    r1, _p = go('resume', [], X / 'T', runId=rid)
+    check('9-7 끝난 판을 이어 하기 — runId · finished · 일지로 잰 did(둔 것 있음) · 받은 곳 · 플랫폼', not r1['ok'] and r1.get('runId') == rid
+          and r1.get('finished') and r1.get('did') is True and not r1.get('undone') and not r1.get('stopped')
+          and r1.get('sources') == [str(X / 'A')] and 'fanbox' in r1.get('platforms', []), r1)
+    go('undo', [], X / 'T', runId=rid)
+    r2, _p = go('resume', [], X / 'T', runId=rid)
+    check('9-7 되돌린 판을 이어 하기 — undone 으로 알린다', r2.get('runId') == rid and r2.get('finished') and r2.get('undone'), r2)
+    r3, _p = go('resume', [], X / 'T', runId='20990101-000000-deadbeef')
+    check('9-7 기록이 없는 판 — gone(이어 하거나 되돌릴 것 없음)', r3.get('gone') and r3.get('undone') and r3.get('did') is False, r3)
+    r4, _p = go('resume', [], X / 'T')
+    check('9-7 runId 없이 — 예전처럼 이어 할 것이 없다고만', not r4.get('runId') and '이어 할 합치기가 없습니다' in r4.get('why', ''), r4)
+
+    if not XL:
+        return
+    from openpyxl.chart import BarChart, Reference
+
+    # ── 2. 차트 시트 · 줄 높이 · 숨김
+    X = R / 'chart'
+    A, T = X / 'A', X / 'T'
+
+    def ledger(p, ids, chart=False, dims=False, long_at=None):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(['id', 'title', 'article_text'])
+        for i in ids:
+            ws.append([str(i), 't%d' % i, 'a%d' % i])
+        if long_at is not None:
+            c = ws.cell(row=long_at, column=3)
+            c._value, c.data_type = 'L' * 50000, 's'   # ★ openpyxl 은 값을 넣을 때 자른다 — 수집기(QXlsx)처럼 통째로
+        if dims:
+            ws.row_dimensions[2].hidden = True
+            ws.row_dimensions[3].height = 60
+        if chart:
+            cs = wb.create_chartsheet('Chart')
+            ch = BarChart()
+            ch.add_data(Reference(ws, min_col=1, min_row=1, max_row=3))
+            cs.add_chart(ch)
+        wb.save(p)
+        return p
+    tl = ledger(T / 'pixiv' / '123_complete.xlsx', [1, 2], chart=True)
+    ledger(A / 'pixiv' / '123_complete.xlsx', [1, 2, 3])
+    tt = ledger(T / 'tumblr' / 'blog' / 'blog_complete.xlsx', [1, 2, 3], dims=True)
+    ledger(A / 'tumblr' / 'blog' / 'blog_complete.xlsx', [1, 2, 3, 4])
+    d, _p = go('run', [(A, 'A')], T, mode='move')
+    wb = openpyxl.load_workbook(tl)
+    wt = openpyxl.load_workbook(tt)
+    check('9-2 차트 시트가 있는 장부 — 시트(차트 시트 포함)를 그대로 두고 합친다 · 받은 곳은 휴지통으로',
+          d['ok'] and wb.sheetnames == ['Sheet', 'Chart'] and [r[0] for r in wb['Sheet'].iter_rows(min_row=2, values_only=True)] == ['1', '2', '3']
+          and not (A / 'pixiv' / '123_complete.xlsx').exists(), (d, wb.sheetnames))
+    ws = wt.active
+    check('9-2 줄 높이 · 숨김 — 그대로', ws.row_dimensions[2].hidden and ws.row_dimensions[3].height == 60
+          and [r[0] for r in ws.iter_rows(min_row=2, values_only=True)] == ['1', '2', '3', '4'],
+          (ws.row_dimensions[2].hidden, ws.row_dimensions[3].height))
+    p0 = ledger(X / 'u' / 'rows.xlsx', [1, 2], dims=True)
+    check('9-2 줄 꾸밈이 있는 시트는 흘려 쓰지 않는다(_sheet_meta None) · 없는 시트는 흘려 쓴다',
+          cons._sheet_meta(str(p0), 'xl/worksheets/sheet1.xml') is None
+          and cons._sheet_meta(str(ledger(X / 'u' / 'plain.xlsx', [1, 2])), 'xl/worksheets/sheet1.xml') is not None)
+    # 확인(verify) — 시트 · 줄 꾸밈이 달라지면 잡는다
+    pc = ledger(X / 'u' / 'c.xlsx', [1, 2], chart=True)
+    pn = ledger(X / 'u' / 'n.xlsx', [1, 2])
+    src = ledger(X / 'u' / 's.xlsx', [1])
+    want = {'header': ['id', 'title', 'article_text'], 'keys': {'1', '2'}, 'rows': 2, 'sheet': 'Sheet', 'hrow': 1, 'kcols': [0], 'name': 'c.xlsx',
+            'sheets': ['Sheet', 'Chart'], 'dst': str(pc), 'spath': 'xl/worksheets/sheet1.xml'}
+    bad1, _g = cons.coverage(str(src), str(pn), want, check=True)
+    bad2, _g = cons.coverage(str(src), str(pn), dict(want, sheets=['Sheet'], dst=str(p0)), check=True)
+    bad3, _g = cons.coverage(str(src), str(pn), dict(want, sheets=['Sheet'], dst=str(pn)), check=True)
+    check('9-2 확인 — 차트 시트가 빠지면 · 줄 높이 · 숨김이 달라지면 맞지 않는다(같으면 맞음)',
+          '시트가 달라졌습니다' in bad1 and '줄의 높이' in bad2 and bad3 == '', (bad1, bad2, bad3))
+
+    # ── 3. 32,767자를 넘는 칸 — 다시 쓰지 않고 옆에 둔다(받은 곳 그대로)
+    X = R / 'long'
+    A, T = X / 'A', X / 'T'
+    t1 = ledger(T / 'twitter' / 'al' / 'al_likes.xlsx', [1, 2], long_at=2)
+    ledger(A / 'twitter' / 'al' / 'al_likes.xlsx', [1, 2, 3])
+    t2 = ledger(T / 'twitter' / 'bo' / 'bo_likes.xlsx', [1, 2])
+    ledger(A / 'twitter' / 'bo' / 'bo_likes.xlsx', [1, 2, 3], long_at=4)
+    b1, b2 = t1.read_bytes(), t2.read_bytes()
+    d, _p = go('run', [(A, 'A')], T, mode='move')
+    kept = [e for e in EVENTS if e['ev'] == 'xlsx' and e.get('kept_as')]
+    check('9-3 모을 곳 · 받은 곳의 긴 칸 — 합치지 않는다(모을 곳 장부 바이트 그대로 · 받은 곳 장부 그대로 · 옆에 (from A))',
+          t1.read_bytes() == b1 and t2.read_bytes() == b2 and (A / 'twitter' / 'al' / 'al_likes.xlsx').exists()
+          and (A / 'twitter' / 'bo' / 'bo_likes.xlsx').exists() and (T / 'twitter' / 'al' / 'al_likes (from A).xlsx').exists()
+          and (T / 'twitter' / 'bo' / 'bo_likes (from A).xlsx').exists() and len(kept) == 2
+          and all('32,767' in e.get('why', '') for e in kept), (d['counts'], kept))
+    fa = T / 'twitter' / 'bo' / 'bo_likes (from A).xlsx'
+    n_full = 0
+    if fa.exists():
+        full = openpyxl.load_workbook(fa, read_only=True)
+        n_full = len(next(full.active.iter_rows(min_row=4, values_only=True))[2])
+        full.close()
+    check("9-3 옆에 둔 '(from A)' 는 글 전체(5만 자)", n_full == 50000, n_full)
+    # 담겼나 보기 — 잘린 칸은 담기지 않은 것으로
+    sl = ledger(X / 'u' / 'src.xlsx', [1, 2], long_at=3)
+    cut = ledger(X / 'u' / 'cut.xlsx', [1, 2])
+    wb = openpyxl.load_workbook(cut)
+    wb.active.cell(row=3, column=3).value = 'L' * 50000   # openpyxl 이 32,767자로 자른다(예전 합치기와 같다)
+    wb.save(cut)
+    gaps = cons.coverage(str(sl), str(cut), {'header': ['id', 'title', 'article_text'], 'keys': {'1', '2'}, 'rows': 2, 'sheet': 'Sheet', 'hrow': 1,
+                                             'kcols': [0], 'name': 'cut.xlsx'})
+    check('9-3 담겼나 보기 — 32,767자로 잘린 칸은 담기지 않은 것으로', any('잘린' in g for g in gaps), gaps)
+
+
 def regressions_ui(check, work: Path) -> None:
     """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
     import re
@@ -2420,6 +2670,7 @@ def main() -> int:
     regressions6(check, work)
     regressions7(check, work)
     regressions8(check, work)
+    regressions9(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

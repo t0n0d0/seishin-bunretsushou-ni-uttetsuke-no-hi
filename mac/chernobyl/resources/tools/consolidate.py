@@ -49,6 +49,7 @@ stdout 은 줄마다 JSON: log · plan · progress · conflict · xlsx · done. 
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import json
@@ -93,6 +94,7 @@ OVERLAP_NESTED_T = '모을 곳 안의 다른 탭 저장 폴더가 플랫폼 폴�
 #   (= 모을 곳의 그 파일)을 휴지통으로 보낸다(검토 2026-12-11: twitter → 받은 곳/twitter 링크에서 유일한 사본이 휴지통으로 갔다)
 OVERLAP_LINK = '모을 곳 안의 폴더가 링크이거나 받은 곳과 겹칩니다 — 링크를 풀거나 다른 모을 곳을 고르십시오'
 NO_PLATFORM = '플랫폼을 하나 이상 고르십시오'
+PLAN_STOPPED = '미리 살피는 중에 멈췄습니다 — 아무것도 옮기거나 복사하지 않았습니다'
 # 트위터 장부의 칸(TwitterCollector tweetColumns — 차례 그대로 · 새 칸은 늘 끝에). 수집기는 칸 번호로 읽고 이 차례로 다시 쓴다 —
 #   모을 곳 장부에 없는 칸을 붙일 때 이 차례의 자리에 둔다(그 자리가 맞지 않으면 붙이지 않고 옆에 둔다)
 TWEET_COLUMNS = ('id', 'tweet_url', 'text', 'language', 'type', 'author_name', 'author_username', 'bookmark_count',
@@ -362,6 +364,20 @@ def _fsync(path: str) -> None:
 def _unlink_quiet(path: str) -> None:
     try:
         os.unlink(path)
+    except OSError:
+        pass
+
+
+def _vh(vals: dict) -> dict:
+    """확장 속성 {이름: 바이트} → {이름: 값의 sha256} — 일지에 적어 되돌릴 때 '그 사이 바뀌지 않았나' 를 본다."""
+    return {n: hashlib.sha256(v).hexdigest() for n, v in vals.items()}
+
+
+def _keep_xattrs(frm: str, to: str) -> None:
+    """다시 쓴 장부(to — 임시 파일)에 지금 장부(frm)의 확장 속성을 그대로 단다(시각 · 권한은 새것). 받지 않는 디스크면 넘긴다."""
+    try:
+        for n, v in org.xattrs(frm).items():
+            org.set_xattr(to, n, v)
     except OSError:
         pass
 
@@ -734,6 +750,18 @@ def extend_header(low: list, hdr_o: list, tw: bool):
 #   created_at 내림차순 — 장부가 이미 그 차례면 새 줄만 사이사이에 끼운다). 담겼나 보기 · 저장 뒤 확인은 키 → 줄 지도만 쓴다.
 #   줄을 ROW_TICK 개 읽을 때마다 멈춤을 보고 진행을 알린다(Runner 가 _TICK 을 단다).
 ROW_TICK = 2000
+# ★ 엑셀 칸 하나의 한도(32,767자) — openpyxl 은 쓸 때 그 뒤를 말없이 자른다(Cell.check_string). 수집기(QXlsx 공유 문자열)는 자르지
+#   않아 트위터 article_text(X 글 전문)가 그보다 길 수 있다. 다시 써야 하는 장부에 그런 칸이 있으면 합치지 않고 옆에 둔다(검토 9회차)
+XL_MAX = 32767
+LONG_CELL = '칸 하나에 엑셀 한도(32,767자)를 넘는 글이 있어 합치지 않습니다 — 다시 쓰면 그 글이 잘립니다(%s)'
+
+
+def _long_in(row) -> int:
+    """줄에서 32,767자를 넘는 글 칸의 번호(0부터) — 없으면 -1."""
+    for j, v in enumerate(row):
+        if type(v) is str and len(v) > XL_MAX:
+            return j
+    return -1
 ROWS_TMP = '.rows'   # 흘려 쓰는 동안 시트 XML 을 모으는 임시 파일 — '<합친 장부 임시 파일>.rows'(모을 곳 디스크 · 이어 하기가 치운다)
 _TICK = [None]   # Runner.merge 가 단다 — f(알림 글). 없으면 멈춤만 본다
 
@@ -849,11 +877,16 @@ def merge_rows(src: str, dst: str):
         # ── 모을 곳을 한 번 훑는다 — 키 → 첫 줄 번호 · 그 줄의 채울 수 있는 칸(비트) · 마지막 자료 줄 · 차례 · 붙일 자리가 비었나
         rows_t, blanks, zeros = {}, {}, set()
         last, busy, ordered, prev, maxcol, nrows = hrow, False, True, None, 0, 0
+        long_t = ''   # 모을 곳에 32,767자를 넘는 칸이 있다(다시 쓰면 잘린다) — 그 칸의 머리
         try:
             for r, row in _rows_ro(ws):
                 if r % ROW_TICK == 0:
                     _check('장부 읽는 중 — %s %d줄' % (name, r))
                 nrows = r
+                if not long_t:
+                    j = _long_in(row)
+                    if j >= 0:
+                        long_t = '모을 곳 %d줄 %s' % (r, low[j] if j < len(low) else '칸 %d' % (j + 1))
                 if len(row) > maxcol:
                     maxcol = len(row)
                 if addc and not busy and any(c < len(row) and _cellstr(row[c]).strip() for c in addc):
@@ -896,6 +929,8 @@ def merge_rows(src: str, dst: str):
         n_t = len(rows_t)
         # ── 받은 곳을 훑는다 — 새 줄 · 같은 ID 줄의 채울 칸
         new_rows, new_by_key, fills, filled, nokey = [], {}, {}, 0, 0
+        long_s = {}   # 32,767자를 넘는 칸이 있는 받은 곳 줄의 키 → 알림 글(새 줄이 되면 다시 쓴다)
+        long_fill = ''   # 모을 곳 빈칸에 채울 받은 곳 값이 32,767자를 넘는다
         try:
             for i, row in enumerate(wso.iter_rows(min_row=hrow_o + 1, values_only=True), 1):
                 if i % ROW_TICK == 0:
@@ -903,6 +938,9 @@ def merge_rows(src: str, dst: str):
                 if _is_sep(row):
                     continue
                 k = _key(row, kcols_o)
+                j = _long_in(row)
+                if j >= 0 and k and k not in long_s:
+                    long_s[k] = '받은 곳 %d줄 %s' % (hrow_o + i, hdr_o[j] if j < len(hdr_o) else '칸 %d' % (j + 1))
                 if not k:
                     if any(_cellstr(v).strip() for v in row):
                         nokey += 1    # ★ ID 가 빈 줄 — 붙일 자리를 모른다(수집기도 ID 로만 줄을 안다). 버리지 않고 알린다
@@ -932,6 +970,8 @@ def merge_rows(src: str, dst: str):
                         tv = _cellstr(cur).strip()
                         if not tv or (c == bm and tv == '0'):
                             if tv != ov:
+                                if len(ov) > XL_MAX and not long_fill:
+                                    long_fill = '받은 곳 %d줄 %s' % (hrow_o + i, hdr_o[j] if j < len(hdr_o) else '칸 %d' % (j + 1))
                                 if f is None:
                                     f = fills[r] = {}
                                 f[c] = ov
@@ -953,7 +993,14 @@ def merge_rows(src: str, dst: str):
             raise MergeRefused('받은 곳의 장부를 끝까지 읽지 못했습니다 (%s)' % type(ex).__name__)
         if nokey:
             uncovered.append('ID 가 빈 줄 %d개' % nokey)
-        single = len(wt.worksheets) == 1 and not len(getattr(wt, 'defined_names', {}) or {})
+        if new_rows or filled or add:
+            # ★ 다시 써야 한다 — 모을 곳의 긴 칸, 또는 새로 붙거나 채울 받은 곳의 긴 칸이 있으면 잘리지 않게 합치지 않는다(옆에 둔다)
+            lw = long_t or long_fill or next((v for kk, v in long_s.items() if kk in new_by_key), '')
+            if lw:
+                raise MergeRefused(LONG_CELL % lw)
+        # ★ 차트 시트도 센다(wb.worksheets 는 표 시트만 — 차트 시트가 있는 장부를 '시트 하나' 로 보아 흘려 쓰며 차트 시트를 버렸다 · 검토 9회차)
+        sheets = list(wt.sheetnames)
+        single = len(sheets) == 1 and len(wt.worksheets) == 1 and not len(getattr(wt, 'defined_names', {}) or {})
         sheet = ws.title
         spath = getattr(ws, '_worksheet_path', '')
     finally:
@@ -962,7 +1009,8 @@ def merge_rows(src: str, dst: str):
             wo.close()
     keys = set(rows_t)
     keys.update(new_by_key)
-    want = {'header': low, 'keys': keys, 'rows': max(n_t, len(keys)), 'sheet': sheet, 'hrow': hrow, 'kcols': kcols, 'name': name}
+    want = {'header': low, 'keys': keys, 'rows': max(n_t, len(keys)), 'sheet': sheet, 'hrow': hrow, 'kcols': kcols, 'name': name,
+            'sheets': sheets, 'dst': dst, 'spath': spath}
     job = None
     if new_rows or filled or add:
         job = _Rebuild(dst=dst, sheet=sheet, spath=spath, single=single, hrow=hrow, last=last, nrows=nrows, ncol=max(len(low), maxcol),
@@ -1008,6 +1056,72 @@ _REL_NS = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}
 _PKG_REL_NS = '{http://schemas.openxmlformats.org/package/2006/relationships}'
 
 
+_ROW_TAG = re.compile(rb'<row\b([^>]*)>')
+_ROW_ATTR = re.compile(rb'([\w:.-]+)\s*=\s*"([^"]*)"')
+# 줄 꾸밈이 아닌 것 · 기본값(0)이면 없는 것과 같은 것 — QXlsx 는 다시 쓴 장부에 customHeight="0" 을 단다
+_ROW_PLAIN = {b'r', b'spans'}
+_ROW_ZERO = {b'customHeight', b'hidden', b'outlineLevel', b'collapsed', b'customFormat', b'thickTop', b'thickBot'}
+
+
+def _row_sig(attrs: bytes, for_verify: bool = False) -> tuple:
+    """<row …> 의 꾸밈 — 높이 · 숨김 · 묶음 · 줄 서식(빈 튜플이면 꾸밈 없음). for_verify — 다시 쓴 장부와 견줄 꼴(서식 번호 · customHeight 는
+    쓰는 쪽마다 달라 뺀다 · 높이는 수로)."""
+    out = []
+    for n, v in _ROW_ATTR.findall(attrs):
+        if n in _ROW_PLAIN or n.endswith(b':dyDescent') or (n in _ROW_ZERO and v in (b'0', b'false')):
+            continue
+        if for_verify:
+            if n in (b's', b'customFormat', b'customHeight') or n.endswith(b':dyDescent'):
+                continue
+            if n == b'ht':
+                try:
+                    v = repr(float(v)).encode()
+                except ValueError:
+                    pass
+            elif v == b'true':
+                v = b'1'
+        out.append((n, v))
+    return tuple(sorted(out))
+
+
+def _row_attr_counts(path: str, spath: str):
+    """시트의 꾸민 줄(높이 · 숨김 · 묶음)의 꼴 → 줄 수(Counter). 읽지 못하면 None. 줄 자료는 바이트로 훑는다(풀어 읽지 않는다)."""
+    import collections
+    import zipfile
+    if not spath:
+        return None
+    out = collections.Counter()
+    try:
+        with zipfile.ZipFile(path) as zf, zf.open(spath) as f:
+            carry, n = b'', 0
+            while True:
+                chunk = f.read(1 << 20)
+                n += 1
+                if n % 8 == 0:
+                    _check()
+                if not chunk:
+                    break
+                data = carry + chunk
+                lt, gt = data.rfind(b'<'), data.rfind(b'>')
+                cut = lt if lt > gt else len(data)
+                for m in _ROW_TAG.finditer(data, 0, cut):
+                    sig = _row_sig(m.group(1), True)
+                    if sig:
+                        out[sig] += 1
+                carry = data[cut:]
+    except InterruptedError:
+        raise
+    except Exception:   # noqa: BLE001
+        return None
+    return out
+
+
+# 흘려 쓰기가 아는 통합문서의 부분 — 이 밖의 것(그림 · 차트 · 피벗 · 외부 연결 · 매크로 · 주석 · 표 · 사용자 XML …)이 있으면 통째로 고친다
+_KNOWN_PARTS = re.compile(r'^(\[Content_Types\]\.xml|_rels/\.rels|docProps/[^/]+\.xml|xl/workbook\.xml|xl/_rels/workbook\.xml\.rels|'
+                          r'xl/styles\.xml|xl/sharedStrings\.xml|xl/theme/[^/]+\.xml|xl/calcChain\.xml|xl/worksheets/[^/]+\.xml|'
+                          r'xl/worksheets/_rels/[^/]+\.rels|xl/printerSettings/[^/]+\.bin)$')
+
+
 def _sheet_meta(path: str, spath: str):
     """흘려 다시 쓰기에 필요한 시트의 나머지 — {'cols': [...], 'freeze': 'A2' | None, 'links': {줄: [(칸, target, location, display, tooltip)]}}.
     줄 자료(sheetData)는 바이트로 건너뛰고 앞뒤만 읽는다. 흘려 쓰기가 지키지 못하는 것(합친 칸 · 조건부 서식 · 자료 검사 · 표 · 그림 ·
@@ -1021,6 +1135,9 @@ def _sheet_meta(path: str, spath: str):
     except Exception:   # noqa: BLE001
         return None
     try:
+        # ★ 모르는 부분(차트 시트 · 그림 · 피벗 …)이 있으면 흘려 쓰지 않는다 — 새 통합문서에는 그 시트 하나만 들어간다(검토 9회차)
+        if any(not _KNOWN_PARTS.match(n) for n in zf.namelist() if not n.endswith('/')):
+            return None
         rels_path = '%s/_rels/%s.rels' % tuple(spath.rsplit('/', 1))
         rels = {}
         if rels_path in zf.namelist():
@@ -1102,9 +1219,16 @@ def _sheet_meta(path: str, spath: str):
                     else:
                         buf = buf[j + 1:]
                 if head_done and not tail:
+                    # ★ 줄의 꾸밈(높이 · 숨김 · 묶음 · 줄 서식)이 있으면 흘려 쓰지 않는다 — 흘려 쓰기는 값 · 칸 꾸밈만 옮긴다(검토 9회차)
                     k = buf.find(b'</sheetData>')
+                    seg = buf if k < 0 else buf[:k]
+                    lt, gt = seg.rfind(b'<'), seg.rfind(b'>')
+                    cut = lt if (k < 0 and lt > gt) else len(seg)
+                    for m in _ROW_TAG.finditer(seg, 0, cut):
+                        if _row_sig(m.group(1)):
+                            return None
                     if k < 0:
-                        buf = buf[-16:]
+                        buf = seg[cut:]
                         continue
                     tail, buf = True, buf[k + len(b'</sheetData>'):]
                 if tail:
@@ -1361,6 +1485,16 @@ def coverage(src: str, merged: str, want: dict, check: bool = False):
             return 'ID %d개가 빠졌습니다' % len(want['keys'] - state['keys']), gaps
         if state['n'] < want['rows']:
             return '줄이 줄었습니다(%d < %d)' % (state['n'], want['rows']), gaps
+        # ★ 시트(차트 시트 포함)와 줄의 높이 · 숨김 · 묶음도 그대로인가(검토 9회차 — 흘려 쓰기가 차트 시트 · 줄 꾸밈을 말없이 버렸다)
+        if want.get('sheets') is not None and list(state.get('sheets') or ()) != list(want['sheets']):
+            return '시트가 달라졌습니다(%s → %s)' % (', '.join(want['sheets']), ', '.join(state.get('sheets') or ())), gaps
+        if want.get('dst') and want.get('spath'):
+            a = _row_attr_counts(want['dst'], want['spath'])
+            b = _row_attr_counts(merged, state.get('spath') or '')
+            if a is None or b is None:
+                return '줄의 높이 · 숨김을 다시 읽지 못했습니다', gaps
+            if a != b:
+                return '줄의 높이 · 숨김 · 묶음이 달라졌습니다', gaps
         return '', gaps
     return _coverage(src, merged, want, None)
 
@@ -1382,6 +1516,7 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                 tpre, thdr = set(), []
                 if state is not None:
                     state['sheets'] = list(wt.sheetnames)
+                    state['spath'] = getattr(tws, '_worksheet_path', '') if tws is not None else ''
                 if tws is not None:
                     for r, row in _rows_ro(tws):
                         if r >= hrow:
@@ -1408,7 +1543,8 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                     if hl and hl in thdr:
                         tcol[j] = thdr.index(hl)
                 need = {}   # 키 → 값이 있던 칸(받은 곳 칸 번호) 비트 — 같은 키의 줄이 여럿이면 줄마다(목록)
-                miss_rows = miss_cells = nokey = 0
+                longs = {}  # 키 → [(받은 곳 칸, 글 길이)] — 32,767자를 넘는 칸은 길이까지 견준다(잘림 — 검토 9회차)
+                miss_rows = miss_cells = nokey = miss_long = 0
                 miss_cols = set()
                 for i, row in enumerate(so.iter_rows(values_only=True), 1):
                     if i % ROW_TICK == 0:
@@ -1435,6 +1571,8 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                     for j, v in enumerate(nr):
                         if not v:
                             continue
+                        if len(v) > XL_MAX:
+                            longs.setdefault(k, []).append((j, len(v)))
                         h = hdr_o[j].strip().lower() if j < len(hdr_o) else ''
                         if not h:
                             miss_cells += 1
@@ -1467,6 +1605,10 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                             continue
                         seen.add(k)
                         tr = _norm_row(row)
+                        for j, ln in longs.get(k, ()):
+                            c = tcol.get(j)
+                            if c is None or c >= len(tr) or len(tr[c]) < ln:
+                                miss_long += 1
                         ms = need[k]
                         for m in (ms if isinstance(ms, list) else (ms,)):
                             j = 0
@@ -1488,6 +1630,8 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                     gaps.append('담기지 않은 줄 %d개' % miss_rows)
                 if miss_cells:
                     gaps.append('담기지 않은 칸 %d개' % miss_cells)
+                if miss_long:
+                    gaps.append('엑셀 한도(32,767자)를 넘는 글이 다 담기지 않은(잘린) 칸 %d개' % miss_long)
                 for ws in wo.worksheets:
                     if ws.title == so.title:
                         continue
@@ -1539,6 +1683,7 @@ def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list
     칸의 값 · 꾸밈 · 링크를 함께 옮긴다."""
     from copy import copy
     data, seps = [], []
+    rdims = {}   # ★ 줄의 높이 · 숨김 · 묶음도 그 줄과 함께 옮긴다(검토 9회차 — 자리에 남아 다른 글에 붙었다)
     for r in range(hrow + 1, last + 1):
         cells = []
         for c in range(1, ncol + 1):
@@ -1546,12 +1691,18 @@ def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list
             hl = cell.hyperlink.target if cell.hyperlink is not None else None
             cells.append((cell.value, cell.data_type, copy(cell._style), hl))
         row_vals = [x[0] for x in cells]
+        if r in ws.row_dimensions:
+            rdims[id(cells)] = ws.row_dimensions.pop(r)
         (seps if _is_sep(row_vals) else data).append(cells)
     from openpyxl.styles.cell_style import StyleArray
     for vals in new_rows:
         data.append([(vals.get(c), 's', StyleArray(), None) for c in range(ncol)])   # 새 줄은 꾸밈 없이(자리를 내준 줄의 꾸밈이 남지 않게)
     data.sort(key=lambda cells: _cellstr(cells[ccol][0]) if ccol < len(cells) else '', reverse=True)
     for i, cells in enumerate(data + seps, hrow + 1):
+        rd = rdims.get(id(cells))
+        if rd is not None:
+            rd.index = i
+            ws.row_dimensions[i] = rd
         for c, (v, dt, style, hl) in enumerate(cells, 1):
             cell = ws.cell(row=i, column=c)
             cell.hyperlink = hl or None    # 링크를 먼저 — 링크를 달면 빈 칸에 주소를 값으로 넣는다
@@ -1821,6 +1972,7 @@ class Plan:
         self.target = cfg['target']
         self.mode = cfg['mode']
         self.ok, self.why = True, ''
+        self.stopped = False         # 미리 살피는 중에 멈췄다(중지) — 판의 숫자가 아니다(검토 9회차)
         self.ops: list = []
         self.stats: dict = {}
         self.totals = dict({k: 0 for k in KINDS}, files=0, bytes=0, copy_bytes=0)
@@ -1840,6 +1992,7 @@ class Plan:
         self.last_emit = 0.0
         self.tchecked: set = set()   # 링크 · 겹침을 본 모을 곳 안의 폴더
         self.same_noop = 0           # 같은 바이트라 할 일이 없는 파일(복사) — 실행의 'same' 에 그대로 센다(옮기기는 실행 때 확인하며 센다)
+        self.dirmap: dict = {}       # 걸은 받은 곳 폴더 → 모을 곳의 같은 자리(폴더의 확장 속성을 옮기고 · 비운 폴더를 지울 때 견준다 — 검토 9회차)
 
     # 지문(같은 파일을 두 번 재지 않게)
     def hash(self, path: str, st=None) -> str:
@@ -1989,7 +2142,8 @@ class Plan:
 
         for dirpath, dirnames, filenames in os.walk(top, onerror=onerror):   # followlinks=False — 링크 폴더는 들어가지 않는다
             if STOP.is_set():
-                self.refuse('중지했습니다')
+                self.stopped = True
+                self.refuse(PLAN_STOPPED)
                 return
             now = time.time()
             if now - self.last_emit >= 0.5:   # 큰 보관함은 훑기만 몇 분 — 살아 있음을 알린다
@@ -1999,6 +2153,7 @@ class Plan:
             rel = os.path.relpath(dirpath, top)
             parts = [] if rel == '.' else rel.split(os.sep)
             tdir = tdirs[dirpath]
+            self.dirmap[dirpath] = tdir
             keep = []
             for d in sorted(dirnames):
                 full = os.path.join(dirpath, d)
@@ -2173,7 +2328,7 @@ class Plan:
         return self
 
     def event(self) -> dict:
-        return {'ok': self.ok, 'why': self.why, 'mode': self.mode, 'target': self.target, 'totals': self.totals,
+        return {'ok': self.ok, 'why': self.why, 'stopped': self.stopped, 'mode': self.mode, 'target': self.target, 'totals': self.totals,
                 'platforms': self.stats, 'flags': self.flags, 'conflicts': self.conflicts[:300], 'kept_as': self.kept[:300],
                 'space': {'need': self.need, 'free': self.free, 'margin': MARGIN,
                           'ok': not self.need or self.free >= self.need + MARGIN},
@@ -2239,7 +2394,8 @@ class Runner:
         self.run_id = run_id
         self.j = journal
         self.c = {'placed': 0, 'renamed': 0, 'cloned': 0, 'copied': 0, 'same': 0, 'conflict': 0, 'merged': 0, 'merged_rows': 0,
-                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0, 'marks': 0}
+                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0, 'marks': 0, 'dir_meta': 0}
+        self.meta_warned = 0
         # ★ 'same' 은 이 판이 센 것 — 복사는 같은 바이트라 할 일이 없는 파일을 미리 보기 없이 이 판의 계획에서 센다(화면은 이것만 쓴다 ·
         #   예전엔 앞의 미리 보기 숫자를 섞어 보였다 — 검토 2026-12-11)
         self.c['same'] = plan.same_noop
@@ -2371,7 +2527,20 @@ class Runner:
         if self.c['kept_source'] <= 20:
             log('받은 곳에 그대로 둡니다 — %s (%s)' % (src, why), 'warning')
 
-    def trash_src(self, src: str, h: str, against=(), what: str = 'trash') -> bool:
+    def meta_why(self, src: str, dst: str) -> str:
+        """받은 곳 파일의 확장 속성(파인더 설명 · 글 주소 · EXIF 표시)이 모을 곳의 짝(dst)에 모두 같은 값으로 있나 — 없는 것은 달아 주고
+        (덮지 않는다 · 일지에 적어 되돌릴 때 뗀다), 값이 다르거나 달 수 없으면 까닭(받은 곳 것을 휴지통으로 보내지 않는다 — 검토 9회차)."""
+        try:
+            added, differ = org.carry_xattrs(src, dst)
+        except OSError as ex:
+            return '확장 속성(파인더 설명 · 글 주소 · EXIF 표시)을 모을 곳의 것에 달지 못했습니다 (%s)' % (ex.strerror or ex)
+        if added:
+            self.j.once('xattr', dst=dst, names=_vh(added))
+        if differ:
+            return '모을 곳의 것과 확장 속성이 다릅니다(%s)' % ', '.join(differ[:4])
+        return ''
+
+    def trash_src(self, src: str, h: str, against=(), what: str = 'trash', meta_to: str = '') -> bool:
         """받은 곳의 파일을 휴지통으로 — 지문 h 를 적어 둔다(되돌릴 때 같은지 본다). 못 하면 받은 곳에 그대로 두고 알린다.
         ★ against(모을 곳 쪽의 짝)와 같은 파일이면(같은 inode · 같은 실제 경로 — 모을 곳 안의 링크가 받은 곳을 가리킴) 보내지 않는다:
           그것이 유일한 사본이다. 모을 곳 안이 실제로 받은 곳 안이어도 보내지 않는다."""
@@ -2382,6 +2551,11 @@ class Runner:
         if contains(self.target, src):
             self.keep_src(src, '모을 곳 안의 파일입니다')
             return False
+        if meta_to and os.path.lexists(meta_to):
+            why = self.meta_why(src, meta_to)
+            if why:
+                self.keep_src(src, why)
+                return False
         seqs = []
 
         def note(cand: str) -> None:
@@ -2436,7 +2610,7 @@ class Runner:
                         return
                     if act == 'same':
                         self.c['same'] += 1
-                self.trash_src(op['src'], h, against=(dst, op['base']))
+                self.trash_src(op['src'], h, against=(dst, op['base']), meta_to=dst)
         elif act == 'union':
             self.union(op)
         elif act == 'merge':
@@ -2464,7 +2638,7 @@ class Runner:
                 if same:   # ★ 같은 바이트가 이미 있다 — 한 벌 더 두지 않는다
                     self.c['same'] += 1
                     if self.mode == 'move' and not copy_only:
-                        self.trash_src(src, h, against=(ref,))
+                        self.trash_src(src, h, against=(ref,), meta_to=ref)
                     return False
                 k += 1
                 continue
@@ -2529,6 +2703,12 @@ class Runner:
         if how == 'copy' or st.st_dev != self.p.tdev:
             self.copied += st.st_size
         trash = ''
+        # ★ 확장 속성(파인더 설명 · 글 주소 · EXIF 표시)도 옮겨졌나 — 다른 디스크의 복사는 예전엔 데이터만 옮겼다(검토 9회차)
+        lost = org.xattr_diff(src, cand)
+        if lost and not move and self.meta_warned < 20:
+            self.meta_warned += 1
+            log('모을 곳의 디스크가 확장 속성(파인더 설명 · 글 주소 · EXIF 표시)을 받지 않아 사본에 없습니다 — %s (%s)'
+                % (cand, ', '.join(lost[:4])), 'warning')
         if move:
             # ★ 확인한 바이트만 떠난다 — 복사하는 사이 받은 곳의 파일이 바뀌었으면(수집기가 EXIF 를 다시 씀) 두고 알린다
             try:
@@ -2541,6 +2721,8 @@ class Runner:
                 self.err('복사하는 사이 받은 곳의 파일이 바뀌어 그대로 둡니다 — %s' % src)
             elif same_file(src, cand) or contains(self.target, src):
                 self.keep_src(src, '모을 곳의 파일과 같은 파일입니다')
+            elif lost:
+                self.keep_src(src, '확장 속성(파인더 설명 · 글 주소 · EXIF 표시)을 모을 곳의 사본에 옮기지 못했습니다(%s)' % ', '.join(lost[:4]))
             else:
                 try:
                     # ★ 보낼 자리를 먼저 일지에(같은 seq 의 trash) — 보낸 뒤 'done' 전에 끊겨도 이어 하기 · 되돌리기가 찾는다(검토 6회차)
@@ -2577,6 +2759,7 @@ class Runner:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+            _keep_xattrs(dst, tmp)   # 지금 숨은 장부의 확장 속성을 그대로(검토 9회차)
             self.ready(seq, ah)
             os.replace(tmp, dst)
         except Exception:
@@ -2615,7 +2798,7 @@ class Runner:
         if self.mode == 'move':
             # ★ 합친 것을 다시 읽어 받은 곳의 모든 항목이 들었을 때만 휴지통으로 — 아니면 받은 곳에 둔다
             if union_covers(op['cls'], src, dst):
-                self.trash_src(src, sh, against=(dst,))
+                self.trash_src(src, sh, against=(dst,), meta_to=dst)
             else:
                 self.keep_src(src, '합친 숨은 장부에 받은 곳의 항목이 모두 들지 않았습니다')
 
@@ -2651,7 +2834,7 @@ class Runner:
             if d.st_size == st.st_size and self.p.hash(dst, d) == h:
                 self.c['same'] += 1
                 if self.mode == 'move':
-                    self.trash_src(src, h, against=(dst,))
+                    self.trash_src(src, h, against=(dst,), meta_to=dst)
                 return
         except OSError:
             pass
@@ -2697,6 +2880,7 @@ class Runner:
                 if added:   # 장부에 ID 가 는다 — 그 계정의 걸음 표시를 버린다(빈칸만 채운 것은 '받아 둔 것' 이 그대로다).
                     #   ★ 확인을 마친 장부를 바꿔 끼우기 '전에'(검토 4회차 — 바꿔 끼운 뒤 죽으면 표시가 남았다)
                     self.touched(dst)
+                _keep_xattrs(dst, part)   # 지금 장부의 확장 속성을 다시 쓴 장부에도(검토 9회차)
                 self.ready(seq, after)   # ★ 놓을 지문을 먼저 적는다 — 이어 하기는 장부가 이 지문일 때만 '끝남'(검토 5회차)
                 os.replace(part, dst)
             except Exception:
@@ -2715,7 +2899,7 @@ class Runner:
             self.keep_aside(op, '모두 담지 못했습니다 — ' + ' · '.join(gaps[:4]))
             return
         if self.mode == 'move':
-            self.trash_src(src, h, against=(dst,))
+            self.trash_src(src, h, against=(dst,), meta_to=dst)
 
     def keep_aside(self, op: dict, why: str) -> None:
         """합치지 못한(또는 다 담지 못한) 장부 — 모을 곳 옆에 'name (from <받은 곳>).xlsx' 로 한 벌 복사해 두고, 받은 곳 것은 그대로 둔다
@@ -2728,6 +2912,31 @@ class Runner:
         if self.mode == 'move':
             self.keep_src(op['src'], '장부를 다 합치지 못했습니다')
         emit('xlsx', target=op['dst'], source=op['src'], merged_rows=0, kept_as=aside, why=why)
+
+    def carry_dirs(self) -> None:
+        """받은 곳 폴더의 확장 속성(TwitterCollector 의 com.hanishiki.profile_url / banner_url 등)을 모을 곳의 같은 폴더로 — 없는 것만 단다
+        (값이 다른 것은 덮지 않고 알린다). 일지(xattr)에 적어 되돌릴 때 뗀다(검토 9회차: 옮기기의 rmdir 이 그것들을 아주 지웠다)."""
+        differ = []
+        for sd in sorted(self.p.dirmap):
+            if STOP.is_set():
+                return
+            td = self.p.dirmap[sd]
+            try:
+                if not org.xattrs(sd):
+                    continue
+                self.ensure_dir(td)
+                added, dif = org.carry_xattrs(sd, td)
+            except OSError as ex:
+                self.err('폴더의 확장 속성을 모을 곳에 옮기지 못했습니다 — %s (%s)' % (sd, ex.strerror or ex))
+                continue
+            if added:
+                self.j.once('xattr', dst=td, names=_vh(added))
+                self.c['dir_meta'] += 1
+            if dif:
+                differ.append('%s (%s)' % (sd, ', '.join(dif[:3])))
+        if differ:
+            log('모을 곳 폴더에 다른 값이 이미 있어 받은 곳 폴더의 확장 속성 %d곳을 덮지 않았습니다(받은 곳 폴더는 그대로 둡니다) — %s'
+                % (len(differ), ' · '.join(differ[:4])), 'warning')
 
     def remove_empty_dirs(self) -> None:
         """옮기기 — 비게 된 받은 곳의 폴더만 지운다(rmdir 은 빈 폴더만 지운다 · 통째로 지우지 않는다). 받은 곳 맨 위는 둔다."""
@@ -2744,11 +2953,27 @@ class Runner:
                 for dirpath, _dn, _fn in os.walk(top, topdown=False):
                     if os.path.islink(dirpath):
                         continue
+                    # ★ 폴더의 확장 속성(프로필 주소 등) — rmdir 은 휴지통으로 가지 않고 아주 지운다. 모을 곳의 같은 폴더에 같은 값으로
+                    #   모두 있을 때만 지우고, 그 값을 일지(rmdir)에 적어 되돌릴 때 다시 단다. 아니면 빈 폴더를 그대로 둔다(검토 9회차)
+                    try:
+                        if os.listdir(dirpath):
+                            continue
+                        xa = org.xattrs(dirpath)
+                    except OSError:
+                        continue
+                    if xa:
+                        td = self.p.dirmap.get(dirpath)
+                        if not td or org.xattr_diff(dirpath, td):
+                            log('폴더의 확장 속성(프로필 주소 등)이 모을 곳 폴더에 없거나 달라 빈 폴더를 그대로 둡니다 — %s' % dirpath, 'warning')
+                            continue
                     try:
                         os.rmdir(dirpath)
                     except OSError:
                         continue
-                    self.j.once('rmdir', src=dirpath)
+                    if xa:
+                        self.j.once('rmdir', src=dirpath, xattrs={n: base64.b64encode(v).decode('ascii') for n, v in xa.items()})
+                    else:
+                        self.j.once('rmdir', src=dirpath)
                     self.c['rmdir'] += 1
 
 
@@ -2825,6 +3050,8 @@ def _run_info(cfg: dict, plan=None, jpath: str = '') -> dict:
 def cmd_plan(cfg: dict) -> dict:
     p = build_plan(cfg)
     emit('plan', **p.event())
+    if p.stopped:
+        return _finish(False, {}, p.why, cmd='plan', stopped=True, planStop=True)
     return _finish(p.ok, p.totals, p.why, cmd='plan')
 
 
@@ -2865,9 +3092,14 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
     p = build_plan(cfg)
     emit('plan', **p.event())
     if not p.ok:
+        # ★ 미리 살피는 중의 멈춤 — 미리 본 숫자(p.totals)는 이 판이 한 것이 아니다. 숫자 없이 planStop 으로 알린다(화면이 '끝(문제 있음)' ·
+        #   100% · 미리 본 '같음' 수를 보였다 — 검토 9회차)
+        counts = {} if p.stopped else p.totals
+        extra = {'planStop': True, 'stopped': True} if p.stopped else {}
         if resume_path:   # 이어 하기 — 그 판을 그대로(멈춘 판으로) 둔다
-            return _finish(False, p.totals, p.why, cmd='resume', runId=run_id, stopped=True)
-        return _finish(False, p.totals, p.why, cmd='run')
+            extra['stopped'] = True
+            return _finish(False, counts, p.why, cmd='resume', runId=run_id, **extra)
+        return _finish(False, counts, p.why, cmd='run', **extra)
     t = cfg['target']
     if not os.path.isdir(t):
         try:
@@ -2950,6 +3182,9 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
             r.space_check()
             r.progress()
         stopped = STOP.is_set() or bool(r.halt)
+        if not stopped:
+            r.carry_dirs()   # 폴더의 확장 속성(검토 9회차)
+            stopped = STOP.is_set()
         if p.mode == 'move' and not stopped:
             r.remove_empty_dirs()
         r.progress(force=True)
@@ -3111,9 +3346,37 @@ def _reconcile(t: str, j, ents: dict, hc, for_undo: bool = False) -> tuple:
     return fixed, unresolved, lost
 
 
+def _journal_state(target: str, run_id: str):
+    """그 판의 일지가 지금 어떤가 — None(일지 없음) 또는 (경로, 머리 기록들, {'finished', 'undone', 'undoing'})."""
+    path = os.path.join(target, WORK_DIR, run_id + '.jsonl')
+    if not os.path.isfile(path):
+        return None
+    metas, _ents = read_journal(path)
+    return path, metas, {'finished': any(m.get('op') == 'run' and m.get('state') == 'done' for m in metas),
+                         'undone': any(m.get('op') == 'undo' and m.get('state') == 'done' for m in metas),
+                         'undoing': any(m.get('op') == 'undo' for m in metas)}
+
+
 def cmd_resume(cfg: dict) -> dict:
     t = cfg['target']
     found = _find_journal(t, cfg.get('runId') or '', 'resume')
+    if not found and cfg.get('runId'):
+        # ★ 화면이 적어 둔 판이 이어 할 것이 아니다 — 끝났거나(앱이 끝나며 마지막 'done' 을 받지 못함) 되돌렸거나 일지가 없다. 그 판의 진짜
+        #   상태(finished · undone · 일지로 잰 did)를 runId 와 함께 돌려준다 — 화면이 이어 하기를 끄고 한 일(did)을 맞춘다(검토 9회차:
+        #   이어 하기가 늘 켜진 채 늘 실패했고, 저장 경로 바꾸기가 '둔 것이 없다' 로 막혔다)
+        rid = cfg['runId']
+        st = _journal_state(t, rid)
+        if st is None:
+            return _finish(False, {}, '이 합치기의 기록이 모을 곳에 없습니다 — 이어 하거나 되돌릴 것이 없습니다', cmd='resume', runId=rid,
+                           gone=True, finished=True, undone=True, did=False)
+        path, metas, flags = st
+        meta = next((m for m in metas if m.get('op') == 'run' and m.get('state') == 'start'), None)
+        rcfg = norm_cfg((meta or {}).get('cfg') or {})
+        why = ('이 합치기는 이미 되돌렸습니다' if flags['undone'] else
+               '이 합치기는 되돌리는 중에 멈췄습니다 — 되돌리기를 다시 누르면 이어서 되돌립니다' if flags['undoing'] else
+               '이 합치기는 이미 끝나 있었습니다(앱이 끝나며 마지막 알림을 받지 못함) — 기록을 맞췄습니다')
+        return _finish(False, {}, why, cmd='resume', runId=rid, finished=True, undone=flags['undone'], did=_journal_did(path),
+                       **{k: v for k, v in _run_info(rcfg, None, '').items() if k != 'did'})
     if not found:
         return _finish(False, {}, '이어 할 합치기가 없습니다', cmd='resume')
     path, metas, ents = found
@@ -3262,13 +3525,17 @@ def cmd_undo(cfg: dict) -> dict:
         tmp = os.path.join(os.path.dirname(to), '%s%d.part' % (UNDO_TMP, os.getpid()))
         _unlink_quiet(tmp)
         try:
-            org.clone_or_copy(frm, tmp)
+            org.clone_or_copy(frm, tmp)   # ★ 확장 속성 · 플래그도 함께(검토 9회차)
             if sha256_of(tmp) != h or not org.publish(tmp, to):
                 _unlink_quiet(tmp)
                 return False
         except BaseException:
             _unlink_quiet(tmp)
             raise
+        lost = org.xattr_diff(frm, to)
+        if lost:   # 받지 않는 디스크 — 확장 속성이 남은 쪽(frm)을 치우지 않는다
+            log('제자리에 돌려놓았지만 확장 속성(%s)을 옮기지 못해 사본도 그대로 둡니다 — %s' % (', '.join(lost[:4]), frm), 'warning')
+            return True
         try:
             discard(frm)
         except OSError as ex:
@@ -3378,6 +3645,20 @@ def cmd_undo(cfg: dict) -> dict:
                     marks.append(e)   # 걸음 표시는 끝에 — 그 계정의 것이 모두 되돌려졌을 때만 돌려놓는다
                 elif op == 'rmdir':
                     os.makedirs(src, exist_ok=True)
+                    # ★ 지울 때 적어 둔 폴더의 확장 속성을 다시 단다(없는 것만 — 그 사이 생긴 값은 덮지 않는다 · 검토 9회차)
+                    have = org.xattrs(src) if e.get('xattrs') else {}
+                    for n, b64 in (e.get('xattrs') or {}).items():
+                        if n not in have:
+                            org.set_xattr(src, n, base64.b64decode(b64))
+                    done_seq(seq)
+                elif op == 'xattr':
+                    # 이 판이 모을 곳의 파일 · 폴더에 단 확장 속성 — 그 사이 바뀌지 않은 것만 뗀다
+                    if os.path.lexists(dst):
+                        have = org.xattrs(dst)
+                        for n, vh in (e.get('names') or {}).items():
+                            if n in have and hashlib.sha256(have[n]).hexdigest() == vh:
+                                org.remove_xattr(dst, n)
+                    done_seq(seq)
                 elif op == 'copy':
                     if same(dst, h):
                         # ★ 이 판이 만든 사본 — 받은 곳에 원본이 같은 지문으로 그대로 있을 때만 치운다(휴지통으로). 받은 곳 것이 없거나

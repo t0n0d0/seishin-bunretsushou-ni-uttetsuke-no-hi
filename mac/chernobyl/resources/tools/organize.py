@@ -244,8 +244,176 @@ def _lib():
     return _libc or None
 
 
+# ── 확장 속성(xattr) — 파인더 설명(Finder comment) · kMDItemWhereFroms(글 주소) · com.hanishiki.exif(EXIF 를 다 쓴 표시) ·
+#   폴더의 com.hanishiki.profile_url / banner_url 같은 것. ★ 다른 디스크로의 복사(clonefile 이 안 되는 곳)는 예전엔 데이터만 옮겨
+#   이것들을 모두 잃었다(검토 9회차) — copyfile(3) 로 메타데이터(확장 속성 · 플래그 · 권한 · 시각)를 함께 옮긴다.
+COPYFILE_ACL, COPYFILE_STAT, COPYFILE_XATTR = 1 << 0, 1 << 1, 1 << 2
+COPYFILE_METADATA = COPYFILE_ACL | COPYFILE_STAT | COPYFILE_XATTR
+XATTR_NOFOLLOW = 0x0001
+# 견주지 않는 시스템의 것 — 디스크 · 시스템이 스스로 달거나(출처 · 격리 · 마지막 연 때) 사용자 프로그램이 쓸 수 없는 것
+XATTR_SKIP = frozenset({'com.apple.provenance', 'com.apple.quarantine', 'com.apple.macl', 'com.apple.rootless',
+                        'com.apple.lastuseddate#PS', 'com.apple.decmpfs', 'com.apple.cprotect', 'com.apple.TextEncoding'})
+_sysc = None
+
+
+def _sys():
+    """copyfile · listxattr 용 libSystem — clonefile 의 _lib 과 따로(시험이 clonefile 만 막아도 메타데이터는 옮긴다)."""
+    global _sysc
+    if _sysc is None and sys.platform == 'darwin':
+        try:
+            c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            c.copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+            c.copyfile.restype = ctypes.c_int
+            c.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            c.listxattr.restype = ctypes.c_ssize_t
+            c.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+            c.getxattr.restype = ctypes.c_ssize_t
+            c.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+            c.setxattr.restype = ctypes.c_int
+            c.removexattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+            c.removexattr.restype = ctypes.c_int
+            _sysc = c
+        except (OSError, AttributeError):
+            _sysc = False
+    return _sysc or None
+
+
+def _xerr(path: str):
+    e = ctypes.get_errno()
+    return OSError(e, os.strerror(e), path)
+
+
+def xattrs(path: str) -> dict:
+    """링크를 따라가지 않고 path 의 확장 속성 {이름: 바이트} — 시스템의 것(XATTR_SKIP)은 뺀다. 지원하지 않는 디스크면 {}."""
+    out = {}
+    c = _sys()
+    if c is None:
+        if not hasattr(os, 'listxattr'):
+            return out
+        try:
+            for n in os.listxattr(path, follow_symlinks=False):
+                if n not in XATTR_SKIP:
+                    out[n] = os.getxattr(path, n, follow_symlinks=False)
+        except OSError as ex:
+            if ex.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return {}
+            raise
+        return out
+    p = os.fsencode(path)
+    for _try in range(3):
+        n = c.listxattr(p, None, 0, XATTR_NOFOLLOW)
+        if n < 0:
+            ex = _xerr(path)
+            if ex.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+                return {}
+            raise ex
+        if n == 0:
+            return out
+        buf = ctypes.create_string_buffer(n)
+        m = c.listxattr(p, buf, n, XATTR_NOFOLLOW)
+        if m >= 0:
+            break
+        if ctypes.get_errno() != errno.ERANGE:   # 그 사이 늘었다 — 다시 잰다
+            raise _xerr(path)
+    else:
+        raise OSError(errno.ERANGE, os.strerror(errno.ERANGE), path)
+    for raw in buf.raw[:m].split(b'\0'):
+        if not raw:
+            continue
+        name = raw.decode('utf-8', 'surrogateescape')
+        if name in XATTR_SKIP:
+            continue
+        sz = c.getxattr(p, raw, None, 0, 0, XATTR_NOFOLLOW)
+        if sz < 0:
+            if ctypes.get_errno() == getattr(errno, "ENOATTR", 93):
+                continue
+            raise _xerr(path)
+        vb = ctypes.create_string_buffer(max(sz, 1))
+        got = c.getxattr(p, raw, vb, sz, 0, XATTR_NOFOLLOW)
+        if got < 0:
+            if ctypes.get_errno() == getattr(errno, "ENOATTR", 93):
+                continue
+            raise _xerr(path)
+        out[name] = vb.raw[:got]
+    return out
+
+
+def set_xattr(path: str, name: str, value: bytes) -> None:
+    c = _sys()
+    if c is None:
+        os.setxattr(path, name, value, follow_symlinks=False)
+        return
+    if c.setxattr(os.fsencode(path), name.encode('utf-8', 'surrogateescape'), value, len(value), 0, XATTR_NOFOLLOW) != 0:
+        raise _xerr(path)
+
+
+def remove_xattr(path: str, name: str) -> None:
+    c = _sys()
+    if c is None:
+        os.removexattr(path, name, follow_symlinks=False)
+        return
+    if c.removexattr(os.fsencode(path), name.encode('utf-8', 'surrogateescape'), XATTR_NOFOLLOW) != 0:
+        raise _xerr(path)
+
+
+def xattr_diff(src: str, dst: str) -> list:
+    """src 의 (시스템 것을 뺀) 확장 속성 중 dst 에 없거나 값이 다른 이름들. 읽지 못하면 ['?읽지 못함: …']."""
+    try:
+        a = xattrs(src)
+        if not a:
+            return []
+        b = xattrs(dst)
+    except OSError as ex:
+        return ['?%s' % (ex.strerror or ex)]
+    return sorted(n for n, v in a.items() if b.get(n) != v)
+
+
+def carry_xattrs(src: str, dst: str) -> tuple:
+    """src 의 확장 속성 중 dst 에 없는 것만 dst 에 단다(있는 값은 덮지 않는다). ({단 이름: 값}, 값이 달라 두고 온 이름들)."""
+    a = xattrs(src)
+    if not a:
+        return {}, []
+    b = xattrs(dst)
+    added, differ = {}, []
+    for n, v in sorted(a.items()):
+        if n not in b:
+            set_xattr(dst, n, v)
+            added[n] = v
+        elif b[n] != v:
+            differ.append(n)
+    return added, differ
+
+
+def copy_meta(src: str, dst: str) -> None:
+    """src 의 메타데이터(확장 속성 · 리소스 포크 · 플래그 · 권한 · 시각)를 dst 에 — copyfile(3) COPYFILE_METADATA. 안 되면 확장 속성을
+    하나씩 + copystat. ★ 잠금(uchg) · 덧붙이기만(uappnd) 플래그는 옮기지 않는다(옮기면 임시 이름을 달 수도, 되돌릴 때 치울 수도 없다)."""
+    c = _sys()
+    done = False
+    if c is not None:
+        done = c.copyfile(os.fsencode(src), os.fsencode(dst), None, COPYFILE_METADATA) == 0
+    if not done:
+        for n, v in xattrs(src).items():
+            try:
+                set_xattr(dst, n, v)
+            except OSError:
+                pass
+        try:
+            import shutil
+            shutil.copystat(src, dst, follow_symlinks=False)
+        except OSError:
+            pass
+    try:
+        fl = getattr(os.lstat(dst), 'st_flags', 0)
+        lock = fl & (stat.UF_IMMUTABLE | stat.UF_APPEND | getattr(stat, 'SF_IMMUTABLE', 0) | getattr(stat, 'SF_APPEND', 0))
+        if lock:
+            os.chflags(dst, fl & ~lock, follow_symlinks=False)
+    except (OSError, AttributeError, NotImplementedError):
+        pass
+
+
 def clone_or_copy(src: str, tmp: str) -> str:
-    """src → tmp(새 이름). APFS 면 clonefile, 아니면 1MB 씩 복사(STOP 을 보며). 시각은 원본대로. 'clone' | 'copy'."""
+    """src → tmp(새 이름). APFS 면 clonefile, 아니면 1MB 씩 복사(STOP 을 보며) + 메타데이터(확장 속성 · 플래그 — copy_meta).
+    시각은 원본대로. 'clone' | 'copy'."""
     lib = _lib()
     if lib is not None:
         try:
@@ -263,6 +431,10 @@ def clone_or_copy(src: str, tmp: str) -> str:
             if not b:
                 break
             fo.write(b)
+    try:
+        copy_meta(src, tmp)
+    except OSError:
+        pass   # 확장 속성을 받지 않는 디스크 — 옮기기는 xattr_diff 로 보고 받은 곳 것을 둔다
     st = os.stat(src)
     os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
     return 'copy'

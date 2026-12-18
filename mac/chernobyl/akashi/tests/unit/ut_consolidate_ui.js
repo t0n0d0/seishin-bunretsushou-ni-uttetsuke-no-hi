@@ -7,6 +7,8 @@
 //   did 는 도우미가 일지로 잰 것 · 12 '앱이 아는 곳 불러오기' 의 답을 다른 잼이 가로채지 않음(요청 번호)
 // 검토 8회차(2026-12-18): 16 같은 폴더의 다른 이름(aliases — Downloads · downloads)을 쓰는 탭 · 内閣会 감시도 저장 경로 바꾸기 · 되돌리기 ·
 //   17 모을 곳의 링크(다른 이름)인 받은 곳은 빼고 보낸다
+// 검토 9회차(2026-12-18): 18 정리하기 받은 곳도 다른 이름(aliases)으로 찾는다 · 19 아무것도 두기 전에 멈춘 새 판은 마지막 합치기를
+//   갈아 치우지 않는다(pending 으로 이어 하기) · 20 미리 살피다 멈춤 · 21 끝나 있던 판(마지막 'done' 을 못 받음)을 도우미의 답으로 맞춘다
 
 function check(name, ok, detail) {
     print((ok ? '  ✔ ' : '  ✘ ') + name + (ok || detail === undefined ? '' : '  — ' + JSON.stringify(detail)));
@@ -276,4 +278,90 @@ roots([{ path: '/d/T', exists: true, present: true, id: '4:9', chain: ['4:9', '4
 check('17 불러오기 — 모을 곳(과 그 링크)은 꺼서 넣고 다른 곳은 켠다',
       consConf.sources.length === 2 && consConf.sources.find(s => s.path === '/d/T').on === false && consConf.sources.find(s => s.path === '/d/A').on === true
       && _consSame('/d/Tlink', consConf.target), consConf.sources);
+// ── 18. 정리하기 받은 곳이 받은 곳의 다른 이름(/H/Downloads ↔ 기록의 /H/downloads)으로 적혀 있어도 저장 경로 바꾸기가 고친다
+reset();
+roots([{ path: '/H/downloads', exists: true, present: true, id: '1:50', chain: ['1:50', '1:2', '1:1'], aliases: ['/H/Downloads'] }]);
+el('twitter-path').value = '/H/downloads';
+organizeConf.overrides = { 'twitter:alice': { source: '/H/Downloads/twitter/alice' }, 'twitter:zed': { source: '/H/Other/twitter/zed' } };
+organizeRules = [{ id: 'q1', platform: 'twitter', target: 'w', source: '/H/Downloads/x/w' }];
+consConf.last = { runId: 'r18', target: '/V/All', mode: 'move', at: 1, stopped: false, undone: false, sources: ['/H/downloads'],
+                  platforms: ['twitter'], home: '/H', did: true };
+CONFIRMS.length = 0;
+consolidateRepath();
+check('18 다른 이름으로 적힌 정리하기 받은 곳 · 규칙도 모을 곳의 같은 자리로(확인 창에 함께) · 다른 곳은 그대로',
+      el('twitter-path').value === '/V/All' && organizeConf.overrides['twitter:alice'].source === '/V/All/twitter/alice'
+      && organizeRules[0].source === '/V/All/twitter/w' && organizeConf.overrides['twitter:zed'].source === '/H/Other/twitter/zed'
+      && /정리하기 받은 곳 \(twitter:alice\)/.test(CONFIRMS[0] || ''), [organizeConf.overrides, organizeRules, CONFIRMS]);
+
+// ── 19. 앞 판(RA)이 옮긴 뒤 새 판(RB)이 아무것도 두기 전에 멈춤 — 마지막 합치기는 RA(저장 경로 기록 포함) · RB 는 이어 하기로(pending)
+reset();
+el('twitter-path').value = '/A';
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'RA', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H' });
+ev({ ev: 'done', cmd: 'run', ok: true, runId: 'RA', counts: { placed: 10 }, sources: ['/A'], platforms: ['twitter'], home: '/H', did: true });
+consolidateRepath();
+check('19 (준비) RA 의 저장 경로 바꾸기 기록', consConf.last.runId === 'RA' && !!consConf.last.repath && el('twitter-path').value === '/T', consConf.last);
+ev({ ev: 'start', cmd: 'run', runId: 'RB', target: '/T', mode: 'move', sources: ['/B'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: false, stopped: true, runId: 'RB', why: '중지했습니다', counts: { placed: 0, same: 1500 }, sources: ['/B'],
+     platforms: ['twitter'], home: '/H', did: false });
+check('19 멈춘 빈 새 판 — 마지막 합치기는 RA 그대로(저장 경로 기록 포함) · RB 는 이어 할 판(pending)',
+      consConf.last.runId === 'RA' && !!consConf.last.repath && consConf.last.did === true && !consConf.last.stopped
+      && consConf.pending && consConf.pending.runId === 'RB' && consConf.pending.stopped === true, [consConf.last, consConf.pending]);
+check('19 되돌리기는 RA · 이어 하기는 RB · 두 단추 모두 켜짐', _consLastReq()[0].runId === 'RA' && _consLastReq(true)[0].runId === 'RB'
+      && el('cons-undo-btn').disabled === false && el('cons-resume-btn').disabled === false, [_consLastReq(), _consLastReq(true)]);
+ev({ ev: 'start', cmd: 'resume', runId: 'RB', target: '/T', mode: 'move', sources: ['/B'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'resume', ok: false, stopped: true, runId: 'RB', why: '중지했습니다', counts: { placed: 0 }, sources: ['/B'], platforms: ['twitter'], home: '/H', did: false });
+check('19 이어 하기도 아무것도 두기 전에 멈춤 — 여전히 RA · RB pending', consConf.last.runId === 'RA' && !!consConf.last.repath
+      && consConf.pending && consConf.pending.runId === 'RB', [consConf.last, consConf.pending]);
+ev({ ev: 'start', cmd: 'resume', runId: 'RB', target: '/T', mode: 'move', sources: ['/B'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'resume', ok: true, runId: 'RB', counts: { placed: 3 }, sources: ['/B'], platforms: ['twitter'], home: '/H', did: true });
+check('19 이어 하기가 둔 것이 있으면 RB 가 마지막 합치기 · pending 없음', consConf.last.runId === 'RB' && consConf.last.did === true
+      && !consConf.pending && !consConf.last.fallback, [consConf.last, consConf.pending]);
+// 'done' 을 받지 못한 새 판(앱 종료) → 이어 하기가 일지로 보아도 한 일이 없음 — 앞 판으로 돌아간다
+consConf.last.repath = { target: '/T', tabs: [], watches: [] };
+ev({ ev: 'start', cmd: 'run', runId: 'RC', target: '/T', mode: 'move', sources: ['/C'], platforms: ['twitter'], home: '/H', did: false });
+_consRunning = false;
+check('19 (준비) start 만 온 RC — 마지막 합치기 자리에(앞 판을 fallback 으로)', consConf.last.runId === 'RC' && consConf.last.fallback
+      && consConf.last.fallback.runId === 'RB', consConf.last);
+ev({ ev: 'start', cmd: 'resume', runId: 'RC', target: '/T', mode: 'move', sources: ['/C'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'resume', ok: true, runId: 'RC', counts: { placed: 0 }, sources: ['/C'], platforms: ['twitter'], home: '/H', did: false });
+check('19 한 일 없이 끝난 이어 하기 — 앞 판(RB · 저장 경로 기록)으로 · pending 없음', consConf.last.runId === 'RB' && !!consConf.last.repath && !consConf.pending,
+      [consConf.last, consConf.pending]);
+
+// ── 20. 미리 살피는 중에 멈춤 — '미리 살피다 멈춤' · 100% 막대 · 미리 본 숫자 없음 · 마지막 합치기 그대로
+reset();
+consConf.last = { runId: 'r20', target: '/T', mode: 'copy', at: 1, stopped: false, undone: false, sources: ['/A'], platforms: ['twitter'], home: '/H', did: true };
+const b20 = JSON.stringify(consConf.last);
+_consRunning = true; _consCmd = 'run';
+el('cons-progress-fill').style.width = '0%'; el('cons-kv-same').textContent = '0';
+ev({ ev: 'plan', ok: false, cmd: 'run', stopped: true, why: '미리 살피는 중에 멈췄습니다 — 아무것도 옮기거나 복사하지 않았습니다', totals: { same: 506 } });
+ev({ ev: 'done', cmd: 'run', ok: false, stopped: true, planStop: true, counts: {}, why: '미리 살피는 중에 멈췄습니다 — 아무것도 옮기거나 복사하지 않았습니다' });
+check("20 미리 살피다 멈춤 — 상태 글 · 막대는 0% · '같음' 숫자 0 · 마지막 합치기 그대로",
+      el('cons-meta').textContent === '미리 살피다 멈춤' && el('cons-progress-fill').style.width === '0%' && el('cons-kv-same').textContent === '0'
+      && JSON.stringify(consConf.last) === b20, [el('cons-meta').textContent, el('cons-progress-fill').style.width, el('cons-kv-same').textContent]);
+check("20 '합치지 못했습니다' · '시작하지 못했습니다' 가 아니라 멈춤으로 알린다", !LOGS.some(l => /합치지 못했습니다|시작하지 못했습니다/.test(l))
+      && LOGS.some(l => l.indexOf('미리 살피는 중에 멈췄습니다') >= 0), LOGS);
+
+// ── 21. 마지막 'done' 을 받지 못한 판(앱 종료) — 이어 하기에 도우미가 '이미 끝남'(finished · 일지로 잰 did)으로 답하면 그대로 맞춘다
+reset();
+el('twitter-path').value = '/A';
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r21', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+_consRunning = false;
+_consButtons();   // 앱을 다시 켠 뒤처럼
+check('21 (준비) start 만 온 판 — 멈춤 · did=false · 이어 하기 켜짐', consConf.last.stopped === true && consConf.last.did === false
+      && el('cons-resume-btn').disabled === false, consConf.last);
+ev({ ev: 'done', cmd: 'resume', ok: false, runId: 'r21', finished: true, undone: false, did: true, counts: {}, sources: ['/A'], platforms: ['twitter'],
+     home: '/H', why: '이 합치기는 이미 끝나 있었습니다(앱이 끝나며 마지막 알림을 받지 못함) — 기록을 맞췄습니다' });
+const vis21 = el('cons-after').hidden === false;
+check("21 끝나 있던 판 — 멈춤을 풀고(이어 하기 꺼짐) 일지로 잰 did · '저장 경로 바꾸기' 가 보인다 · 되돌리기는 켜짐",
+      consConf.last.runId === 'r21' && consConf.last.stopped === false && consConf.last.did === true && el('cons-resume-btn').disabled === true
+      && el('cons-undo-btn').disabled === false && vis21, [consConf.last, vis21]);
+CONFIRMS.length = 0;
+consolidateRepath();
+check('21 저장 경로 바꾸기가 그 판으로 바꾼다(둔 것이 없다고 막지 않음)', el('twitter-path').value === '/T' && !LOGS.some(l => l.indexOf('둔 것이 없어') >= 0), LOGS);
+check("21 '합치지 못했습니다' 로 알리지 않는다", !LOGS.some(l => l.indexOf('합치지 못했습니다') >= 0), LOGS);
+ev({ ev: 'done', cmd: 'resume', ok: false, runId: 'r21', finished: true, undone: true, did: false, counts: {}, why: '이 합치기는 이미 되돌렸습니다' });
+check('21 되돌린 판이라고 답하면 — 되돌림으로 적고 이어 하기 · 되돌리기 모두 꺼짐', consConf.last.undone === true && el('cons-resume-btn').disabled === true
+      && el('cons-undo-btn').disabled === true, consConf.last);
 print('END');
