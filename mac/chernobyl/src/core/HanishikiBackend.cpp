@@ -24111,7 +24111,11 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
             }
             if (closed && stopWait.elapsed() > 15000) {
                 p.kill();
-                p.waitForFinished(3000);
+                // ★ 내린 도우미가 정말 끝날 때까지(느린 NAS · 외장의 I/O 에 걸리면 SIGKILL 도 늦다) 실행 표시를 내리지 않는다 — 곧바로 누른
+                //   이어 하기가 옛 도우미가 쥔 잠금에 걸리지 않게(검토 7회차). 그래도 끝나지 않으면 알리고 놓는다(도우미는 잠금에 걸리면
+                //   그 판을 이어 할 수 있게 둔 채 '바쁨' 으로 알린다)
+                if (!p.waitForFinished(3000) && !p.waitForFinished(30000))
+                    log("합치기 도우미가 내린 뒤에도 끝나지 않았습니다 — 잠시 뒤 다시 하십시오", "warning", "consolidate");
                 break;
             }
         }

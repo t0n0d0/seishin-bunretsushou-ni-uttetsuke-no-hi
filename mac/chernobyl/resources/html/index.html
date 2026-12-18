@@ -8255,6 +8255,8 @@
                         // ★ 이어 하기는 도우미가 일지로 잰 것(앞 판이 놓은 것) — 'done' 전에 끊긴 판도 놓은 것이 있으면 did(검토 6회차)
                         did: ev.did === true || !!(keep && prev.did),
                         skipped: Array.isArray(ev.skipped) ? ev.skipped.slice() : [] };
+                    // ★ 같은 판을 이어 하면 그 판에 적어 둔 저장 경로 기록(repath)도 그대로 — 되돌릴 때 예전 경로로 돌릴 수 있게(검토 7회차)
+                    if (keep && prev.repath) consConf.last.repath = prev.repath;
                     consolidateSave();
                     _consButtons();
                 }
@@ -8296,7 +8298,8 @@
                     //   도우미가 같은 판의 남은 것부터 이어서 되돌린다(검토 3회차: 멈춰도 '되돌림' 으로 적혀 다시 할 수 없었다)
                     //   도우미를 내린 끝(stopped · failed — 'undo done' 을 적지 못했다)도 같다
                     const partial = !!(ev.partial || ev.stopped || ev.failed);
-                    meta.textContent = partial ? (ev.stopped ? '되돌리기 멈춤' : '일부만 되돌림') : ev.ok ? '되돌림' : '일부만 되돌림';
+                    // ★ needResume — 끊긴 판의 마지막 일을 맞추지 못해 아무것도 되돌리지 않았다(검토 7회차). 이어 하기 · 되돌리기 단추를 그대로 둔다
+                    meta.textContent = ev.needResume ? '이어 하기 먼저' : partial ? (ev.stopped ? '되돌리기 멈춤' : '일부만 되돌림') : ev.ok ? '되돌림' : '일부만 되돌림';
                     let undoneLast = null;
                     if (ev.runId && consConf.last && consConf.last.runId === ev.runId) {
                         if (!partial) { consConf.last.undone = true; undoneLast = consConf.last; }
@@ -8304,7 +8307,8 @@
                         consConf.last = { runId: ev.runId, target: _consNorm(consConf.target), mode: '', at: Date.now(), stopped: false, undone: !partial };
                     }
                     const sum = '제자리로 ' + (c.restored || 0) + '개 · 지운 사본 ' + (c.removed || 0) + '개' + (c.conflicts ? ' · 두고 알린 것 ' + c.conflicts + '개' : '');
-                    if (partial && ev.stopped) appendLog('되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + ')', 'warning', 'consolidate');
+                    if (ev.needResume) appendLog('되돌리지 않았습니다 — ' + _orgEsc(ev.why || '끊긴 합치기를 먼저 이어 하십시오'), 'warning', 'consolidate');
+                    else if (partial && ev.stopped) appendLog('되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + ')', 'warning', 'consolidate');
                     else if (partial) appendLog('되돌리기를 다 하지 못했습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : '') + ')', 'warning', 'consolidate');
                     else appendLog('되돌리기 — ' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : ''), ev.ok ? 'success' : 'warning', 'consolidate');
                     if (undoneLast && undoneLast.repath) _consRepathRestore(undoneLast, c.conflicts || 0);
@@ -8328,6 +8332,7 @@
                             platforms: Array.isArray(ev.platforms) ? ev.platforms.slice() : (prev && prev.platforms) || null,
                             home: ev.home || (prev && prev.home) || '', did: did,
                             skipped: Array.isArray(ev.skipped) ? ev.skipped.slice() : (prev && prev.skipped) || [] };
+                        if (prev && prev.repath) consConf.last.repath = prev.repath;   // 같은 판 — 저장 경로 기록을 잃지 않는다(검토 7회차)
                         if (Array.isArray(ev.skipped) && ev.skipped.length)
                             appendLog('살피지 못한 받은 곳(빠진 디스크 · 읽을 수 없음)은 합치지 않았고 저장 경로 바꾸기에서도 뺍니다 — ' + _orgEsc(ev.skipped.join(' · ')), 'warning', 'consolidate');
                     }   // runId 없는 끝(내림 · 실패) — 'start' 가 적은 '멈춤' 을 그대로 둔다(이어 하기로 마저)

@@ -196,4 +196,34 @@ reply(SENT[1].req, [{ path: '/S1', exists: true, present: true, free: 200 }]);
 reply(SENT[0].req, [{ path: '/S1', exists: false, present: false, free: 0 }]);
 check('12 늦게 온 옛 잼의 답은 새 답의 잰 값(붙어 있나)을 덮지 않는다', _consInfo[_consKeyOf('/S1')].present === true, _consInfo);
 backend = null;
+// ── 13 · 14. 잠그지 못한 이어 하기 · 새 판(검토 7회차) — 도우미는 'start' 를 잠근 뒤에야 보내고, 이어 하기는 runId · stopped 로 끝낸다.
+//   화면은 멈춘 판을 그대로(이어 하기 단추가 켜진 채) 두어야 한다. 새 판은 empty — 앞의 마지막 합치기(저장 경로 기록 포함)를 그대로
+reset();
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r7', target: '/T', mode: 'move', sources: ['/A', '/B'], platforms: ['twitter'], home: '/H' });
+ev({ ev: 'done', cmd: 'run', ok: false, stopped: true, runId: 'r7', why: '중지했습니다', counts: { placed: 4 }, sources: ['/A', '/B'], platforms: ['twitter'], home: '/H' });
+consConf.last.repath = { tabs: { 'twitter-path': '/A' } };
+const before13 = JSON.stringify(consConf.last);
+check('13 (준비) 멈춘 판 — 이어 하기 단추가 켜져 있다', consConf.last.stopped === true && el('cons-resume-btn').disabled === false, consConf.last);
+ev({ ev: 'plan', ok: true, cmd: 'resume', totals: {} });
+ev({ ev: 'done', cmd: 'resume', ok: false, stopped: true, runId: 'r7', why: '다른 합치기가 같은 곳(/T/twitter)을 쓰고 있습니다 — 이 판은 그대로 두었습니다',
+     counts: { placed: 0 }, sources: ['/A', '/B'], platforms: ['twitter'], home: '/H' });
+check('13 잠그지 못한 이어 하기 — 같은 판이 멈춘 채 · 이어 하기 · 되돌리기 단추가 켜진 채', consConf.last.runId === 'r7' && consConf.last.stopped === true
+      && !consConf.last.undone && el('cons-resume-btn').disabled === false && el('cons-undo-btn').disabled === false, consConf.last);
+check('13 받은 곳 · 모드 · 한 일(did) · 저장 경로 기록을 잃지 않는다', consConf.last.mode === 'move' && consConf.last.did === true
+      && consConf.last.sources.join(',') === '/A,/B' && consConf.last.repath && consConf.last.repath.tabs['twitter-path'] === '/A', consConf.last);
+check('13 멈춤으로 알린다(이어 하기로 마저)', LOGS.some(l => l.indexOf('이어 하기') >= 0 && l.indexOf('다른 합치기') >= 0), LOGS.slice(-2));
+LOGS.length = 0;
+ev({ ev: 'plan', ok: true, cmd: 'run', totals: {} });
+ev({ ev: 'done', cmd: 'run', ok: false, empty: true, why: '다른 합치기가 같은 곳(/T/twitter)을 쓰고 있습니다', counts: { placed: 0 } });
+check("14 잠그지 못한 새 판(empty · start 없음) — 앞의 마지막 합치기를 그대로(저장 경로 기록 · 멈춤 포함)", JSON.stringify(Object.assign({}, consConf.last, { at: 0 }))
+      === JSON.stringify(Object.assign(JSON.parse(before13), { at: 0, did: true })) && el('cons-resume-btn').disabled === false, [consConf.last, before13]);
+check('14 합치지 못했다고 알린다', LOGS.some(l => l.indexOf('합치지 못했습니다') >= 0 && l.indexOf('다른 합치기') >= 0), LOGS);
+// 15. 되돌리기가 끊긴 판을 맞추지 못함(needResume) — 그 판을 '되돌림' 으로 적지 않고 이어 하기 단추를 그대로
+LOGS.length = 0;
+ev({ ev: 'done', cmd: 'undo', ok: false, partial: true, needResume: true, runId: 'r7', why: '끊긴 합치기의 마지막 일 1개를 맞추지 못해 되돌리지 않았습니다 — 이어 하기를 먼저',
+     counts: { restored: 0, removed: 0, conflicts: 0, errors: 0 } });
+check("15 needResume — '되돌림' 으로 적지 않고 이어 하기 · 되돌리기 단추가 켜진 채", !consConf.last.undone && consConf.last.stopped === true
+      && el('cons-resume-btn').disabled === false && el('cons-undo-btn').disabled === false && el('cons-meta').textContent === '이어 하기 먼저', [consConf.last, el('cons-meta').textContent]);
+check('15 이어 하기를 먼저 하라고 알린다', LOGS.some(l => l.indexOf('되돌리지 않았습니다') >= 0 && l.indexOf('이어 하기') >= 0), LOGS);
 print('END');

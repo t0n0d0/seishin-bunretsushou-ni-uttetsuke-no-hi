@@ -1560,6 +1560,273 @@ def regressions6(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
+def _undo_clean(jp) -> tuple:
+    """되돌린 판의 일지 — ('undo done' 이 있나, 남은 start · ready seq 들)."""
+    metas, ents = cons.read_journal(jp)
+    return (any(m.get('op') == 'undo' and m.get('state') == 'done' for m in metas),
+            sorted(s for s, e in ents.items() if e.get('state') in ('start', 'ready')))
+
+
+def _media(T: Path) -> list:
+    return [k for k in files(T) if not k.startswith(cons.WORK_DIR) and '.hanishiki_consolidate' not in k]
+
+
+def regressions7(check, work: Path) -> None:
+    """검토 7회차(2026-12-18) — 1 끊긴 판(SIGKILL · 전원)을 이어 하기 없이 되돌리면 끊긴 일까지 맞춰 되돌린다 · 2 잠그지 못한
+    이어 하기는 그 판을 '끝남' 으로 적지 않는다 · 새 판은 잠근 뒤에야 'start'(못 잠그면 empty)."""
+    import fcntl
+    R = work / 'regr7'
+    shutil.rmtree(R, ignore_errors=True)
+    trash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(trash)
+
+    def run_killed(T, sources, mode='move'):
+        try:
+            cons.handle(dict(cmd='run', target=str(T), mode=mode, sources=[{'path': str(p), 'label': l} for p, l in sources]))
+            return False
+        except KeyboardInterrupt:
+            return True
+
+    def ent_states(jp, op):
+        _m, ents = cons.read_journal(jp)
+        return [e.get('state') for e in ents.values() if e.get('op') == op]
+
+    # ── 1a. 같은 디스크 옮기기(이름 바꾸기) — 둘째 파일의 이름을 바꾼 뒤 'done' 전에 죽음 → 바로 되돌리기
+    X = R / 'u_rename'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / 'a.jpg', b'AAA')
+    mk(A / 'twitter' / 'alice' / 'b.jpg', b'BBB')
+    before = snap(A)
+    undo_kill = _kill_on('move', 2)
+    try:
+        killed = run_killed(T, [(A, 'A')])
+    finally:
+        undo_kill()
+    jp = cons.journals(str(T))[0]
+    check('1a (준비) 둘째 파일을 옮긴 뒤 끊김 — 일지에 start 가 남았다', killed and 'start' in ent_states(jp, 'move')
+          and (T / 'twitter' / 'alice' / 'b.jpg').exists(), ent_states(jp, 'move'))
+    d, _p = go('undo', [], T)
+    ud, left = _undo_clean(jp)
+    check('1a 되돌리기 — 끊긴 일(b.jpg)까지 받은 곳으로 · 모을 곳에 남지 않음', d['ok'] and snap(A) == before and not _media(T)
+          and d['counts']['restored'] == 2, (d, snap(A), _media(T)))
+    check("1a 'undo done' 은 남은 start · ready 가 없을 때만", ud and not left, (ud, left))
+
+    # ── 1b. 다른 디스크 옮기기(복사 → 휴지통) — 받은 곳을 휴지통으로 보낸 뒤 'done' 전에 죽음 → 바로 되돌리기
+    X = R / 'u_xdev_trash'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / 'c.jpg', b'CCC')
+    before = snap(A)
+    ino0 = os.lstat(A / 'twitter' / 'alice' / 'c.jpg').st_ino
+    real_mr, real_tt = cons._move_rename, cons.to_trash
+
+    def exdev(_s, _d):
+        raise OSError(errno.EXDEV, 'cross-device')
+
+    def tt_kill_after(path, note=None):
+        real_tt(path, note)
+        raise KeyboardInterrupt
+
+    cons._move_rename, cons.to_trash = exdev, tt_kill_after
+    try:
+        killed = run_killed(T, [(A, 'A')])
+    finally:
+        cons._move_rename, cons.to_trash = real_mr, real_tt
+    jp = cons.journals(str(T))[0]
+    check('1b (준비) 받은 곳이 휴지통에만 있다', killed and not (A / 'twitter' / 'alice' / 'c.jpg').exists()
+          and 'start' in ent_states(jp, 'move'), ent_states(jp, 'move'))
+    d, _p = go('undo', [], T)
+    ud, left = _undo_clean(jp)
+    check('1b 되돌리기 — 휴지통의 그 파일(같은 inode)이 제자리로 · 모을 곳의 사본은 치움', d['ok'] and snap(A) == before
+          and os.lstat(A / 'twitter' / 'alice' / 'c.jpg').st_ino == ino0 and not _media(T) and ud and not left, (d, snap(A), _media(T), left))
+
+    # ── 1c. 다른 디스크 옮기기 — 모을 곳에 놓은 뒤 휴지통으로 보내기 전에 죽음 → 되돌리기는 받은 곳을 휴지통으로 보내지 않고 사본만 치운다
+    X = R / 'u_xdev_placed'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / 'd.jpg', b'DDD')
+    before = snap(A)
+    ino0 = os.lstat(A / 'twitter' / 'alice' / 'd.jpg').st_ino
+
+    def tt_kill_before(path, note=None):
+        raise KeyboardInterrupt
+
+    cons._move_rename, cons.to_trash = exdev, tt_kill_before
+    try:
+        killed = run_killed(T, [(A, 'A')])
+    finally:
+        cons._move_rename, cons.to_trash = real_mr, real_tt
+    jp = cons.journals(str(T))[0]
+    trash_before = snap(trash) if trash.exists() else {}
+    d, _p = go('undo', [], T)
+    ud, left = _undo_clean(jp)
+    check('1c (준비) 모을 곳에 놓고 받은 곳은 그대로인 채 끊김', killed and (A / 'twitter' / 'alice' / 'd.jpg').exists())
+    check('1c 되돌리기 — 받은 곳 그 파일(같은 inode)은 그대로 · 모을 곳의 사본만 휴지통으로', d['ok'] and snap(A) == before
+          and os.lstat(A / 'twitter' / 'alice' / 'd.jpg').st_ino == ino0 and not _media(T) and d['counts']['removed'] == 1
+          and ud and not left, (d, snap(A), _media(T), left, trash_before))
+
+    # ── 1d. 같은 파일을 휴지통으로(trash) 보낸 뒤 'done' 전에 죽음 → 바로 되돌리기 — 받은 곳 둘 다 처음 그대로
+    X = R / 'u_trash'
+    A, B, T = X / 'A', X / 'B', X / 'T'
+    mk(A / 'twitter' / 'alice' / '1.jpg', b'SAME')
+    mk(B / 'twitter' / 'alice' / '1.jpg', b'SAME')
+    before = {k: snap(X / k) for k in ('A', 'B')}
+    undo_kill = _kill_on('trash')
+    try:
+        killed = run_killed(T, [(A, 'A'), (B, 'B')])
+    finally:
+        undo_kill()
+    jp = cons.journals(str(T))[0]
+    check('1d (준비) 받은 곳 B 의 같은 파일이 휴지통에만 있다', killed and not (B / 'twitter' / 'alice' / '1.jpg').exists()
+          and 'start' in ent_states(jp, 'trash'), ent_states(jp, 'trash'))
+    d, _p = go('undo', [], T)
+    ud, left = _undo_clean(jp)
+    check('1d 되돌리기 — 휴지통으로 간 받은 곳 파일까지 제자리로(받은 곳 둘 다 처음 그대로 · 모을 곳 비움)',
+          d['ok'] and all(snap(X / k) == before[k] for k in before) and not _media(T) and ud and not left,
+          (d, {k: snap(X / k) for k in before}, _media(T), left))
+
+    # ── 1e. 장부 합치기 · 숨은 장부 합치기 — 바꿔 끼운 뒤 'done' 전에 죽음 → 바로 되돌리기: 모을 곳 장부는 원본으로, 받은 곳 장부는 그대로
+    kinds = [('union', 'json', '.hanishiki_media_retry_al.json')] + ([('merge', 'xlsx', 'al_complete.xlsx')] if XL else [])
+    for op_name, kind, name in kinds:
+        for after_swap in (True, False):
+            X = R / ('u_%s_%s' % (op_name, 'swapped' if after_swap else 'ready'))
+            A, T = X / 'A', X / 'T'
+            sp, tp = A / 'twitter' / 'alice' / name, T / 'twitter' / 'alice' / name
+            if kind == 'json':
+                mk(sp, json.dumps({'1': {}, '2': {}}).encode())
+                mk(tp, json.dumps({'3': {}}).encode())
+            else:
+                wb_write(sp, ['id', 'tweet_url'], [['1', 'u1'], ['2', 'u2']])
+                wb_write(tp, ['id', 'tweet_url'], [['3', 'u3']])
+            sb, tb = sp.read_bytes(), tp.read_bytes()
+            if after_swap:
+                undo_kill = _kill_on(op_name)
+                try:
+                    killed = run_killed(T, [(A, 'A')])
+                finally:
+                    undo_kill()
+            else:
+                killed = _run_kill_replace([(A, 'A')], T, name, mode='move')
+            jp = cons.journals(str(T))[0]
+            st = ent_states(jp, op_name)
+            check('1e [%s · %s] (준비) 끊긴 판 — 일지에 %s' % (op_name, 'swapped' if after_swap else 'ready', 'ready'),
+                  killed and 'ready' in st and (tp.read_bytes() != tb) == after_swap, (killed, st))
+            d, _p = go('undo', [], T)
+            ud, left = _undo_clean(jp)
+            check('1e [%s · %s] 되돌리기 — 모을 곳 장부는 원본 바이트로 · 받은 곳 장부는 그대로 · undo done 은 남은 것 없을 때'
+                  % (op_name, 'swapped' if after_swap else 'ready'),
+                  d['ok'] and tp.read_bytes() == tb and sp.read_bytes() == sb and ud and not left, (d, left, logs('warning')[-3:]))
+
+    # ── 1f. 끊긴 일을 맞추지 못함(디스크 문제) — 되돌리지 않고 '이어 하기 먼저'(needResume) · 'undo' 를 적지 않음 → 이어 하기는 된다
+    X = R / 'u_unresolved'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / 'a.jpg', b'AAA')
+    mk(A / 'twitter' / 'alice' / 'b.jpg', b'BBB')
+    undo_kill = _kill_on('move', 2)
+    try:
+        run_killed(T, [(A, 'A')])
+    finally:
+        undo_kill()
+    jp = cons.journals(str(T))[0]
+    real_hash = cons.Plan.hash
+
+    def bad_hash(self, p, st=None):
+        raise OSError(errno.EIO, 'I/O error')
+    cons.Plan.hash = bad_hash
+    try:
+        d, _p = go('undo', [], T)
+    finally:
+        cons.Plan.hash = real_hash
+    metas, _e = cons.read_journal(jp)
+    check("1f 맞추지 못하면 되돌리지 않는다 — needResume · 'undo' 기록 없음 · 아무것도 옮기지 않음",
+          not d['ok'] and d.get('needResume') and d.get('runId') and not any(m.get('op') == 'undo' for m in metas)
+          and (T / 'twitter' / 'alice' / 'b.jpg').exists() and '이어 하기' in d.get('why', ''), (d, metas))
+    d2, _p = go('resume', [], T)
+    d3, _p = go('undo', [], T)
+    check('1f 그 뒤 이어 하기 → 되돌리기가 된다(받은 곳 처음 그대로)', d2['ok'] and d3['ok'] and sorted(files(A)) == [
+        'twitter/alice/a.jpg', 'twitter/alice/b.jpg'] and not _media(T), (d2, d3, files(A), _media(T)))
+
+    # ── 2a. 잠금 파일을 쓸 수 없음(chmod 444) — 이어 하기는 그 판을 '끝남' 으로 적지 않고 멈춘 판으로 알린다 → 고친 뒤 이어 하기로 마저
+    X = R / 'r_lock444'
+    A, T = X / 'A', X / 'T'
+    for i in range(30):
+        mk(A / 'twitter' / 'alice' / ('%02d.jpg' % i), b'P%02d' % i)
+    n = [0]
+
+    def after10(op):
+        n[0] += 1
+        return n[0] == 10
+    d1 = _run_stop_after([(A, 'A')], T, after10)
+    rid = d1.get('runId')
+    lock = T / 'twitter' / cons.LOCK_NAME
+    os.chmod(lock, 0o444)
+    try:
+        EVENTS.clear()
+        d2 = cons.handle(dict(cmd='resume', target=str(T), runId=rid))
+        starts = [e for e in EVENTS if e['ev'] == 'start']
+    finally:
+        os.chmod(lock, 0o644)
+    metas, _e = cons.read_journal(cons.journals(str(T))[0])
+    check('2a (준비) 10개 뒤 멈춘 판', d1.get('stopped') and len(_media(T)) == 10, (d1, len(_media(T))))
+    check("2a 쓸 수 없는 잠금 — done 은 cmd=resume · 같은 runId · stopped · ok=false, 'start' 없음", not d2['ok'] and d2.get('cmd') == 'resume'
+          and d2.get('runId') == rid and d2.get('stopped') is True and not starts, (d2, starts))
+    check("2a 일지에 'run done(abandoned)' 을 적지 않는다", not any(m.get('op') == 'run' and m.get('state') == 'done' for m in metas), metas)
+    d3, _p = go('resume', [], T, runId=rid)
+    check('2a 고친 뒤 이어 하기로 마저 — 30개 모두', d3['ok'] and len(_media(T)) == 30, (d3, len(_media(T))))
+
+    # ── 2b. 다른 합치기가 잠금을 쥠(flock) — 이어 하기는 맞추지도 끝남으로 적지도 않는다 → 풀린 뒤 마저
+    X = R / 'r_lockheld'
+    A, T = X / 'A', X / 'T'
+    for i in range(20):
+        mk(A / 'twitter' / 'alice' / ('%02d.jpg' % i), b'Q%02d' % i)
+    n[0] = 0
+    d1 = _run_stop_after([(A, 'A')], T, after10)
+    rid = d1.get('runId')
+    held = open(T / 'twitter' / cons.LOCK_NAME, 'a')
+    fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        d2, _p = go('resume', [], T, runId=rid)
+        # cmd_run 쪽(이어 하기가 맞춘 뒤 다른 것이 잡음)도 — 앞의 맞추기 잠금을 건너뛰게 하고 본다
+        real_le = cons._lock_existing
+        cons._lock_existing = lambda t, ents: ([], '')
+        try:
+            d2b, _p = go('resume', [], T, runId=rid)
+        finally:
+            cons._lock_existing = real_le
+        EVENTS.clear()
+        d4 = cons.handle(dict(cmd='run', target=str(T), mode='copy', sources=[{'path': str(A), 'label': 'A'}]))
+        starts = [e for e in EVENTS if e['ev'] == 'start']
+        js_after = cons.journals(str(T))
+    finally:
+        held.close()
+    metas, _e = cons.read_journal([p for p in cons.journals(str(T)) if rid in p][0])
+    check('2b 잡힌 잠금 — 이어 하기는 stopped · 같은 runId(맞추기 전에 · cmd_run 에서 둘 다)', all(
+        not x['ok'] and x.get('cmd') == 'resume' and x.get('runId') == rid and x.get('stopped') is True and '다른 합치기' in x.get('why', '')
+        for x in (d2, d2b)), (d2, d2b))
+    check("2b 일지에 'run done' 을 적지 않는다", not any(m.get('op') == 'run' and m.get('state') == 'done' for m in metas), metas)
+    check("2b 잠그지 못한 새 판 — 'start' 없이 empty · 기록을 남기지 않는다(화면은 앞 판을 그대로)",
+          not d4['ok'] and d4.get('empty') and not d4.get('runId') and not starts and len(js_after) == 1, (d4, starts, js_after))
+    d3, _p = go('resume', [], T, runId=rid)
+    check('2b 풀린 뒤 이어 하기로 마저 — 20개 모두', d3['ok'] and len(_media(T)) == 20, (d3, len(_media(T))))
+
+    # ── 2c. 새 모을 곳에서 잠그지 못한 새 판 — 이 판이 만든 모을 곳 · 플랫폼 폴더 · 잠금 파일 · 기록을 모두 치운다
+    X = R / 'r_lock_new'
+    A, T = X / 'A', X / 'Tnew'
+    mk(A / 'twitter' / 'alice' / 'x.jpg', b'X')
+    real_flock = org.fcntl.flock
+
+    def busy(*_a):
+        raise OSError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
+    org.fcntl.flock = busy
+    try:
+        EVENTS.clear()
+        d5 = cons.handle(dict(cmd='run', target=str(T), mode='copy', sources=[{'path': str(A), 'label': 'A'}]))
+        starts = [e for e in EVENTS if e['ev'] == 'start']
+    finally:
+        org.fcntl.flock = real_flock
+    check('2c 새 모을 곳 — empty · start 없음 · 만든 모을 곳을 남기지 않는다', not d5['ok'] and d5.get('empty') and not starts
+          and not T.exists(), (d5, starts, snap(T) if T.exists() else None))
+    shutil.rmtree(R, ignore_errors=True)
+
+
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 UI_PRELUDE = r"""
 var window = globalThis;
@@ -1922,6 +2189,7 @@ def main() -> int:
     regressions4(check, work)
     regressions5(check, work)
     regressions6(check, work)
+    regressions7(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash
