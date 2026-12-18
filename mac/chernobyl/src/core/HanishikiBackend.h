@@ -145,6 +145,12 @@ public slots:
     void consolidateBrowse(const QString &fieldId);   // 폴더를 골라 화면의 그 칸에(setConsolidateField)
     // 앱이 아는 저장 뿌리들(+ 화면이 함께 재 달라는 곳 extraJson=[{path,label,tab}]) → 화면 onConsolidateRoots(json)
     void consolidateSuggestRoots(const QString &extraJson);
+    // ★ 합치기 뒤 보류(검토 10회차) — 옮기기(되돌리기) 뒤 그 판의 받은 곳(모을 곳)을 쓰는 内閣会 감시는 사용자가 저장 경로를 바꾸거나 ·
+    //   그대로 다시 켜거나 · 보류를 거둘 때까지 받지 않는다. 목록 → 화면 onConsolidateHolds(json). watchesJson — 화면의 内閣会 감시 목록
+    //   (内閣会가 꺼져 있어도 어느 감시가 쉬는지 보이게)
+    void consolidateHolds(const QString &watchesJson);
+    //   json = {runId?: 그 판의 보류만(없으면 모두), watch?: 'platform\ntarget' — 그 감시만 다시 켬}
+    void consolidateHoldRelease(const QString &json);
     // 대상 목록 '팔로잉에서 가져오기' — 한 사람의 팔로잉(아이디 · 이름)만 모아 화면 onFollowList(json)로.
     //   configJson = 그 탭의 수집 설정(buildBatchConfig) + target(누구의) + max. 받는 파일은 없다.
     void listFollowing(const QString &configJson);
@@ -363,6 +369,16 @@ public:   // ↓ 슬롯도 Q_INVOKABLE 도 아니다 — QWebChannel 은 이것�
     bool consolidateBlocksAny() const;   // 합치기가 어느 플랫폼이든 옮기는 중인가(캡쳐 배달은 플랫폼을 가리지 않고 멈춘다)
 private:
     void consolidateStart(const QString &cmd, const QString &json);
+    // 합치기가 끝난 뒤(메인 스레드) — 보류 · 못 옮긴 캡쳐의 기억 · '새 트윗 확인' 의 기억을 맞춘다(검토 10회차)
+    void consolidateAfterDone(const QJsonObject &done, const QString &mode, const QString &target);
+    void consHoldsLoad();
+    void consHoldsSave();
+    void consHoldsPush();
+    bool naikakukaiWatchHeld(const QJsonObject &watch);
+    // 앱의 임시 디스크에서 못 옮긴 캡쳐를 두는 폴더들(.abiwa_cap) — 배달과 합치기 도우미가 같은 목록을 쓴다
+    QStringList stagedCaptureDirs() const;
+    // '새 트윗 확인' 이 기억한 계정 폴더 · 설정을 버린다(합치기 · 저장 경로가 바뀜) — 다음 수집이 다시 정한다
+    void forgetTwitterSequential(const QString &why);
     // 손으로 시작한 백업 스레드가 끝날 때까지 맥을 붙든다 — t->start() 바로 앞에서 메인 스레드가 부른다.
     void holdAwakeForBackup(QThread *t);
 
@@ -777,7 +793,11 @@ public:
     QPointer<QThread> m_consolidateThread;            // 끌 때 기다린다(aboutToQuit)
     mutable QMutex m_consolidateMutex;
     QSet<QString> m_consolidatePlatforms;             // 지금 옮기는 플랫폼(미리 보기면 비어 있다)
-    QSet<QString> m_consolidateNoted;                 // 内閣会 차례를 미룬다고 이미 적은 플랫폼(15초마다 같은 줄을 쌓지 않게)
+    QSet<QString> m_consolidateNoted;
+    QJsonArray m_consHolds;                           // 합치기 뒤 보류(Common::consHoldsAfterDone) — m_consolidateMutex 로 지킨다 · 파일에 남긴다
+    bool m_consHoldsLoaded = false;
+    QJsonArray m_consUiWatches;                       // 화면의 内閣会 감시 목록(보류 표시용 — 内閣会가 꺼져 있으면 m_naikakukaiWatches 가 비어 있다)
+    QSet<QString> m_consHoldNoted;                    // 보류라 건너뛴다고 이미 적은 감시(같은 줄을 쌓지 않게)                 // 内閣会 차례를 미룬다고 이미 적은 플랫폼(15초마다 같은 줄을 쌓지 않게)
     std::atomic<bool> m_followListRunning{false};
     std::atomic<bool> m_followListRun{false};
     std::atomic<qint64> m_followListPid{0};       // 가져오기가 띄운 트위터 도우미 — 그만 · 끄기가 바로 끊는다

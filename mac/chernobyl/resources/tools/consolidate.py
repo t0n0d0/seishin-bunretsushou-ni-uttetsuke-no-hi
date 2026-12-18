@@ -430,6 +430,20 @@ def trash_slot(path: str) -> str:
         k += 1
 
 
+def _write_json_atomic(path: str, obj) -> None:
+    """JSON 을 같은 폴더의 임시 이름(<이름>.cons.part — 앱의 배달이 캡쳐로 읽지 않는 꼴)에 다 쓰고 디스크에 내린 뒤 바꿔 끼운다."""
+    tmp = path + '.cons.part'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, ensure_ascii=False, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink_quiet(tmp)
+        raise
+
+
 def to_trash(path: str, note=None) -> str:
     """받은 곳의 파일을 휴지통으로(이름 바꾸기만 — 같은 이름이 있으면 'name (2)'). 옮긴 자리를 돌려준다. 못 하면 OSError.
     ★ note(자리) — 옮기기 '전에' 그 자리를 일지에 적게 한다(검토 6회차: 옮긴 뒤 적기 전에 죽으면 이어 하기가 그 일을 버려, 되돌리기가
@@ -763,6 +777,12 @@ def _long_in(row) -> int:
             return j
     return -1
 ROWS_TMP = '.rows'   # 흘려 쓰는 동안 시트 XML 을 모으는 임시 파일 — '<합친 장부 임시 파일>.rows'(모을 곳 디스크 · 이어 하기가 치운다)
+# ★ 앱의 임시 디스크에 남은 '못 옮긴 캡쳐'(.abiwa_cap/<파일> + 옆 기록 <파일>.dest.json {dest, url, …}) — 앱이 그 폴더들을 알려 준다
+#   (handle 이 단다). 옮기기가 끝나면 옆 기록의 dest 가 옮긴 받은 곳 안이면 모을 곳의 같은 자리로 고쳐 적는다(검토 10회차: 배달이 비운
+#   받은 곳에 계정 폴더를 다시 만들어 캡쳐를 놓았다). 일지(staged)에 적어 되돌리기가 예전 값으로 돌린다
+STAGED_DIRS: list = []
+SIDE_SUFFIX = '.dest.json'
+DIM_TMP = '.dim'     # 크기(<dimension>)를 단 장부를 다시 묶는 임시 파일 — '<합친 장부 임시 파일>.dim'(이어 하기가 치운다)
 _TICK = [None]   # Runner.merge 가 단다 — f(알림 글). 없으면 멈춤만 본다
 
 
@@ -806,8 +826,12 @@ class _Rebuild:
             wb = _apply_full(op, self)
             _check('저장하는 중 — %s' % os.path.basename(self.dst))
             wb.save(path)
-            return
-        _stream_rebuild(op, self, meta, path)
+        else:
+            _stream_rebuild(op, self, meta, path)
+        # ★ 시트마다 맞는 <dimension> — 흘려 쓰기(openpyxl 쓰기 전용)는 쓰지 않아 QXlsx 가 lastColumn()=0 으로 읽고 트위터 수집기의 다음
+        #   저장이 22~38칸을 지웠다(검토 10회차). 통째로 쓴 것도 확인해(맞으면 그대로) 모든 장부가 같은 규칙을 지킨다
+        _check('장부 크기 적는 중 — %s' % os.path.basename(self.dst))
+        fix_dimensions(path)
 
 
 def merge_rows(src: str, dst: str):
@@ -1463,6 +1487,216 @@ def _stream_rows(op, job, nws, out_row, new_row, sort_key, style_of, name: str) 
         wt.close()
 
 
+# ── 시트 크기(<dimension>) ─────────────────────────────────────────────────────────────────────────────────────
+# ★ 검토 10회차: openpyxl 쓰기 전용(흘려 쓰기)은 <dimension> 을 쓰지 않는다. QXlsx 는 그 줄이 없고 칸마다 r= 가 있으면 lastColumn()=0
+#   (lastRow 만 맞다)으로 읽고, 트위터 수집기는 그 값(21 아래면 21)까지만 읽어 다시 쓴다 — 합친 뒤 첫 저장에 22~38칸(conversation_id …
+#   quoted_author)이 모든 줄에서 지워졌다. 도우미가 쓰는 장부는 모두 시트마다 맞는 <dimension ref="A1:AL6"/> 을 단다.
+_WS_PART = re.compile(r'^xl/worksheets/[^/]+\.xml$')
+_DIM_ANY = re.compile(rb'<(?:[\w.-]+:)?dimension\b[^>]*?(?:/>|>.*?</(?:[\w.-]+:)?dimension\s*>)', re.S)
+_DIM_REF = re.compile(rb'\bref\s*=\s*"([^"]*)"')
+_SHEETDATA = re.compile(rb'<(?:[\w.-]+:)?sheetData\b')
+_ROOT_WS = re.compile(rb'<(?:([\w.-]+):)?worksheet\b[^>]*>')
+_SHEETPR = re.compile(rb'<(?:[\w.-]+:)?sheetPr\b(?:[^>]*?/>|.*?</(?:[\w.-]+:)?sheetPr\s*>)', re.S)
+_CELL_ROW = re.compile(rb'<(?:[\w.-]+:)?(row|c)\b([^>]*)>')
+_R_REF = re.compile(rb'(?:^|\s)r\s*=\s*"([A-Za-z]*)(\d*)"')
+
+
+def _col_num(letters: bytes) -> int:
+    n = 0
+    for ch in letters.upper():
+        n = n * 26 + (ch - 64)
+    return n
+
+
+def _col_letters(n: int) -> str:
+    s = ''
+    while n > 0:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+_FAST_CELL_COL = re.compile(rb'<c r="([A-Z]{1,3})\d+"')
+_FAST_ROW_CELLS = re.compile(rb'<row r="(\d+)"[^>]*(?<!/)>\s*<c[\s>/]')
+_FAST_ROW_ANY = re.compile(rb'<row r="(\d+)"')
+
+
+def _col_key(letters: bytes) -> tuple:
+    return (len(letters), letters)
+
+
+def _sheet_extent(zf, name: str):
+    """시트 XML 을 바이트로 훑어 (적힌 <dimension> ref | None, 실제 칸의 범위 'A1:AL6' | 'A1'(칸 없음)). 칸에 r= 이 없으면 앞 칸 · 줄의 다음.
+    ★ 빠른 길 — 접두 없는 꼬리표 · 칸마다 r= 이 맨 앞(openpyxl · QXlsx · 엑셀이 쓰는 꼴)이면 칸 글자 · 줄 번호만 C 로 모은다(6만 줄
+      124MB 에 2.7초 → 1초 안팎). 한 조각이라도 그 꼴이 아니면 그 조각은 꼬리표마다 센다."""
+    lo_r = lo_c = None
+    hi_r = hi_c = 0
+    cur_r = cur_c = 0
+    dim = None
+    head_done = False
+    with zf.open(name) as f:
+        carry, n = b'', 0
+        while True:
+            chunk = f.read(1 << 20)
+            n += 1
+            if n % 8 == 0:
+                _check()
+            if not chunk and not carry:
+                break
+            data = carry + chunk
+            if chunk:
+                lt, gt = data.rfind(b'<'), data.rfind(b'>')
+                cut = lt if lt > gt else len(data)
+            else:
+                cut = len(data)
+            if not head_done:
+                m = _SHEETDATA.search(data, 0, cut)
+                if m or not chunk:
+                    hd = _DIM_ANY.search(data, 0, m.start() if m else cut)
+                    if hd:
+                        rm = _DIM_REF.search(hd.group(0))
+                        dim = rm.group(1).decode('ascii', 'replace') if rm else ''
+                    head_done = True
+                elif len(data) > (8 << 20):
+                    head_done = True   # 머리가 8MB 를 넘는 시트는 없다 — 크기 줄을 찾지 않는다
+            seg = data[:cut]
+            cols = _FAST_CELL_COL.findall(seg)
+            n_cells = seg.count(b'<c ') + seg.count(b'<c>') + seg.count(b'<c/>')
+            if n_cells == len(cols) and b':c ' not in seg and b':row ' not in seg:
+                if cols:
+                    letters = set(cols)
+                    lo = _col_num(min(letters, key=_col_key))
+                    hi = _col_num(max(letters, key=_col_key))
+                    rows = [int(x) for x in _FAST_ROW_CELLS.findall(seg)]
+                    if rows:
+                        lo_r = min(rows) if lo_r is None else min(lo_r, min(rows))
+                        hi_r = max(hi_r, max(rows))
+                    lo_c = lo if lo_c is None else min(lo_c, lo)
+                    hi_c = max(hi_c, hi)
+                    lc = _FAST_CELL_COL.match(seg, seg.rfind(b'<c r="'))
+                    if lc:
+                        cur_c = _col_num(lc.group(1))
+                allr = _FAST_ROW_ANY.findall(seg)
+                if allr:
+                    cur_r = int(allr[-1])
+                    if not cols or seg.rfind(b'<row ') > seg.rfind(b'<c '):
+                        cur_c = 0
+            else:
+                for m in _CELL_ROW.finditer(seg):
+                    rr = _R_REF.search(m.group(2))
+                    if m.group(1) == b'row':
+                        cur_r = int(rr.group(2)) if rr and rr.group(2) else cur_r + 1
+                        cur_c = 0
+                        continue
+                    if rr and rr.group(1):
+                        cur_c = _col_num(rr.group(1))
+                        if rr.group(2):
+                            cur_r = int(rr.group(2))
+                    else:
+                        cur_c += 1
+                    lo_r = cur_r if lo_r is None else min(lo_r, cur_r)
+                    lo_c = cur_c if lo_c is None else min(lo_c, cur_c)
+                    hi_r, hi_c = max(hi_r, cur_r), max(hi_c, cur_c)
+            carry = data[cut:]
+            if not chunk:
+                break
+    if lo_r is None:
+        return dim, 'A1'
+    a, b = '%s%d' % (_col_letters(lo_c), lo_r), '%s%d' % (_col_letters(hi_c), hi_r)
+    return dim, a if a == b else '%s:%s' % (a, b)
+
+
+def _dim_norm(ref) -> str:
+    """'A1:A1' 과 'A1' 처럼 같은 범위를 같은 글로(대문자 · '$' 없이)."""
+    if ref is None:
+        return ''
+    ref = ref.replace('$', '').strip().upper()
+    a, _s, b = ref.partition(':')
+    return a if not b or a == b else ref
+
+
+def dimension_bad(path: str) -> str:
+    """장부의 시트마다 <dimension> 이 있고 실제 칸의 범위와 같은가 — '' 이면 맞다(QXlsx · 수집기가 그 크기로 읽는다)."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for name in zf.namelist():
+                if not _WS_PART.match(name):
+                    continue
+                dim, real = _sheet_extent(zf, name)
+                if dim is None:
+                    return '시트의 크기(dimension)가 적혀 있지 않습니다(%s)' % os.path.basename(name)
+                if _dim_norm(dim) != _dim_norm(real):
+                    return '시트의 크기(dimension)가 실제와 다릅니다(%s: %s → %s)' % (os.path.basename(name), dim, real)
+    except InterruptedError:
+        raise
+    except Exception as ex:   # noqa: BLE001
+        return '시트의 크기를 읽지 못했습니다 (%s)' % type(ex).__name__
+    return ''
+
+
+def _with_dimension(head: bytes, ref: str) -> bytes:
+    """시트 XML 의 머리(<sheetData> 앞)에 <dimension ref=…/> 을 스키마 자리에 — sheetPr 바로 뒤(없으면 worksheet 여는 꼬리표 뒤).
+    있던 dimension 은 뺀다."""
+    head = _DIM_ANY.sub(b'', head, count=1)
+    root = _ROOT_WS.search(head)
+    if root is None:
+        raise ValueError('worksheet 꼬리표가 없습니다')
+    pre = (root.group(1) + b':') if root.group(1) else b''
+    tag = b'<' + pre + b'dimension ref="' + ref.encode('ascii') + b'"/>'
+    pr = _SHEETPR.search(head, root.end())
+    at = pr.end() if pr and not head[root.end():pr.start()].strip() else root.end()   # sheetPr 은 맨 앞 자식일 때만
+    return head[:at] + tag + head[at:]
+
+
+def fix_dimensions(path: str) -> bool:
+    """path(xlsx)의 시트마다 실제 칸의 범위로 <dimension> 을 단다 — 이미 맞으면 그대로(False). 바꾸면 같은 폴더의 임시 파일
+    (path + DIM_TMP)에 묶음 전체를 다시 쓰고(다른 부분은 바이트 · 압축 방식 그대로) 디스크에 내린 뒤 바꿔 끼운다(True).
+    ★ 그 사이 끊겨도 path 는 앞의 것 그대로다 — 임시 파일은 이어 하기가 치운다."""
+    import zipfile
+    fixes = {}
+    with zipfile.ZipFile(path) as zf:
+        for name in zf.namelist():
+            if _WS_PART.match(name):
+                dim, real = _sheet_extent(zf, name)
+                if dim is None or _dim_norm(dim) != _dim_norm(real):
+                    fixes[name] = real
+    if not fixes:
+        return False
+    tmp = path + DIM_TMP
+    _unlink_quiet(tmp)
+    try:
+        with zipfile.ZipFile(path) as zin, zipfile.ZipFile(tmp, 'w') as zout:
+            for info in zin.infolist():
+                _check()
+                zi = zipfile.ZipInfo(info.filename, info.date_time)
+                zi.compress_type, zi.external_attr, zi.create_system = info.compress_type, info.external_attr, info.create_system
+                big = info.file_size + 4096 >= zipfile.ZIP64_LIMIT
+                with zin.open(info) as fi, zout.open(zi, 'w', force_zip64=big) as fo:
+                    if info.filename in fixes:
+                        head = b''
+                        while True:
+                            b = fi.read(1 << 16)
+                            head += b
+                            m = _SHEETDATA.search(head)
+                            if m or not b:
+                                break
+                        cut = m.start() if m else len(head)
+                        fo.write(_with_dimension(head[:cut], fixes[info.filename]))
+                        fo.write(head[cut:])
+                    while True:
+                        b = fi.read(1 << 20)
+                        if not b:
+                            break
+                        fo.write(b)
+        _fsync(tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        _unlink_quiet(tmp)
+        raise
+    return True
+
+
 def coverage(src: str, merged: str, want: dict, check: bool = False):
     """받은 곳 장부의 '값이 있는 모든 칸' 이 합친 장부에 담겼나 — 따로 다시 읽어 본다. 담기지 않은 까닭들([] 이면 모두 담김).
     · 표 시트: 머리 위 줄은 모을 곳의 머리 위 줄에 그대로 있어야 · 머리의 칸은 모을 곳 머리에 · 줄마다 같은 ID 의 줄이 있고 값이 있던
@@ -1488,6 +1722,10 @@ def coverage(src: str, merged: str, want: dict, check: bool = False):
         # ★ 시트(차트 시트 포함)와 줄의 높이 · 숨김 · 묶음도 그대로인가(검토 9회차 — 흘려 쓰기가 차트 시트 · 줄 꾸밈을 말없이 버렸다)
         if want.get('sheets') is not None and list(state.get('sheets') or ()) != list(want['sheets']):
             return '시트가 달라졌습니다(%s → %s)' % (', '.join(want['sheets']), ', '.join(state.get('sheets') or ())), gaps
+        # ★ 시트 크기(<dimension>)가 적혀 있고 실제와 같은가 — openpyxl 은 없어도 읽지만 QXlsx(수집기)는 칸 수를 0 으로 본다(검토 10회차)
+        dbad = dimension_bad(merged)
+        if dbad:
+            return dbad, gaps
         if want.get('dst') and want.get('spath'):
             a = _row_attr_counts(want['dst'], want['spath'])
             b = _row_attr_counts(merged, state.get('spath') or '')
@@ -1751,7 +1989,7 @@ def verify_xlsx(path: str, want: dict) -> str:
         return 'ID %d개가 빠졌습니다' % len(want['keys'] - keys)
     if n < want['rows']:
         return '줄이 줄었습니다(%d < %d)' % (n, want['rows'])
-    return ''
+    return dimension_bad(path)   # ★ 시트 크기(<dimension>)도 — 검토 10회차
 
 
 # ── 숨은 장부 합치기 ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -2394,7 +2632,8 @@ class Runner:
         self.run_id = run_id
         self.j = journal
         self.c = {'placed': 0, 'renamed': 0, 'cloned': 0, 'copied': 0, 'same': 0, 'conflict': 0, 'merged': 0, 'merged_rows': 0,
-                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0, 'marks': 0, 'dir_meta': 0}
+                  'kept_as': 0, 'unions': 0, 'trashed': 0, 'rmdir': 0, 'errors': 0, 'kept_source': 0, 'marks': 0, 'dir_meta': 0,
+                  'staged': 0}
         self.meta_warned = 0
         # ★ 'same' 은 이 판이 센 것 — 복사는 같은 바이트라 할 일이 없는 파일을 미리 보기 없이 이 판의 계획에서 센다(화면은 이것만 쓴다 ·
         #   예전엔 앞의 미리 보기 숫자를 섞어 보였다 — 검토 2026-12-11)
@@ -2520,6 +2759,84 @@ class Runner:
             raise
         self.backups[k] = cand
         return cand
+
+    def staged_dest(self, dest: str, roots: list, plats: set) -> str:
+        """못 옮긴 캡쳐의 dest 가 이 판이 걸은 받은 곳의 <플랫폼>/… 안이면 모을 곳의 같은 자리, 아니면 ''. 받은 곳은 글자가 아니라 정체
+        (dev · inode)로 찾는다 — 옆 기록은 다른 철자(링크 · 대소문자)로 적혔을 수 있다. 사이 폴더는 걸을 때 적은 자리(dirmap)로."""
+        cur, parts = os.path.abspath(dest), []
+        while True:
+            up = os.path.dirname(cur)
+            if up == cur:
+                return ''
+            parts.insert(0, os.path.basename(cur))
+            cur = up
+            try:
+                st = os.stat(cur)
+            except OSError:
+                continue
+            root = next((rp for rp, rid in roots if rid == (st.st_dev, st.st_ino)), None)
+            if root is None:
+                continue
+            if len(parts) < 2:
+                return ''
+            plat = ALIASES.get(_nfc(parts[0]).lower())
+            if not plat or plat not in plats:
+                return ''
+            d, rest = os.path.join(root, *parts[:-1]), []
+            tdir = self.p.dirmap.get(d)
+            while tdir is None and d != root:
+                rest.insert(0, os.path.basename(d))
+                d = os.path.dirname(d)
+                tdir = self.p.dirmap.get(d) if d != root else None
+            if tdir is None:
+                tdir, rest = self.p.dirs.resolve(self.target, plat), parts[1:-1]
+            return os.path.join(tdir, *rest, parts[-1])
+
+    def retarget_staged(self) -> None:
+        """옮기기가 끝난 뒤 — 임시 디스크에 남은 캡쳐(STAGED_DIRS)의 옆 기록 dest 를 모을 곳의 같은 자리로(일지 staged — 되돌리면 예전 값).
+        ★ 앱은 합치기가 도는 동안 배달하지 않는다(검토 8회차) — 이 사이 옆 기록을 바꿔도 겨루지 않는다."""
+        roots = []
+        for s in self.p.walked:
+            try:
+                st = os.stat(s['path'])
+            except OSError:
+                continue
+            roots.append((s['path'], (st.st_dev, st.st_ino)))
+        if not roots or not STAGED_DIRS:
+            return
+        plats = set(self.p.cfg.get('platforms') or ())
+        for d in STAGED_DIRS:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for n in names:
+                if not n.endswith(SIDE_SUFFIX) or n.startswith('.'):
+                    continue
+                side = os.path.join(d, n)
+                if os.path.islink(side) or not os.path.isfile(side[:-len(SIDE_SUFFIX)]):
+                    continue
+                try:
+                    with open(side, encoding='utf-8') as f:
+                        rec = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                dest = rec.get('dest') if isinstance(rec, dict) else None
+                if not isinstance(dest, str) or not dest:
+                    continue
+                new = self.staged_dest(dest, roots, plats)
+                if not new or new == dest:
+                    continue
+                seq = self.j.start('staged', src=side, dst=new, before=dest)
+                try:
+                    _write_json_atomic(side, dict(rec, dest=new))
+                except OSError as ex:
+                    self.j.void(seq, why=str(ex.strerror or ex))
+                    log('못 옮긴 캡쳐의 자리를 모을 곳으로 고치지 못했습니다 — %s (%s)' % (side, ex.strerror or ex), 'warning')
+                    continue
+                self.j.done(seq)
+                self.c['staged'] += 1
+                log('못 옮긴 캡쳐(임시 디스크)가 갈 자리를 모을 곳으로 고쳤습니다 — %s → %s' % (dest, new))
 
     def keep_src(self, src: str, why: str) -> None:
         """받은 곳의 파일을 그대로 둔다(휴지통으로 보내지 않는다) — 세고 알린다."""
@@ -3038,7 +3355,7 @@ def _run_info(cfg: dict, plan=None, jpath: str = '') -> dict:
       빠진 곳은 다 합치지 못했으니 뺀다. did — 일지 전체로 잰 '모을 곳에 둔 것이 있나'."""
     walked = plan.walked if plan is not None else (cfg.get('sources') or [])
     info = {'sources': [s['path'] for s in walked], 'platforms': list(cfg.get('platforms') or []),
-            'home': os.path.expanduser('~')}
+            'home': os.path.expanduser('~'), 'mode': 'move' if cfg.get('mode') == 'move' else 'copy'}
     if plan is not None:
         seen = {s['path'] for s in walked}
         info['skipped'] = [s['path'] for s in cfg.get('sources') or [] if s['path'] not in seen]
@@ -3155,7 +3472,7 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
     # ★ 잠근 바로 뒤에 알린다 — 앱이 끝나거나(도우미를 내림) 멈춤이 늦어 'done' 이 오지 않아도 화면이 이 판을 '멈춘 마지막 합치기'
     #   로 적어 둔다(검토 2026-12-11: 끊긴 판 대신 앞 판을 이어 하기 · 되돌리기 했다). 잠그기 전에 알리면 잠그지 못한 새 판이 앞의
     #   마지막 합치기를 갈아 치웠다(검토 7회차)
-    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode, **_run_info(cfg, p, jpath))
+    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, **_run_info(cfg, p, jpath))
     stopped = False
     try:
         log('합치기 시작 — 파일 %d개 · %s (%s)' % (r.files_total, _gb(r.bytes_total), '옮기기' if p.mode == 'move' else '복사'))
@@ -3186,6 +3503,7 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
             r.carry_dirs()   # 폴더의 확장 속성(검토 9회차)
             stopped = STOP.is_set()
         if p.mode == 'move' and not stopped:
+            r.retarget_staged()   # 못 옮긴 캡쳐의 옆 기록 — 옮긴 받은 곳 → 모을 곳(검토 10회차)
             r.remove_empty_dirs()
         r.progress(force=True)
     finally:
@@ -3261,6 +3579,21 @@ def _lock_existing(t: str, ents: dict) -> tuple:
     return locks, ''
 
 
+def _side_rec(side: str) -> dict:
+    """못 옮긴 캡쳐의 옆 기록({dest, url, …}) — 없거나 읽지 못하면 {}."""
+    try:
+        with open(side, encoding='utf-8') as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return rec if isinstance(rec, dict) else {}
+
+
+def _side_dest(side: str) -> str:
+    d = _side_rec(side).get('dest')
+    return d if isinstance(d, str) else ''
+
+
 def _reconcile(t: str, j, ents: dict, hc, for_undo: bool = False) -> tuple:
     """끊긴 판의 'start' · 'ready' 일을 맞춘다 — 이름을 이미 달았으면(같은 지문) 'done', 아니면 'void'(임시 파일 지움).
     이어 하기 · 되돌리기가 함께 쓴다(검토 7회차: 되돌리기가 이것 없이 'done' 만 보아 끊긴 일의 파일을 모을 곳 · 휴지통에 둔 채
@@ -3275,7 +3608,7 @@ def _reconcile(t: str, j, ents: dict, hc, for_undo: bool = False) -> tuple:
         op, src, dst, h = e.get('op'), e.get('src', ''), e.get('dst', ''), e.get('hash', '')
         try:
             tmp = e.get('tmp') or ''
-            for x in ((tmp, tmp + ROWS_TMP) if tmp else ()):   # ★ 장부를 흘려 쓰던 줄 임시 파일(.rows)도 — 검토 8회차
+            for x in ((tmp, tmp + ROWS_TMP, tmp + DIM_TMP) if tmp else ()):   # ★ 장부를 흘려 쓰던 줄 임시 파일(.rows)도 — 검토 8회차
                 if os.path.basename(x).startswith('.cons-') and contains(t, os.path.dirname(x)) \
                         and os.path.isfile(x) and not os.path.islink(x):   # 우리 임시 파일만(모을 곳 안 · 보통 파일)
                     _unlink_quiet(x)
@@ -3287,7 +3620,13 @@ def _reconcile(t: str, j, ents: dict, hc, for_undo: bool = False) -> tuple:
                     trash = ''
                     if op == 'move' and e.get('how') == 'copy' and os.path.isfile(src) and hc.hash(src) == h \
                             and not same_file(src, dst) and not contains(t, src):
-                        if not for_undo:
+                        # ★ Runner.attempt 와 같은 규칙 — 모을 곳의 사본에 확장 속성(파인더 설명 · 글 주소 · EXIF 표시)이 다 옮겨졌을
+                        #   때만 받은 곳 것을 휴지통으로. 아니면 그것이 그 값을 가진 유일한 파일이다: 두고 알린다(검토 10회차)
+                        lost_x = [] if for_undo else org.xattr_diff(src, dst)
+                        if lost_x:
+                            log('받은 곳에 그대로 둡니다 — %s (확장 속성(파인더 설명 · 글 주소 · EXIF 표시)을 모을 곳의 사본에 옮기지 '
+                                '못했습니다(%s))' % (src, ', '.join(lost_x[:4])), 'warning')
+                        elif not for_undo:
                             trash = to_trash(src, lambda cand, s=seq: j.put(seq=s, trash=cand))
                     elif rec_ok:
                         trash = rec
@@ -3327,6 +3666,14 @@ def _reconcile(t: str, j, ents: dict, hc, for_undo: bool = False) -> tuple:
                     if not os.path.lexists(src):
                         lost.append(src)
                         log('휴지통으로 보내다 끊긴 파일을 받은 곳에서도, 적어 둔 휴지통 자리에서도 찾지 못했습니다 — %s' % src, 'warning')
+                    j.void(seq, resumed=True)
+            elif op == 'staged':
+                # 못 옮긴 캡쳐의 옆 기록을 고치다 끊겼다 — 이미 새 자리로 적혀 있으면 끝난 것으로(되돌리기가 예전 값으로 돌리게)
+                if _side_dest(src) == dst:
+                    j.put(seq=seq, state='done', resumed=True)
+                    j.real += 1
+                    fixed += 1
+                else:
                     j.void(seq, resumed=True)
             elif op == 'mark':
                 # 걸음 표시를 이 판 폴더로 옮기다 끊겼다 — 옮겨졌으면 끝난 것으로(되돌리기가 돌려놓게)
@@ -3473,6 +3820,9 @@ def cmd_undo(cfg: dict) -> dict:
         return _finish(False, {}, '되돌릴 합치기가 없습니다', cmd='undo')
     path, metas, ents = found
     run_id = os.path.basename(path)[:-len('.jsonl')]
+    # ★ 그 판의 받은 곳 · 플랫폼 · 방식 · 모을 곳 — 앱이 되돌린 뒤 모을 곳을 쓰는 内閣会 감시를 잠시 멈추고 '새 트윗 확인' 의 기억을 지운다(검토 10회차)
+    rmeta = next((m for m in metas if m.get('op') == 'run' and m.get('state') == 'start'), None)
+    uinfo = dict({k: v for k, v in _run_info(norm_cfg((rmeta or {}).get('cfg') or {}), None, '').items() if k != 'did'}, target=t)
     org._ROOT_STATE.clear()
     ok, why = org.root_state(t)
     if not ok:
@@ -3651,6 +4001,15 @@ def cmd_undo(cfg: dict) -> dict:
                         if n not in have:
                             org.set_xattr(src, n, base64.b64decode(b64))
                     done_seq(seq)
+                elif op == 'staged':
+                    # ★ 못 옮긴 캡쳐의 옆 기록 — 이 판이 고친 자리(dst) 그대로면 예전 자리(before)로(검토 10회차). 이미 배달됐으면(옆 기록
+                    #   없음) 모을 곳의 캡쳐는 그대로 둔다 — 카드가 받은 곳으로 돌아가도 캡쳐는 모을 곳의 그 계정 폴더에 있다(알린다)
+                    rec = _side_rec(src)
+                    if rec.get('dest') == dst and e.get('before'):
+                        _write_json_atomic(src, dict(rec, dest=e['before']))
+                    elif not os.path.lexists(src) and os.path.lexists(dst):
+                        log('못 옮겼던 캡쳐가 합친 뒤 모을 곳에 배달되어 그대로 둡니다 — %s' % dst, 'warning')
+                    done_seq(seq)
                 elif op == 'xattr':
                     # 이 판이 모을 곳의 파일 · 폴더에 단 확장 속성 — 그 사이 바뀌지 않은 것만 뗀다
                     if os.path.lexists(dst):
@@ -3827,10 +4186,10 @@ def cmd_undo(cfg: dict) -> dict:
     if partial:
         why = UNDO_STOPPED if stopped else UNDO_RETRY % c['errors']
         log(why, 'warning')
-        return _finish(False, c, why, cmd='undo', runId=run_id, partial=True, stopped=stopped, conflicts=conflicts[:300])
+        return _finish(False, c, why, cmd='undo', runId=run_id, partial=True, stopped=stopped, conflicts=conflicts[:300], **uinfo)
     return _finish(c['conflicts'] == 0, c,
                    '' if not c['conflicts'] else '되돌리지 못한 것 %d개 — 로그를 보십시오' % c['conflicts'],
-                   cmd='undo', runId=run_id, conflicts=conflicts[:300])
+                   cmd='undo', runId=run_id, conflicts=conflicts[:300], **uinfo)
 
 
 
@@ -3841,6 +4200,8 @@ def handle(raw: dict) -> dict:
     if rid and not RUN_ID_OK.match(rid):
         return _finish(False, {}, 'runId 가 맞지 않습니다', cmd=cmd)
     cfg['runId'] = rid
+    STAGED_DIRS[:] = [os.path.abspath(os.path.expanduser(str(d))) for d in (raw.get('staged_dirs') or [])
+                      if isinstance(d, str) and d.strip()]
     try:
         if cmd == 'plan':
             return cmd_plan(cfg)

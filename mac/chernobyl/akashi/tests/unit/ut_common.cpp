@@ -24,6 +24,9 @@
 #include "utils/HttpClient.h"
 #include "utils/ExcelWriter.h"
 #include "utils/SelfRepair.h"
+#include "xlsxdocument.h"
+#include "xlsxcellrange.h"
+#include <algorithm>
 
 static int g_fail = 0;
 static void check(const char *name, bool ok, const QString &detail = QString())
@@ -696,6 +699,180 @@ static void testCaptureDeliveryGuard()
           QString("both=%1 deliveries=%2 claims=%3").arg(both.load()).arg(deliveries.load()).arg(claims.load()));
 }
 
+// ── 합치기 뒤 보류 · 캡쳐 배달 · '새 트윗 확인'(검토 10회차) ─────────────────────────────────────────────────────────
+static void testConsHolds(const QString &base)
+{
+    const QString R = base + "/holds";
+    QDir().mkpath(R + "/A/twitter/alice/captures");
+    QDir().mkpath(R + "/A/pixiv/1_p");
+    QDir().mkpath(R + "/T/twitter/alice");
+    QDir().mkpath(R + "/B");
+    QFile::link(R + "/A", R + "/A-link");   // 같은 폴더의 다른 이름(링크)
+    const QString A = R + "/A", T = R + "/T", L = R + "/A-link";
+    // 3. 옮기기 start → 받은 곳 보류
+    QJsonObject start{{"ev", "start"}, {"cmd", "run"}, {"runId", "r1"}, {"mode", "move"}, {"did", true},
+                      {"sources", QJsonArray{A}}, {"platforms", QJsonArray{"twitter"}}};
+    QJsonArray h = Common::consHoldsAfterDone({}, start, QString(), T);
+    check("보류 — 옮기기가 시작하면 그 판의 받은 곳(그 플랫폼)을 보류", h.size() == 1 && h[0].toObject()["kind"] == "move"
+          && Common::consHoldMatches(h, "twitter", A, "twitter\ncarol"));
+    check("보류 — 다른 철자(링크) · 옛 이름(x) · 끝의 '/' 도 같은 곳", Common::consHoldMatches(h, "x", L + "/", "twitter\ncarol"));
+    check("보류 — 다른 플랫폼 · 다른 곳 · 모을 곳은 보류가 아니다", !Common::consHoldMatches(h, "bluesky", A) && !Common::consHoldMatches(h, "twitter", R + "/B")
+          && !Common::consHoldMatches(h, "twitter", T));
+    // 복사 · 한 일 없음은 보류하지 않는다
+    QJsonObject copyDone{{"cmd", "run"}, {"runId", "r2"}, {"mode", "copy"}, {"did", true}, {"sources", QJsonArray{R + "/B"}}, {"platforms", QJsonArray{"twitter"}}};
+    QJsonObject emptyDone{{"cmd", "run"}, {"empty", true}, {"counts", QJsonObject()}};
+    check("보류 — 복사 · 한 일 없는 판(empty)은 보류를 더하지 않는다",
+          Common::consHoldsAfterDone(h, copyDone, "copy", T).size() == 1 && Common::consHoldsAfterDone(h, emptyDone, "move", T).size() == 1);
+    // 끝(done) — 같은 판의 보류를 바꾼다(하나만)
+    QJsonObject done{{"cmd", "run"}, {"runId", "r1"}, {"mode", "move"}, {"did", true}, {"ok", true}, {"sources", QJsonArray{A}},
+                     {"platforms", QJsonArray{"twitter"}}, {"counts", QJsonObject{{"placed", 3}, {"trashed", 3}}}};
+    h = Common::consHoldsAfterDone(h, done, "move", T);
+    check("보류 — 끝난 뒤에도 그 판의 보류 하나(같은 판은 바꿈)", h.size() == 1 && Common::consHoldMatches(h, "twitter", A));
+    // 감시 하나만 다시 켬
+    const QJsonArray h1 = Common::consHoldsRelease(h, QString(), "twitter\ncarol");
+    check("보류 — '다시 켜기' 는 그 감시만", !Common::consHoldMatches(h1, "twitter", A, "twitter\ncarol") && Common::consHoldMatches(h1, "twitter", A, "twitter\ndave"));
+    check("보류 — 그 판의 보류를 거두면 모두 풀림", Common::consHoldsRelease(h, "r1").isEmpty() && Common::consHoldsRelease(h, "zz").size() == 1);
+    // 4. 배달 — 보류 중인 받은 곳의 그 플랫폼 안은 막는다(링크 철자도) · 다른 플랫폼 · 모을 곳은 막지 않는다
+    check("배달 — 옮긴 받은 곳 <플랫폼>/… 안은 막는다(링크 철자 · 옛 이름 x 도)",
+          Common::consDeliveryHeld(h, A + "/twitter/alice/captures/c.html") && Common::consDeliveryHeld(h, L + "/x/alice/captures/likes/l.html"));
+    check("배달 — 합치지 않은 플랫폼 · 모을 곳 · 다른 곳은 막지 않는다", !Common::consDeliveryHeld(h, A + "/pixiv/1_p/captures/p.html")
+          && !Common::consDeliveryHeld(h, T + "/twitter/alice/captures/c.html") && !Common::consDeliveryHeld(h, R + "/B/twitter/z/captures/z.html"));
+    QString owner;
+    const bool gone = Common::consCaptureOwnerMissing(R + "/A/twitter/bob/captures/likes/x.html", &owner);
+    check("배달 — 캡쳐의 주인(계정) 폴더가 없으면 다시 만들지 않는다 · 있으면 된다(captures 가 아직 없어도)",
+          gone && owner == R + "/A/twitter/bob" && !Common::consCaptureOwnerMissing(R + "/T/twitter/alice/captures/x.html"), owner);
+    // 되돌리기 — 그 판의 받은 곳 보류를 거두고 모을 곳을 보류
+    QJsonObject undo{{"cmd", "undo"}, {"runId", "r1"}, {"ok", true}, {"target", T}, {"platforms", QJsonArray{"twitter"}},
+                     {"counts", QJsonObject{{"restored", 3}}}};
+    const QJsonArray hu = Common::consHoldsAfterDone(h, undo, QString(), T);
+    check("보류 — 되돌리면 받은 곳은 풀고 모을 곳을 보류(배달은 막지 않음)", hu.size() == 1 && !Common::consHoldMatches(hu, "twitter", A)
+          && Common::consHoldMatches(hu, "twitter", T) && !Common::consDeliveryHeld(hu, T + "/twitter/alice/captures/c.html"));
+    QJsonObject needResume{{"cmd", "undo"}, {"runId", "r1"}, {"ok", false}, {"needResume", true}, {"counts", QJsonObject()}};
+    check("보류 — 아무것도 되돌리지 않은 되돌리기(needResume)는 그대로", Common::consHoldsAfterDone(h, needResume, QString(), T) == h);
+    // 5. '새 트윗 확인' — 기억한 계정 폴더가 지금 트위터 저장 경로 안인가
+    check("새 트윗 확인 — 지금 경로 안의 계정 폴더면 된다(링크 철자 · 끝 '/' 도)", Common::consTwitterDirCurrent(A + "/twitter/alice", A)
+          && Common::consTwitterDirCurrent(A + "/twitter/alice", L + "/"));
+    check("새 트윗 확인 — 저장 경로가 바뀌었거나(모을 곳) · 계정 폴더가 없어졌거나 · 기억이 없으면 받지 않는다",
+          !Common::consTwitterDirCurrent(A + "/twitter/alice", T) && !Common::consTwitterDirCurrent(A + "/twitter/gone", A)
+          && !Common::consTwitterDirCurrent(QString(), A) && !Common::consTwitterDirCurrent(A + "/twitter", A));
+}
+
+// ── 합치기가 쓴 장부를 수집기(QXlsx)로 — 검토 10회차 ─────────────────────────────────────────────────────────────
+// 흘려 쓰기(openpyxl 쓰기 전용)는 <dimension> 을 쓰지 않았고, QXlsx 는 그때 lastColumn()=0 으로 읽어 트위터 수집기의 다음 저장
+// (saveExcelStreaming 의 Step 1 · Step 5)이 22~38칸을 모든 줄에서 지웠다. unit_common.py 가 도우미로 합친 장부(흘려 쓰기 · 통째로 ×
+// 트위터 38칸 · 블루스카이)를 UT_CONS_DIM 에 두고, 여기서 QXlsx 로 열어 크기를 보고 수집기의 읽기 · 다시 쓰기를 그대로 돌린다.
+
+// TwitterCollector::saveExcelStreaming 의 Step 1(있는 장부 읽기) · Step 4(정렬) · Step 5(새로 쓰기)를 그대로 옮긴 것 — 앱의 수집기는
+// 이 시험 실행 파일에 묶이지 않는다(네트워크 · 백엔드). 바꾸면 TwitterCollector.cpp 와 함께 바꾼다.
+static bool collectorResave(const QString &filepath, const QStringList &headers, const QStringList &newRow, int *lastColUsed)
+{
+    QList<QStringList> existingRows;
+    {
+        QXlsx::Document existingDoc(filepath);
+        if (!existingDoc.isLoadPackage()) return false;
+        const int existingLastRow = existingDoc.dimension().lastRow();
+        int lastCol = existingDoc.dimension().lastColumn();
+        if (lastCol < 21) lastCol = 21;
+        *lastColUsed = lastCol;
+        const int nCols = int(headers.size());
+        for (int r = 2; r <= existingLastRow; ++r) {
+            QStringList rowData;
+            rowData.reserve(qMax(lastCol, nCols));
+            for (int c = 1; c <= lastCol; ++c) rowData << existingDoc.read(r, c).toString();
+            while (rowData.size() < nCols) rowData << "";
+            if (rowData[0].startsWith("─") || rowData[0].startsWith("===")) continue;
+            if (rowData[0].trimmed().isEmpty()) continue;
+            existingRows.append(rowData);
+        }
+    }
+    QList<QStringList> mergedRows;
+    QSet<QString> seenIds;
+    auto pushUnique = [&](const QList<QStringList> &src) {
+        for (const auto &r : src) {
+            const QString id = r.size() > 0 ? r[0] : "";
+            if (id.isEmpty() || seenIds.contains(id)) continue;
+            seenIds.insert(id);
+            mergedRows.append(r);
+        }
+    };
+    pushUnique(QList<QStringList>{newRow});   // 새 데이터 우선
+    pushUnique(existingRows);
+    std::sort(mergedRows.begin(), mergedRows.end(), [](const QStringList &a, const QStringList &b) {
+        return (a.size() > 14 ? a[14] : "") > (b.size() > 14 ? b[14] : "");
+    });
+    ExcelWriter writer;
+    writer.writeHeader(headers, QColor("#0070C0"));
+    int row = 2;
+    for (const auto &rowData : mergedRows) writer.writeRow(row++, rowData);
+    return writer.save(filepath);
+}
+
+static void testConsLedgerDimension()
+{
+    const QString dir = qEnvironmentVariable("UT_CONS_DIM");
+    QFile mf(dir + "/manifest.json");
+    const bool opened = !dir.isEmpty() && mf.open(QIODevice::ReadOnly);
+    const QJsonArray man = opened ? QJsonDocument::fromJson(mf.readAll()).array() : QJsonArray();
+    QSet<QString> kinds;
+    for (const auto &v : man) kinds << v.toObject()["kind"].toString() + "/" + v.toObject()["took"].toString();
+    check("합친 장부(도우미) — 흘려 쓰기 · 통째로 × 트위터 · 블루스카이를 모두 만들었다",
+          kinds == QSet<QString>{"twitter/stream", "twitter/full", "bluesky/stream", "bluesky/full"},
+          QStringList(kinds.values()).join(", ") + (opened ? "" : " (manifest 없음: " + dir + ")"));
+    for (const auto &v : man) {
+        const QJsonObject o = v.toObject();
+        const QString f = o["file"].toString(), tag = o["kind"].toString() + "/" + o["took"].toString();
+        const int rows = o["rows"].toInt(), cols = o["cols"].toInt();
+        QXlsx::CellRange d;
+        {
+            QXlsx::Document doc(f);
+            d = doc.dimension();
+        }
+        check(qPrintable("합친 장부 " + tag + " — QXlsx 가 읽는 크기(lastRow · lastColumn)가 실제와 같다 · 도우미의 확인도 통과"),
+              d.firstRow() == 1 && d.firstColumn() == 1 && d.lastRow() == rows && d.lastColumn() == cols
+                  && o["verify"].toString().isEmpty() && o["added"].toInt() == 4,
+              QString("QXlsx %1,%2..%3,%4 · 실제 %5줄 %6칸 · verify='%7' · added=%8").arg(d.firstRow()).arg(d.firstColumn())
+                  .arg(d.lastRow()).arg(d.lastColumn()).arg(rows).arg(cols).arg(o["verify"].toString()).arg(o["added"].toInt()));
+        if (o["kind"].toString() != "twitter") continue;
+        // 수집기의 다음 저장 — 새 글 하나를 더해 다시 쓴 뒤 옛 줄의 22~38칸이 그대로인가(읽을 때 칸 수에 기대지 않고 38칸을 직접 읽어 견준다)
+        QStringList headers;
+        QHash<QString, QStringList> truth;
+        int nonEmpty = 0;
+        {
+            QXlsx::Document doc(f);
+            for (int c = 1; c <= 38; ++c) headers << doc.read(1, c).toString();
+            for (int r = 2; r <= rows; ++r) {
+                QStringList cells;
+                for (int c = 1; c <= 38; ++c) cells << doc.read(r, c).toString();
+                for (int c = 21; c < 38; ++c) nonEmpty += !cells[c].isEmpty();
+                truth.insert(cells[0], cells);
+            }
+        }
+        const QString copy = f + ".collector.xlsx";
+        QFile::remove(copy);
+        QFile::copy(f, copy);
+        QStringList fresh;
+        for (int c = 0; c < 38; ++c) fresh << (c == 0 ? "999999" : c == 14 ? "2099-01-01 00:00:00" : QString("new-%1").arg(c));
+        int lastColUsed = 0;
+        const bool saved = collectorResave(copy, headers, fresh, &lastColUsed);
+        int lost = 0, seen = 0;
+        {
+            QXlsx::Document doc(copy);
+            const int last = doc.dimension().lastRow();
+            for (int r = 2; r <= last; ++r) {
+                const QString id = doc.read(r, 1).toString();
+                const auto it = truth.constFind(id);
+                if (it == truth.constEnd()) continue;
+                ++seen;
+                for (int c = 22; c <= 38; ++c) lost += doc.read(r, c).toString() != it->at(c - 1);
+            }
+        }
+        check(qPrintable("합친 장부 " + tag + " — 트위터 수집기의 다음 저장이 옛 줄의 22~38칸(conversation_id … quoted_author)을 지킨다"),
+              headers.size() == 38 && headers[21] == "conversation_id" && nonEmpty > 0 && saved && lastColUsed == 38
+                  && seen == truth.size() && lost == 0,
+              QString("lastCol=%1 · 옛 줄 %2/%3 · 지워진 칸 %4 · 저장=%5").arg(lastColUsed).arg(seen).arg(truth.size()).arg(lost).arg(saved));
+    }
+}
+
 int main(int argc, char **argv)
 {
     qputenv("PYTHONDONTWRITEBYTECODE", "1");   // 앱과 같다(main.cpp) — 시험이 부르는 파이썬도 .pyc 를 남기지 않게
@@ -717,6 +894,8 @@ int main(int argc, char **argv)
     testConsPaths(td.path());
     testConsAliases(td.path());
     testCaptureDeliveryGuard();
+    testConsLedgerDimension();
+    testConsHolds(td.path());
     std::printf("%s\n", g_fail ? "실패" : "통과");
     return g_fail ? 1 : 0;
 }

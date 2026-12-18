@@ -2913,6 +2913,10 @@
                             합쳤습니다. 앞으로 모을 곳에 받으려면 —
                             <button class="btn btn-secondary btn-sm" id="cons-repath-btn" onclick="consolidateRepath()">각 탭의 저장 경로를 모을 곳으로 바꾸기</button>
                         </div>
+                        <div class="cons-after" id="cons-hold-note" hidden>
+                            ⏸ 内閣会 감시 <b id="cons-hold-count">0</b>개가 합치기로 옮긴 곳을 받는 감시라 쉬고 있습니다 — <b>저장 경로 바꾸기</b> 를 누르면 모을 곳으로 이어 받습니다.
+                            <button class="btn btn-secondary btn-sm" id="cons-hold-dismiss-btn" onclick="consolidateHoldDismiss()">경로 그대로 다시 켜기</button>
+                        </div>
                         <div class="section fx-log" style="margin-top:16px;">
                             <div class="section-label">로그</div>
                             <div class="log-box" id="consolidate-log"></div>
@@ -5502,6 +5506,7 @@
                 if (Array.isArray(config.naikakukaiWatches)) {
                     naikakukaiWatches = config.naikakukaiWatches;
                     renderNaikakukaiList();
+                    try { consolidateHoldsRefresh(); } catch (e) {}   // 합치기 뒤 쉬는 감시(검토 10회차)
                 }
                 if (config.naikakukaiOptions && typeof config.naikakukaiOptions === 'object') naikakukaiOptions = config.naikakukaiOptions;
                 try { renderNaikakukaiOptions(); } catch (e) { try { console.warn('[内閣会] 옵션 그리기 실패', e); } catch (_) {} }
@@ -8011,6 +8016,46 @@
             _consStart('undo', req);
         }
         function consolidateStopRun() { if (backend && backend.consolidateStop) backend.consolidateStop(); }
+        // ★ 합치기 뒤 보류(검토 10회차) — 백엔드는 옮기기(되돌리기)가 끝나면 그 판의 받은 곳(되돌리기는 모을 곳)을 쓰는 内閣会 감시를
+        //   쉬게 한다(예전엔 끝나자마자 옛 받은 곳을 폴링해 진행 표시 · 장부가 옮겨 간 빈 자리에 처음부터 다시 받았다). 저장 경로 바꾸기 ·
+        //   되돌린 뒤 경로 되돌리기(예 · 아니오) · '다시 켜기' 가 보류를 거둔다. 백엔드가 목록(holds)과 쉬는 감시 열쇠(held)를 알린다
+        let _consHoldState = { holds: [], held: [] };
+        window.onConsolidateHolds = function(raw) {
+            let o;
+            try { o = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
+            _consHoldState = { holds: Array.isArray(o && o.holds) ? o.holds : [], held: Array.isArray(o && o.held) ? o.held : [] };
+            try { renderNaikakukaiList(); } catch (e) {}
+            _consHoldNote();
+        };
+        function _consHeldKey(w) { return String(w.platform) + '\n' + String(w.target); }
+        function consolidateWatchHeld(w) { return !!w && _consHoldState.held.indexOf(_consHeldKey(w)) >= 0; }
+        function _consHoldRelease(o) { if (backend && backend.consolidateHoldRelease) backend.consolidateHoldRelease(JSON.stringify(o || {})); }
+        // 백엔드에 화면의 감시 목록을 알려 어느 감시가 쉬는지 다시 받는다(内閣会가 꺼져 있어도)
+        function consolidateHoldsRefresh() {
+            if (backend && backend.consolidateHolds)
+                backend.consolidateHolds(JSON.stringify(typeof naikakukaiWatches !== 'undefined' && Array.isArray(naikakukaiWatches) ? naikakukaiWatches : []));
+        }
+        function _consHoldNote() {
+            const n = _consHoldState.held.length;
+            const e = document.getElementById('cons-hold-note');
+            if (e) e.hidden = !n;
+            const c = document.getElementById('cons-hold-count');
+            if (c) c.textContent = String(n);
+        }
+        // 内閣会 목록의 '다시 켜기' — 그 감시만 지금 경로 그대로 받는다
+        function consolidateHoldResume(i) {
+            const w = (typeof naikakukaiWatches !== 'undefined' && Array.isArray(naikakukaiWatches)) ? naikakukaiWatches[i] : null;
+            if (!w || !consolidateWatchHeld(w)) return;
+            if (!confirm('内閣会 감시 ' + w.platform + ' @' + w.target + ' 를 지금 경로(' + _consNkPath(w) + ') 그대로 다시 켤까요?\n\n합치기로 그 자리의 진행 표시 · 장부가 옮겨 갔으면 처음부터 다시 받습니다. 모을 곳으로 이어 받으려면 합치기 탭의 <저장 경로 바꾸기> 를 누르십시오.')) return;
+            _consHoldRelease({ watch: _consHeldKey(w) });
+        }
+        // 합치기 탭의 '경로 그대로 다시 켜기' — 쉬는 감시를 모두 지금 경로로
+        function consolidateHoldDismiss() {
+            const n = _consHoldState.held.length;
+            if (!confirm('쉬고 있는 内閣会 감시 ' + n + '개를 지금 경로 그대로 다시 켤까요?\n\n합치기로 옮긴 받은 곳에 그대로 받으면 처음부터 다시 받습니다. 모을 곳으로 이어 받으려면 <저장 경로 바꾸기> 를 누르십시오.')) return;
+            _consHoldRelease({});
+            appendLog('쉬던 内閣会 감시를 지금 경로 그대로 다시 켰습니다', 'warning', 'consolidate');
+        }
         // 합친 뒤 — 앞으로 모을 곳에 받도록 저장 경로를 바꾼다(누를 때만. 설정을 바꾸는 일이다)
         // ★ 마지막 합치기(consConf.last)의 받은 곳 · 플랫폼 · 모을 곳으로만 — 탭의 지금 경로가 그 판의 받은 곳이고 그 탭의 플랫폼을 그 판이
         //   합쳤을 때만 바꾼다. 内閣会 감시도 경로가 받은 곳이고 그 플랫폼을 합쳤으면, 内閣会 기본 경로는 받은 곳이면 바꾼다.
@@ -8117,6 +8162,7 @@
             if (!plan.tabs.length && !plan.watches.length && !plan.orgs.length) {
                 appendLog('바꿀 저장 경로가 없습니다 — 이번에 합친 받은 곳을 쓰는 탭 · 内閣会 감시 · 정리하기 받은 곳이 없습니다', 'info', 'consolidate');
                 document.getElementById('cons-after').hidden = true;
+                if (consConf.last && consConf.last.runId) _consHoldRelease({ runId: consConf.last.runId });   // 쉬게 할 감시가 없다
                 return;
             }
             const lines = plan.tabs.map(x => '· ' + x.label + ': ' + x.from)
@@ -8150,6 +8196,9 @@
             }
             appendLog('저장 경로를 모을 곳으로 바꿨습니다 — ' + lines.length + '곳 → ' + _orgEsc(t) + ' (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
             document.getElementById('cons-after').hidden = true;
+            // ★ 감시는 이제 모을 곳을 받는다 — 그 판의 보류를 거둔다(검토 10회차)
+            if (last && last.runId) _consHoldRelease({ runId: last.runId });
+            consolidateHoldsRefresh();
         }
         // 되돌린 판이 '저장 경로 바꾸기' 를 했으면 — 그때의 값으로 되돌릴지 묻는다(누를 때만 · 설정을 바꾸는 일이다).
         //   지금도 모을 곳을 가리키는 것만(그 사이 사용자가 바꾼 칸은 그대로 둔다)
@@ -8169,7 +8218,9 @@
             // 정리하기 받은 곳 — 지금도 바꾼 값(모을 곳의 그 자리)인 것만
             const orgs = (rp.orgs || []).filter(x => { const cur = _consOrgGet(x); return cur !== null && _consSame(_consExpand(cur, home), _consExpand(x.to, home)); });
             delete last.repath;
-            if (!tabs.length && !ws.length && !orgs.length) { consolidateSave(); return; }
+            // ★ 되돌린 뒤의 보류(모을 곳을 받는 감시)는 사용자가 답한 뒤에 거둔다 — 예 · 아니오 · 바꿀 것 없음 모두(검토 10회차)
+            const unhold = () => { if (last.runId) _consHoldRelease({ runId: last.runId }); consolidateHoldsRefresh(); };
+            if (!tabs.length && !ws.length && !orgs.length) { consolidateSave(); unhold(); return; }
             const lines = tabs.map(x => '· ' + (x.label || x.id) + ': ' + x.from)
                 .concat(ws.map(o => '· 内閣会 감시 ' + o.x.platform + ' @' + o.x.target + ': ' + (o.x.from || _consNkPath({ platform: o.x.platform }))))
                 .concat(orgs.map(x => '· ' + (x.label || x.key || x.id) + ': ' + x.from));
@@ -8178,6 +8229,7 @@
             if (!ok) {
                 appendLog('저장 경로는 모을 곳(' + _orgEsc(rp.target) + ') 그대로 둡니다 — 되돌린 파일은 받은 곳에 있습니다. 필요하면 탭에서 직접 바꾸십시오', 'warning', 'consolidate');
                 consolidateSave();
+                unhold();
                 return;
             }
             tabs.forEach(x => { const el = document.getElementById(x.id); if (el) { el.value = x.from; el.dispatchEvent(new Event('change')); } });
@@ -8193,6 +8245,7 @@
             saveConfig();       // 감시 목록 · 설정 영구 저장
             _nkPushLive();      // 도는 内閣会에도 다음 폴링부터
             consolidateSave();
+            unhold();
             appendLog('저장 경로를 예전으로 되돌렸습니다 — ' + lines.length + '곳 (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
         }
         function _consRenderPlan(msg) {
@@ -8352,6 +8405,8 @@
                     else if (partial) appendLog('되돌리기를 다 하지 못했습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : '') + ')', 'warning', 'consolidate');
                     else appendLog('되돌리기 — ' + sum + (ev.why ? ' — ' + _orgEsc(ev.why) : ''), ev.ok ? 'success' : 'warning', 'consolidate');
                     if (undoneLast && undoneLast.repath) _consRepathRestore(undoneLast, c.conflicts || 0);
+                    // ★ 저장 경로를 바꾸지 않았던 판 — 모을 곳을 받는 감시는 그 판 전과 같다(되돌리기가 이 판이 둔 것만 치웠다). 보류를 거둔다
+                    else if (undoneLast && ev.runId) _consHoldRelease({ runId: ev.runId });
                 } else if (ev.planStop) {
                     // ★ 미리 살피는 중의 멈춤 — 한 일이 없다. 미리 본 숫자 · 100% 막대 · '끝(문제 있음)' 을 보이지 않는다. 마지막 합치기 ·
                     //   이어 할 판(pending)도 그대로('start' 전이다 — 검토 9회차)
@@ -8672,9 +8727,12 @@
                     + _tlEsc(_tlGoneLabel(w.gone.reason) + ' — 다시 확인할 때까지 건너뜁니다' + (gd ? ' · 다음 확인: ' + new Date(gd.due).toLocaleDateString(undefined, {timeZone: 'Asia/Tokyo'}) : '')
                              + ' · 지금 다시 보려면 삭제 후 다시 추가하고 내각회를 다시 시작')
                     + '">' + _tlEsc(_tlGoneLabel(w.gone.reason)) + '</span>' : '';
+                // ★ 합치기 뒤 보류(검토 10회차) — 옮긴 받은 곳을 받는 감시는 저장 경로를 바꾸거나 다시 켤 때까지 쉰다
+                const held = (typeof consolidateWatchHeld === 'function') && consolidateWatchHeld(w);
+                const holdTag = held ? '<span class="nk-own" title="합치기로 옮긴 곳(' + _tlEsc(w.path || '') + ')을 받는 감시라 쉬고 있습니다 — 합치기 탭의 &lt;저장 경로 바꾸기&gt; 를 누르거나 다시 켜기">⏸ 합치기 뒤 쉼</span>' : '';
                 html += `<div style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; border-bottom:1px solid var(--border); font-size:13px;">
-                    <span style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${plName} / <b>${_tlEsc(w.target)}</b>${own ? '<span class="nk-own" title="이 대상만 따로 정한 옵션">' + _tlEsc(own) + '</span>' : ''}${goneTag}</span>
-                    <span style="display:flex; gap:6px; flex:0 0 auto;">
+                    <span style="min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${plName} / <b>${_tlEsc(w.target)}</b>${own ? '<span class="nk-own" title="이 대상만 따로 정한 옵션">' + _tlEsc(own) + '</span>' : ''}${goneTag}${holdTag}</span>
+                    <span style="display:flex; gap:6px; flex:0 0 auto;">${held ? `<button class="btn btn-secondary btn-sm" onclick="consolidateHoldResume(${i})" title="지금 경로 그대로 다시 받기">다시 켜기</button>` : ''}
                         <button class="btn btn-secondary btn-sm" onclick="openNaikakukaiWatchOptions(${i})" title="이 대상만 따로 받을 옵션">옵션</button>
                         <button class="btn btn-secondary btn-sm" onclick="removeNaikakukaiWatch(${i})">삭제</button>
                     </span>
@@ -8707,6 +8765,7 @@
             document.getElementById('naikakukai-target').value = '';
             renderNaikakukaiList();
             saveConfig();  // 영구 저장
+            try { consolidateHoldsRefresh(); } catch (e) {}
             appendLog(`추가됨: ${platform} / ${target}`, 'info', 'naikakukai');
         }
         function removeNaikakukaiWatch(idx) {
@@ -8715,6 +8774,7 @@
             naikakukaiWatches.splice(idx,1);
             renderNaikakukaiList();
             saveConfig();  // 영구 저장
+            try { consolidateHoldsRefresh(); } catch (e) {}
             appendLog(`제거됨: ${w.platform} / ${w.target}`, 'info', 'naikakukai');
         }
         function clearNaikakukaiWatches() {

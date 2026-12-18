@@ -782,6 +782,7 @@ void HanishikiBackend::setNaikakukaiOptions(const QString &json)
     const QJsonObject o = QJsonDocument::fromJson(json.toUtf8()).object();
     if (o.contains("options")) m_naikakukaiOptions = o["options"].toObject();
     const QJsonArray ws = o["watches"].toArray();
+    if (o.contains("watches")) m_consUiWatches = ws;   // 합치기 보류 표시가 화면의 목록을 쓴다(검토 10회차)
     if (ws.isEmpty() || m_naikakukaiWatches.isEmpty()) return;
     QJsonArray upd;
     for (const auto &v : m_naikakukaiWatches) {
@@ -3587,6 +3588,8 @@ void HanishikiBackend::naikakukaiTick()
                 || (p == QLatin1String("niconico") && (ytWorkerBusy(p) || ytBatchAlive(p)))) m_naikakukaiPlatformLast[p] = now;
         }
         if (naikakukaiGoneDueMs(w, now) > 0) continue;   // 없는 계정 — 다시 확인할 때까지 건너뛴다(r58)
+        // ★ 합치기 뒤 보류(검토 10회차) — 고르지 않는다(때가 지난 보류 감시가 같은 플랫폼의 다른 감시 차례를 막지 않게)
+        if (naikakukaiWatchHeld(w)) continue;
         const qint64 last = m_naikakukaiLastPoll.value(naikakukaiWatchKey(w), 0);
         if (last > 0 && now - last < intervalMs) {
             const qint64 d = last + intervalMs - now;   // 이 대상이 때가 되기까지
@@ -3639,6 +3642,8 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         if (first) log(QString("内閣会: 합치기가 %1 폴더를 옮기는 중이라 그 차례를 합치기 뒤로 미룹니다").arg(platform), "info", "naikakukai");
         return;
     }
+    // ★ 합치기 뒤 보류 — 저장 경로를 바꾸거나 다시 켤 때까지 받지 않는다(검토 10회차: 옮긴 받은 곳을 끝나자마자 폴링해 처음부터 다시 받았다)
+    if (naikakukaiWatchHeld(watch)) return;
     // 직접 받는 니코동 판(중지한 판의 마무리 · 남은 스크립트 포함)이 있으면 차례를 쓰지 않고 다음 틱에 — 아래에서 고른 순간을 적으면 그 대상은
     //   한 주기를 통째로 건너뛰었다(검토)
     if (platform == QLatin1String("niconico") && (ytWorkerBusy(platform) || ytBatchAlive(platform))) return;
@@ -5176,8 +5181,12 @@ void HanishikiBackend::saveFormData(const QString &formJson)
     const QJsonObject patch = doc.object();
     if (patch.isEmpty()) return;
     QJsonObject cur = m_config->formData();
+    // ★ 트위터 저장 경로가 바뀌었다 — '새 트윗 확인' 이 옛 계정 폴더에 받지 않게 그 기억을 버린다(검토 10회차)
+    const bool twMoved = patch.contains(QStringLiteral("twitter-path"))
+                         && patch.value(QStringLiteral("twitter-path")).toString().trimmed() != cur.value(QStringLiteral("twitter-path")).toString().trimmed();
     for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) cur.insert(it.key(), it.value());
     m_config->setFormData(cur);
+    if (twMoved) forgetTwitterSequential(QStringLiteral("트위터 저장 경로가 바뀜"));
     m_config->save();
     const QString b64 = QString::fromUtf8(QJsonDocument(patch).toJson(QJsonDocument::Compact).toBase64());
     runJsAll(QString("window.applyFormPatch && applyFormPatch(decodeURIComponent(escape(atob('%1'))))").arg(b64));
@@ -7533,6 +7542,20 @@ void HanishikiBackend::checkNewPosts(const QString &platformName)
             log("설정 정보 없음", "warning", "twitter");
             return;
         }
+        // ★ 받을 계정 폴더는 '지금' 설정의 트위터 저장 경로 안이어야 한다(검토 10회차) — 합치기 · 저장 경로 바꾸기 뒤에도 수집기는 옛 계정
+        //   폴더를 기억해, 옮겨 간 받은 곳에 media/ 를 다시 만들어 받았다. 지금 설정의 경로로 config 를 맞추고, 기억한 폴더가 그 안에 없거나
+        //   없어졌으면 받지 않는다(수집을 한 번 다시 하면 새 자리로 정해진다)
+        {
+            QString root = m_config ? m_config->formData().value(QStringLiteral("twitter-path")).toString().trimmed() : QString();
+            if (root.isEmpty()) root = config.value("path").toString().trimmed();
+            config["path"] = root;
+            const QString dir = m_twitterCollector->currentUserDir();
+            if (!Common::consTwitterDirCurrent(dir, root)) {
+                log(QString("'새 트윗 확인' 이 기억한 계정 폴더(%1)가 지금 트위터 저장 경로(%2) 안에 없습니다 — 합치기 · 저장 경로 바꾸기 뒤에는 "
+                            "수집을 한 번 다시 시작하십시오").arg(dir.isEmpty() ? QStringLiteral("없음") : dir, root), "warning", "twitter");
+                return;
+            }
+        }
         setPlatformRunning("twitter", true);
         QThread *thread = QThread::create([this, config]() {
             // ★ 계정별 프록시 — startCollection 워커와 똑같이 이 스레드에만 건다.
@@ -8099,6 +8122,26 @@ bool HanishikiBackend::deliverStagedFile(const QString &staged, const QString &d
         return false;
     };
     const QString dir = QFileInfo(dest).absolutePath();
+    // ★ 합치기가 비운 자리에 계정 폴더를 다시 만들지 않는다(검토 10회차) — 옮기기를 마친 받은 곳(보류 중)이거나, 캡쳐의 주인 폴더
+    //   (…/<계정>/captures 의 <계정>)가 없으면 두고 알린다. 예전엔 mkpath 로 옮겨 간 계정 폴더를 다시 만들어 캡쳐를 놓았다(카드는
+    //   모을 곳에). 쉬지 않는다 — 저장 경로를 바꾸거나 다시 받으면 바로 옮긴다
+    {
+        QJsonArray holds;
+        {
+            QMutexLocker lk(&m_consolidateMutex);
+            holds = m_consHolds;
+        }
+        QString owner;
+        // 보류 중인 받은 곳은 폴더를 새로 만들어야 할 때만 막는다(그 자리에 사용자가 다시 받는 중이면 폴더가 있다)
+        if (!QFileInfo(dir).isDir() && Common::consDeliveryHeld(holds, dest)) {
+            *why = QStringLiteral("합치기로 옮긴 받은 곳입니다 — 저장 경로를 모을 곳으로 바꾸면 그쪽으로 옮깁니다 (%1)").arg(dir);
+            return false;
+        }
+        if (Common::consCaptureOwnerMissing(dest, &owner)) {
+            *why = QStringLiteral("계정 폴더가 없습니다(합치기로 옮겼거나 지움) — 다시 만들지 않고 임시 디스크에 둡니다 (%1)").arg(owner);
+            return false;
+        }
+    }
     if (!QDir().mkpath(dir))
         return fail(QStringLiteral("저장 폴더를 만들 수 없습니다: %1 — 폴더 권한 · 디스크 연결을 확인하십시오").arg(dir));
     QString err;
@@ -8167,6 +8210,17 @@ bool HanishikiBackend::retryStagedCapture(const QString &dest)
     return true;
 }
 
+QStringList HanishikiBackend::stagedCaptureDirs() const
+{
+    QStringList dirs;
+    for (const QString &base : {Common::resolveTempBase(m_config ? m_config->tempDir() : QString()),
+                                QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/temp")}) {
+        const QString d = QDir::cleanPath(base + QStringLiteral("/.abiwa_cap"));
+        if (!dirs.contains(d) && QDir(d).exists()) dirs << d;
+    }
+    return dirs;
+}
+
 int HanishikiBackend::deliverStagedCaptures(const QString &twitterRoot)
 {
     // ★ 합치기가 플랫폼 폴더를 옮기는 중이면 배달하지 않는다 — 캡쳐를 계정 폴더(받은 곳일 수 있다)에 놓고 대신 카드를 바꿔 쓴다
@@ -8189,12 +8243,7 @@ int HanishikiBackend::deliverStagedCaptures(const QString &twitterRoot)
         log(msg, level, "twitter");
     };
 
-    QStringList dirs;
-    for (const QString &base : {Common::resolveTempBase(m_config ? m_config->tempDir() : QString()),
-                                QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/temp")}) {
-        const QString d = QDir::cleanPath(base + QStringLiteral("/.abiwa_cap"));
-        if (!dirs.contains(d) && QDir(d).exists()) dirs << d;
-    }
+    const QStringList dirs = stagedCaptureDirs();
     int delivered = 0;
     QStringList leftovers;   // 옆 기록이 없는 옛 것(r55 까지)
     const QDateTime dayAgo = QDateTime::currentDateTime().addDays(-1);
@@ -24086,10 +24135,18 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
     if (cmd != QLatin1String("plan"))
         log(QString("합치기(%1) — 끝날 때까지 %2 의 수집 · 内閣会 차례 · 자동 정리를 미룹니다")
                 .arg(cmd, QStringList(plats.values()).join(" · ")), "info", "consolidate");
+    // ★ 못 옮긴 캡쳐의 자리 — 옮기기가 끝나면 도우미가 옆 기록의 dest 를 모을 곳으로 고친다(검토 10회차)
+    {
+        QJsonArray sd;
+        for (const QString &d : stagedCaptureDirs()) sd.append(d);
+        req["staged_dirs"] = sd;
+    }
+    const QString reqMode = req["mode"].toString(), reqTarget = req["target"].toString();
+    consHoldsLoad();
     const QByteArray init = QJsonDocument(req).toJson(QJsonDocument::Compact);
     // ★ 끝날 때까지 맥을 붙든다(정리하기와 같다) — 스레드가 끝나면 releaseAwake 가 다른 일이 남았는지 보고 놓는다
     if (m_window) m_window->holdAwake(false);
-    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, release]() {
+    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, release, reqMode, reqTarget]() {
         auto forward = [this](const QByteArray &line) {
             const QByteArray l = line.trimmed();
             if (l.isEmpty() || !l.startsWith('{') || Common::appQuitting()) return;
@@ -24115,9 +24172,25 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         QByteArray out, err, doneLine;
         bool closed = false;
         QElapsedTimer stopWait;
+        // ★ 옮기기가 시작하면(도우미의 start) 그 판의 받은 곳을 바로 보류한다(검토 10회차) — 앱이 끝나거나 도우미를 내려 'done' 이 오지
+        //   않아도 内閣会가 반쯤 옮긴 받은 곳을 폴링하지 않게. 끝 신호가 '한 일 없음' 이면 거둔다. 실행 표시를 내리기 전에 단다
+        QString startRid;
+        auto holdFrom = [this](const QJsonObject &ev, const QString &mode, const QString &target) {
+            QMutexLocker lk(&m_consolidateMutex);
+            m_consHolds = Common::consHoldsAfterDone(m_consHolds, ev, mode, target);
+        };
         auto take = [&](const QByteArray &line) {
-            if (isDone(line)) doneLine = line;   // 끝 신호는 실행 표시를 내린 뒤에(바로 다음 일이 '바쁨' 에 걸리지 않게)
-            else forward(line);
+            if (isDone(line)) { doneLine = line; return; }   // 끝 신호는 실행 표시를 내린 뒤에(바로 다음 일이 '바쁨' 에 걸리지 않게)
+            if (line.contains("\"ev\": \"start\"") || line.contains("\"ev\":\"start\"")) {
+                QJsonObject ev = QJsonDocument::fromJson(line.trimmed()).object();
+                if (ev.value("ev").toString() == QLatin1String("start") && !ev.value("runId").toString().isEmpty()) {
+                    startRid = ev.value("runId").toString();
+                    ev["did"] = true;   // 아직 한 것이 없어도 — 옮기는 동안 · 끊긴 뒤를 막는다
+                    holdFrom(ev, reqMode, reqTarget);
+                    QMetaObject::invokeMethod(this, [this]() { consHoldsSave(); consHoldsPush(); }, Qt::QueuedConnection);
+                }
+            }
+            forward(line);
         };
         while (p.state() != QProcess::NotRunning) {
             p.waitForReadyRead(300);
@@ -24156,6 +24229,20 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         out += p.readAllStandardOutput();
         for (const QByteArray &line : out.split('\n')) take(line);
         const bool userStop = m_consolidateStop;
+        // ★ 보류 · 캡쳐 · 트위터 기억 — 실행 표시를 내리기 '전에' 보류를 고친다(내린 뒤 첫 틱이 옛 받은 곳을 폴링하지 않게 · 검토 10회차)
+        if (!doneLine.isEmpty()) {
+            const QJsonObject d = QJsonDocument::fromJson(doneLine.trimmed()).object();
+            holdFrom(d, reqMode, reqTarget);
+            const QString dc = d.value("cmd").toString();
+            const bool none = d.value("empty").toBool()
+                              || ((dc == QLatin1String("run") || dc == QLatin1String("resume")) && !d.value("did").toBool());
+            if (!startRid.isEmpty() && none) {
+                QMutexLocker lk(&m_consolidateMutex);
+                m_consHolds = Common::consHoldsRelease(m_consHolds, startRid);
+            }
+            QMetaObject::invokeMethod(this, [this, d, reqMode, reqTarget]() { consolidateAfterDone(d, reqMode, reqTarget); },
+                                      Qt::QueuedConnection);
+        }
         release();
         if (!doneLine.isEmpty()) {
             forward(doneLine);
@@ -24177,6 +24264,162 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         if (m_window && !Common::appQuitting()) m_window->releaseAwake();
     });
     t->start();
+}
+
+// ── 합치기 뒤 보류 · 기억 맞추기(검토 10회차) ─────────────────────────────────────────────────────────────────────
+static QString consHoldsPath()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/consolidate_holds.json");
+}
+
+void HanishikiBackend::consHoldsLoad()
+{
+    QMutexLocker lk(&m_consolidateMutex);
+    if (m_consHoldsLoaded) return;
+    m_consHoldsLoaded = true;
+    QFile f(consHoldsPath());
+    if (f.open(QIODevice::ReadOnly)) m_consHolds = QJsonDocument::fromJson(f.readAll()).array();
+}
+
+void HanishikiBackend::consHoldsSave()
+{
+    QJsonArray h;
+    {
+        QMutexLocker lk(&m_consolidateMutex);
+        h = m_consHolds;
+    }
+    QDir().mkpath(QFileInfo(consHoldsPath()).absolutePath());
+    QString err;
+    if (h.isEmpty()) QFile::remove(consHoldsPath());
+    else if (!Common::writeFileAtomic(consHoldsPath(), QJsonDocument(h).toJson(QJsonDocument::Compact), &err))
+        log(QString("합치기 보류 목록을 저장하지 못했습니다: %1").arg(err), "warning", "consolidate");
+}
+
+void HanishikiBackend::consHoldsPush()
+{
+    // 화면이 감시마다 '보류' 를 보이게 — 보류와 그 보류에 걸린 감시 열쇠들
+    QJsonArray h;
+    {
+        QMutexLocker lk(&m_consolidateMutex);
+        h = m_consHolds;
+    }
+    QJsonArray held;
+    const QJsonArray watches = m_consUiWatches.isEmpty() ? m_naikakukaiWatches : m_consUiWatches;
+    for (const QJsonValue &v : watches) {
+        const QJsonObject w = v.toObject();
+        if (naikakukaiWatchHeld(w)) held.append(naikakukaiWatchKey(w));
+    }
+    const QJsonObject o{{"holds", h}, {"held", held}};
+    runJsAll(QStringLiteral("window.onConsolidateHolds && onConsolidateHolds(%1)")
+                 .arg(Common::jsStringLiteral(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)))));
+}
+
+bool HanishikiBackend::naikakukaiWatchHeld(const QJsonObject &watch)
+{
+    consHoldsLoad();
+    QJsonArray holds;
+    {
+        QMutexLocker lk(&m_consolidateMutex);
+        if (m_consHolds.isEmpty()) return false;
+        holds = m_consHolds;
+    }
+    const QString platform = watch["platform"].toString();
+    QString path = watch["path"].toString().trimmed();
+    if (path.isEmpty()) {   // 받는 곳이 비면 백엔드의 기본(naikakukaiPoll · 화면의 _consNkPath 와 같다)
+        if (platform == QLatin1String("niconico") && m_config)
+            path = m_config->formData().value(QStringLiteral("niconico-path")).toString().trimmed();
+        if (path.isEmpty()) path = QStringLiteral("~/Downloads");
+    }
+    const QString key = naikakukaiWatchKey(watch);
+    if (!Common::consHoldMatches(holds, platform, path, key)) {
+        m_consHoldNoted.remove(key);
+        return false;
+    }
+    if (!m_consHoldNoted.contains(key)) {
+        m_consHoldNoted.insert(key);
+        log(QString("内閣会: %1 / %2 — 합치기로 옮긴 곳(%3)을 받는 감시라 쉬고 있습니다. 합치기 탭의 '저장 경로 바꾸기' 를 누르거나 "
+                    "内閣会 목록에서 '다시 켜기' 를 누르십시오").arg(platform, watch["target"].toString(), path), "warning", "naikakukai");
+    }
+    return true;
+}
+
+void HanishikiBackend::consolidateHolds(const QString &watchesJson)
+{
+    consHoldsLoad();
+    const QJsonDocument d = QJsonDocument::fromJson(watchesJson.toUtf8());
+    if (d.isArray()) m_consUiWatches = d.array();
+    consHoldsPush();
+}
+
+void HanishikiBackend::consolidateHoldRelease(const QString &json)
+{
+    consHoldsLoad();
+    const QJsonObject o = QJsonDocument::fromJson(json.toUtf8()).object();
+    const QString rid = o.value("runId").toString(), watch = o.value("watch").toString();
+    {
+        QMutexLocker lk(&m_consolidateMutex);
+        m_consHolds = Common::consHoldsRelease(m_consHolds, rid, watch);
+    }
+    m_consHoldNoted.clear();
+    consHoldsSave();
+    consHoldsPush();
+    if (!watch.isEmpty())
+        log(QString("内閣会: %1 — 보류를 풀었습니다(지금 경로 그대로 받습니다)").arg(QString(watch).replace(QLatin1Char('\n'), QLatin1String(" / "))),
+            "info", "naikakukai");
+}
+
+void HanishikiBackend::forgetTwitterSequential(const QString &why)
+{
+    // m_lastConfig 의 저장 경로는 지금 설정으로 다시 정하고, 수집기가 기억한 계정 폴더 · 가장 새 ID 는 버린다(다음 수집이 다시 정한다).
+    //   수집이 도는 중이면 수집기는 건드리지 않는다 — '새 트윗 확인' 이 지금 설정과 견주어 막는다(checkNewPosts)
+    if (m_lastConfig.contains(QStringLiteral("twitter")) && m_config) {
+        const QString cur = m_config->formData().value(QStringLiteral("twitter-path")).toString().trimmed();
+        QJsonObject c = m_lastConfig.value(QStringLiteral("twitter"));
+        if (!cur.isEmpty()) c["path"] = cur;
+        else c.remove(QStringLiteral("path"));
+        m_lastConfig.insert(QStringLiteral("twitter"), c);
+    }
+    if (m_twitterCollector && !platformRunning(QStringLiteral("twitter")) && !m_twitterCollector->currentUserDir().isEmpty()) {
+        m_twitterCollector->forgetLastTarget();
+        log(QString("'새 트윗 확인' 이 기억한 계정 폴더를 버렸습니다(%1) — 다음 수집 뒤에 다시 쓸 수 있습니다").arg(why), "info", "twitter");
+    }
+}
+
+void HanishikiBackend::consolidateAfterDone(const QJsonObject &done, const QString &mode, const QString &target)
+{
+    Q_UNUSED(target);
+    consHoldsSave();
+    m_consHoldNoted.clear();
+    consHoldsPush();
+    const QString cmd = done.value("cmd").toString();
+    if (cmd == QLatin1String("plan")) return;
+    QJsonArray held;
+    for (const QJsonValue &v : m_consUiWatches.isEmpty() ? m_naikakukaiWatches : m_consUiWatches)
+        if (naikakukaiWatchHeld(v.toObject())) held.append(v);
+    if (!held.isEmpty())
+        log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 합치기로 옮긴 곳을 받는 감시입니다. '저장 경로 바꾸기' 를 누르거나 内閣会 목록에서 "
+                    "'다시 켜기' 를 누를 때까지 받지 않습니다").arg(held.size()), "warning", "consolidate");
+    QSet<QString> plats;
+    for (const QJsonValue &p : done.value("platforms").toArray()) plats.insert(Common::consCanonPlatform(p.toString()));
+    const QJsonObject c = done.value("counts").toObject();
+    const bool changed = done.value("did").toBool() || c.value("placed").toInt() || c.value("trashed").toInt()
+                         || c.value("merged").toInt() || c.value("restored").toInt() || c.value("removed").toInt();
+    // ★ '새 트윗 확인' 의 기억(m_currentUserDir · m_lastConfig) — 트위터를 건드린 판이 끝나거나 되돌려지면 버린다(검토 10회차)
+    if (changed && (plats.isEmpty() || plats.contains(QStringLiteral("twitter"))))
+        forgetTwitterSequential(cmd == QLatin1String("undo") ? QStringLiteral("합치기를 되돌림") : QStringLiteral("합치기"));
+    // ★ 못 옮긴 캡쳐의 기억(자리 → 임시 파일) — 도우미가 옆 기록의 자리를 고쳤으면 새 자리로(옛 자리로 다시 옮기지 않게)
+    if (c.value("staged").toInt() > 0 || (cmd == QLatin1String("undo") && changed)) {
+        QMutexLocker lk(&m_stagedCapturesMutex);
+        QHash<QString, QString> next;
+        for (auto it = m_stagedCaptures.constBegin(); it != m_stagedCaptures.constEnd(); ++it) {
+            QFile sf(it.value() + QStringLiteral(".dest.json"));
+            QString d;
+            if (sf.open(QIODevice::ReadOnly)) d = QJsonDocument::fromJson(sf.readAll()).object().value(QStringLiteral("dest")).toString();
+            next.insert(d.isEmpty() ? it.key() : QDir::cleanPath(QFileInfo(d).absoluteFilePath()), it.value());
+        }
+        m_stagedCaptures = next;
+    }
+    Q_UNUSED(mode);
 }
 
 void HanishikiBackend::consolidateStop()

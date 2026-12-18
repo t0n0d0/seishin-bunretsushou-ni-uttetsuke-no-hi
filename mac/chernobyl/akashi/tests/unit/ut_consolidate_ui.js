@@ -364,4 +364,58 @@ check("21 '합치지 못했습니다' 로 알리지 않는다", !LOGS.some(l => 
 ev({ ev: 'done', cmd: 'resume', ok: false, runId: 'r21', finished: true, undone: true, did: false, counts: {}, why: '이 합치기는 이미 되돌렸습니다' });
 check('21 되돌린 판이라고 답하면 — 되돌림으로 적고 이어 하기 · 되돌리기 모두 꺼짐', consConf.last.undone === true && el('cons-resume-btn').disabled === true
       && el('cons-undo-btn').disabled === true, consConf.last);
+
+// ── 22. 합치기 뒤 보류(검토 10회차) — 백엔드가 알린 쉬는 감시를 보이고, 저장 경로 바꾸기 · 되돌린 뒤 답 · 다시 켜기가 보류를 거둔다
+reset();
+var RELEASED = [], REFRESH = [];
+backend = { consolidateHoldRelease(j) { RELEASED.push(JSON.parse(j)); }, consolidateHolds(j) { REFRESH.push(JSON.parse(j)); } };
+el('twitter-path').value = '/A';
+naikakukaiWatches = [{ platform: 'twitter', target: 'carol', path: '/A' }, { platform: 'bluesky', target: 'bob', path: '/Z' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r22', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+onConsolidateHolds(JSON.stringify({ holds: [{ runId: 'r22', kind: 'move', roots: ['/A'], platforms: ['twitter'] }], held: ['twitter\ncarol'] }));
+check('22 쉬는 감시 — 그 감시만 쉼으로 · 합치기 탭에 몇 개가 쉬는지', consolidateWatchHeld(naikakukaiWatches[0]) && !consolidateWatchHeld(naikakukaiWatches[1])
+      && el('cons-hold-note').hidden === false && el('cons-hold-count').textContent === '1', [el('cons-hold-note').hidden, el('cons-hold-count').textContent]);
+ev({ ev: 'done', cmd: 'run', ok: true, runId: 'r22', did: true, counts: { placed: 1, trashed: 1 }, sources: ['/A'], platforms: ['twitter'], home: '/H', mode: 'move' });
+check('22 끝난 뒤에도 보류는 그대로(화면이 거두지 않는다 — 사용자가 답할 때까지)', RELEASED.length === 0, RELEASED);
+consolidateHoldResume(1);
+check("22 '다시 켜기' 는 쉬는 감시에만(쉬지 않는 감시는 아무것도 하지 않음)", RELEASED.length === 0, RELEASED);
+consolidateHoldResume(0);
+check("22 '다시 켜기' — 그 감시 열쇠만 거둔다", RELEASED.length === 1 && RELEASED[0].watch === 'twitter\ncarol' && !RELEASED[0].runId, RELEASED);
+RELEASED.length = 0;
+consolidateRepath();
+check('22 저장 경로 바꾸기 — 감시를 모을 곳으로 바꾸고 그 판의 보류를 거둔 뒤 목록을 다시 보낸다', naikakukaiWatches[0].path === '/T'
+      && RELEASED.some(r => r.runId === 'r22') && REFRESH.length > 0 && REFRESH[REFRESH.length - 1][0].path === '/T', [RELEASED, REFRESH.length]);
+// 되돌리기 — 경로를 바꿨던 판: 묻고(예) 보류를 거둔다
+RELEASED.length = 0;
+onConsolidateHolds(JSON.stringify({ holds: [{ runId: 'r22', kind: 'undo', roots: ['/T'] }], held: ['twitter\ncarol'] }));
+ev({ ev: 'done', cmd: 'undo', ok: true, runId: 'r22', counts: { restored: 1, removed: 0 }, conflicts: [] });
+check('22 되돌린 뒤 — 저장 경로를 예전으로 돌리고(예) 그 판의 보류를 거둔다', naikakukaiWatches[0].path === '/A' && RELEASED.some(r => r.runId === 'r22'),
+      [naikakukaiWatches[0].path, RELEASED]);
+// 되돌리기 — 경로를 바꾸지 않았던 판: 묻지 않고 보류를 거둔다 · 아니오로 답해도 거둔다
+reset();
+RELEASED.length = 0;
+naikakukaiWatches = [{ platform: 'twitter', target: 'carol', path: '/T' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r22b', target: '/T', mode: 'copy', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: true, runId: 'r22b', did: true, counts: { placed: 1 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+CONFIRMS.length = 0;
+ev({ ev: 'done', cmd: 'undo', ok: true, runId: 'r22b', counts: { restored: 0, removed: 1 }, conflicts: [] });
+check('22 경로를 바꾸지 않았던 판을 되돌림 — 묻지 않고 보류를 거둔다', CONFIRMS.length === 0 && RELEASED.some(r => r.runId === 'r22b'), [CONFIRMS, RELEASED]);
+reset();
+RELEASED.length = 0;
+el('twitter-path').value = '/A';
+naikakukaiWatches = [{ platform: 'twitter', target: 'carol', path: '/A' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r22c', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: true, runId: 'r22c', did: true, counts: { placed: 1 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+consolidateRepath();
+RELEASED.length = 0;
+const realConfirm = confirm;
+confirm = function(m) { CONFIRMS.push(String(m)); return !/예전으로 되돌릴까요/.test(m); };
+ev({ ev: 'done', cmd: 'undo', ok: true, runId: 'r22c', counts: { restored: 1 }, conflicts: [] });
+confirm = realConfirm;
+check('22 되돌린 뒤 경로 되돌리기를 아니오 — 경로는 모을 곳 그대로 · 보류는 거둔다(사용자가 답함)', naikakukaiWatches[0].path === '/T'
+      && RELEASED.some(r => r.runId === 'r22c'), [naikakukaiWatches[0].path, RELEASED]);
+backend = null;
 print('END');

@@ -893,9 +893,11 @@ def regressions3(check, work: Path) -> None:
             gaps = cons.coverage(str(s2), str(m), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0]})
             check('5 [%s] coverage — 적힌 크기 밖의 줄도 빠졌다고 한다' % ref, any('담기지 않은 줄 6개' in g for g in gaps), gaps)
             _set_dimension(m, 'A1')
-            check('5 [%s] verify_xlsx — 저장한 것의 크기가 모자라게 적혀도 끝까지 본다' % ref,
-                  cons.verify_xlsx(str(m), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0], 'header': [h.lower() for h in hdr],
-                                            'keys': {'1'}, 'rows': 1}) == '')
+            # ★ 검토 10회차: 끝까지 읽어 키 · 줄 수는 맞다 — 그래도 적힌 크기가 실제와 다르면 맞지 않는다(QXlsx · 수집기가 그 크기로 읽는다)
+            vb = cons.verify_xlsx(str(m), {'sheet': 'Sheet', 'hrow': 1, 'kcols': [0], 'header': [h.lower() for h in hdr],
+                                           'keys': {'1'}, 'rows': 1})
+            check('5 [%s] verify_xlsx — 저장한 것의 크기가 모자라게 적혀도 끝까지 보고(키 · 줄 수 맞음) 크기가 틀렸다고 한다' % ref,
+                  vb.startswith('시트의 크기(dimension)가 실제와 다릅니다'), vb)
     shutil.rmtree(R, ignore_errors=True)
 
 
@@ -2336,6 +2338,213 @@ def regressions9(check, work: Path) -> None:
     check('9-3 담겼나 보기 — 32,767자로 잘린 칸은 담기지 않은 것으로', any('잘린' in g for g in gaps), gaps)
 
 
+def regressions10(check, work: Path) -> None:
+    """검토 10회차(2026-12-19) — 1 이어 하기의 맞추기(_reconcile)가 다른 디스크 옮기기의 받은 곳 것을 확장 속성 확인 없이 휴지통으로 ·
+    2 흘려 쓴 장부에 <dimension> 이 없어 QXlsx 가 칸 수를 0 으로 읽었다(트위터 수집기의 다음 저장이 22~38칸을 지움)."""
+    import zipfile
+    R = work / 'regr10'
+    shutil.rmtree(R, ignore_errors=True)
+    trash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(trash)
+    xa, sx = _t_xattrs, _t_setx
+
+    def exdev(_s, _d):
+        raise OSError(errno.EXDEV, 'cross-device')
+
+    # ── 1. 확장 속성을 받지 않는 디스크로 옮기다(다른 디스크) 'done' 전에 죽음 → 이어 하기는 받은 곳 것을 휴지통으로 보내지 않는다
+    X = R / 'reconcile_xattr'
+    A, T = X / 'A', X / 'T'
+    WF = b'bplist00\xa1\x01_\x10\x1ehttps://bsky.app/p/rv10\x08\n\x00\x00\x00\x00\x00\x00\x01\x01'
+    src = mk(A / 'bluesky' / 'bob' / 'x.jpg', b'X-RV10')
+    sx(str(src), 'com.apple.metadata:kMDItemWhereFroms', WF)
+    want_x = xa(str(src))
+    real_mr, real_lib, real_cm = cons._move_rename, org._lib, org.copy_meta
+    real_set = org.set_xattr
+
+    def set_x(path, name, value):   # 모을 곳 디스크는 확장 속성을 받지 않는다(이름 붙은 흐름이 없는 SMB 등)
+        if str(path).startswith(str(T)):
+            raise OSError(errno.ENOTSUP, 'Operation not supported', str(path))
+        return real_set(path, name, value)
+    cons._move_rename, org._lib, org.copy_meta, org.set_xattr = exdev, (lambda: None), (lambda s, d: None), set_x
+    undo_kill = _kill_on('move')
+    killed = False
+    try:
+        try:
+            cons.handle(dict(cmd='run', target=str(T), mode='move', sources=[{'path': str(A), 'label': 'A'}]))
+        except KeyboardInterrupt:
+            killed = True
+    finally:
+        undo_kill()
+    try:
+        jp = cons.journals(str(T))[0]
+        _m, ents = cons.read_journal(jp)
+        st = [e.get('state') for e in ents.values() if e.get('op') == 'move' and e.get('state') != 'void']
+        check('10-1 (준비) 모을 곳에 사본(확장 속성 없음)을 둔 채 끊김 — 받은 곳은 그대로 · 일지는 start', killed and src.exists()
+              and (T / 'bluesky' / 'bob' / 'x.jpg').exists() and xa(str(T / 'bluesky' / 'bob' / 'x.jpg')) == {} and st == ['start'], st)
+        EVENTS.clear()
+        d = cons.handle(dict(cmd='resume', target=str(T), sources=[]))
+        _m, ents = cons.read_journal(jp)
+        mv = [e for e in ents.values() if e.get('op') == 'move' and e.get('state') != 'void']
+        check('10-1 이어 하기 — 받은 곳 것(확장 속성을 가진 유일한 파일)을 휴지통으로 보내지 않고 알린다 · 일지는 done(trash 없음)',
+              src.exists() and xa(str(src)) == want_x and not (trash / 'x.jpg').exists()
+              and [e.get('state') for e in mv] == ['done'] and not mv[0].get('trash')
+              and any('확장 속성' in m and str(src) in m for m in logs('warning')), (d, mv, logs('warning')))
+        d, _p = go('undo', [], T)
+        check('10-1 되돌리기 — 모을 곳의 사본만 치우고 받은 곳 것은 확장 속성 그대로', d['ok'] and src.exists() and xa(str(src)) == want_x
+              and not (T / 'bluesky' / 'bob' / 'x.jpg').exists(), d)
+    finally:
+        cons._move_rename, org._lib, org.copy_meta, org.set_xattr = real_mr, real_lib, real_cm, real_set
+    # 받는 디스크면 예전처럼 휴지통으로(확장 속성이 사본에 다 있다)
+    X = R / 'reconcile_xattr_ok'
+    A, T = X / 'A', X / 'T'
+    src = mk(A / 'bluesky' / 'bob' / 'y.jpg', b'Y-RV10')
+    sx(str(src), 'com.apple.metadata:kMDItemWhereFroms', WF)
+    cons._move_rename, org._lib = exdev, (lambda: None)
+    undo_kill = _kill_on('move')
+    try:
+        try:
+            cons.handle(dict(cmd='run', target=str(T), mode='move', sources=[{'path': str(A), 'label': 'A'}]))
+        except KeyboardInterrupt:
+            pass
+    finally:
+        undo_kill()
+        cons._move_rename, org._lib = real_mr, real_lib
+    # Runner.attempt 가 trash 까지 했을 수도 있으니 받은 곳이 남은 판만 본다(죽인 곳은 'done' 직전 — 휴지통으로 보낸 뒤)
+    if src.exists():
+        cons.handle(dict(cmd='resume', target=str(T), sources=[]))
+    check('10-1 확장 속성이 사본에 다 있으면 받은 곳 것은 휴지통으로(옮기기 마저)', not src.exists()
+          and xa(str(T / 'bluesky' / 'bob' / 'y.jpg')) == xa(str(trash / 'y.jpg')) != {}, sorted(os.listdir(trash)) if trash.exists() else None)
+
+    # ── 4. 못 옮긴 캡쳐(임시 디스크)의 옆 기록 — 옮기기 뒤 dest 를 모을 곳의 같은 자리로 · 되돌리면 예전 자리로
+    X = R / 'staged'
+    A, T, B, CAP = X / 'A', X / 'T', X / 'B', X / 'cap'
+    mk(A / 'twitter' / 'alice' / 'media' / 'tweets' / 'a.jpg', b'A1')
+    mk(A / 'pixiv' / '1_p' / 'p.jpg', b'P1')
+    mk(B / 'twitter' / 'zed' / 'z.jpg', b'Z1')
+    os.symlink(str(A), str(X / 'A-link'))   # 다른 철자(링크)로 적힌 옆 기록
+
+    def stage(name, dest):
+        mk(CAP / name, b'<html>' + name.encode())
+        (CAP / (name + '.dest.json')).write_text(json.dumps({'dest': str(dest), 'url': 'https://x.invalid/' + name, 'bytes': 9}))
+        return CAP / (name + '.dest.json')
+    s1 = stage('1_cap.html', A / 'twitter' / 'alice' / 'captures' / 'cap.html')
+    s2 = stage('2_cap.html', X / 'A-link' / 'x' / 'alice' / 'captures' / 'likes' / 'l.html')   # 옛 이름 x · 링크 철자
+    s3 = stage('3_cap.html', A / 'pixiv' / '1_p' / 'captures' / 'p.html')                      # 합치지 않은 플랫폼
+    s4 = stage('4_cap.html', B / 'twitter' / 'zed' / 'captures' / 'z.html')                    # 다른 받은 곳
+    before = {p: json.loads(p.read_text()) for p in (s1, s2, s3, s4)}
+    d, _p = go('run', [(A, 'A')], T, mode='move', platforms=['twitter'], staged_dirs=[str(CAP)])
+    got = {p: json.loads(p.read_text()) for p in (s1, s2, s3, s4)}
+    check('10-4 옮기기 뒤 — 옮긴 받은 곳 안의 캡쳐 자리를 모을 곳의 같은 자리로(옛 이름 x · 링크 철자도) · 나머지 기록(url)은 그대로',
+          d['ok'] and got[s1]['dest'] == str(T / 'twitter' / 'alice' / 'captures' / 'cap.html')
+          and got[s2]['dest'] == str(T / 'twitter' / 'alice' / 'captures' / 'likes' / 'l.html')
+          and got[s1]['url'] == before[s1]['url'] and d['counts'].get('staged') == 2, (d['counts'], got[s1], got[s2]))
+    check('10-4 합치지 않은 플랫폼 · 다른 받은 곳의 캡쳐는 그대로 · 임시 파일 없음', got[s3] == before[s3] and got[s4] == before[s4]
+          and not [n for n in os.listdir(CAP) if n.endswith('.part')], sorted(os.listdir(CAP)))
+    d, _p = go('undo', [], T)
+    got = {p: json.loads(p.read_text()) for p in (s1, s2, s3, s4)}
+    check('10-4 되돌리기 — 고친 자리를 예전 값으로', d['ok'] and got == before, (d, got[s1]))
+    # 복사는 고치지 않는다(받은 곳이 그대로 있다)
+    d, _p = go('run', [(A, 'A')], X / 'T2', mode='copy', platforms=['twitter'], staged_dirs=[str(CAP)])
+    check('10-4 복사 — 옆 기록은 그대로', d['ok'] and json.loads(s1.read_text()) == before[s1], json.loads(s1.read_text()))
+    # 이어 하기 — 옆 기록을 고친 뒤 'done' 전에 끊김 → 맞춘 뒤 되돌리면 예전 값
+    T3 = X / 'T3'
+    undo_kill = _kill_on('staged')
+    try:
+        try:
+            cons.handle(dict(cmd='run', target=str(T3), mode='move', platforms=['twitter'], staged_dirs=[str(CAP)],
+                             sources=[{'path': str(A), 'label': 'A'}]))
+        except KeyboardInterrupt:
+            pass
+    finally:
+        undo_kill()
+    mid = json.loads(s1.read_text())['dest']
+    EVENTS.clear()
+    cons.handle(dict(cmd='resume', target=str(T3), sources=[], staged_dirs=[str(CAP)]))
+    _m, ents = cons.read_journal(cons.journals(str(T3))[0])
+    st = sorted(e.get('state') for e in ents.values() if e.get('op') == 'staged')
+    d, _p = go('undo', [], T3)
+    check('10-4 끊긴 옆 기록 고치기 — 이어 하기가 끝난 것으로 맞추고 되돌리기가 예전 값으로', mid == str(T3 / 'twitter' / 'alice' / 'captures' / 'cap.html')
+          and 'start' not in st and json.loads(s1.read_text())['dest'] == before[s1]['dest'], (mid, st, json.loads(s1.read_text())))
+
+    if not XL:
+        return
+    # ── 2. 시트 크기(<dimension>) — 흘려 쓴 장부 · 통째로 쓴 장부 모두 실제 범위로 · 확인이 없는 것을 잡는다
+    X = R / 'dimension'
+    H = list(cons.TWEET_COLUMNS)
+
+    def full_rows(ids):
+        return [{h: ('%d' % (1000 + i) if h == 'id' else '2025-01-%02d 00:00:00' % i if h == 'created_at' else '%s-%d' % (h, i))
+                 for h in H} for i in ids]
+    t = _tw_ledger(X / 'T' / 'twitter' / 'al' / 'al_complete.xlsx', H, full_rows([9, 7, 5]))
+    _tw_ledger(X / 'A' / 'twitter' / 'al' / 'al_complete.xlsx', H, full_rows([8, 6]))
+    meta = cons._sheet_meta(str(t), 'xl/worksheets/sheet1.xml')
+    d, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+
+    def dim_of(p):
+        with zipfile.ZipFile(p) as zf:
+            m = __import__('re').search(rb'<dimension ref="([^"]+)"/>', zf.read('xl/worksheets/sheet1.xml')[:4000])
+            return m.group(1).decode() if m else None
+    check('10-2 흘려 쓴 트위터 장부(38칸) — <dimension ref="A1:AL6"/> · 받은 곳은 휴지통으로', meta is not None and d['ok']
+          and dim_of(t) == 'A1:AL6' and cons.dimension_bad(str(t)) == '' and not (X / 'A' / 'twitter' / 'al' / 'al_complete.xlsx').exists(),
+          (dim_of(t), d['counts']))
+    with zipfile.ZipFile(t) as zf:
+        x = zf.read('xl/worksheets/sheet1.xml')
+        zip64 = any(i.extra for i in zf.infolist())
+    check('10-2 크기는 스키마 자리(sheetPr 뒤 · sheetViews 앞) · zip64 를 쓰지 않는다(QXlsx 가 못 읽음)',
+          x.index(b'</sheetPr>') < x.index(b'<dimension') < x.index(b'<sheetViews') and not zip64)
+    # 크기가 없는 장부 — 확인(coverage check · verify_xlsx)이 잡는다
+    nod = X / 'u' / 'nodim.xlsx'
+    nod.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet('Sheet')
+    ws.append(['id', 'text'])
+    ws.append(['1', 'a'])
+    wb.save(nod)
+    src_l = ledger_src = X / 'u' / 'src.xlsx'
+    wb = openpyxl.Workbook()
+    wb.active.append(['id', 'text'])
+    wb.active.append(['1', 'a'])
+    wb.save(src_l)
+    want = {'header': ['id', 'text'], 'keys': {'1'}, 'rows': 1, 'sheet': 'Sheet', 'hrow': 1, 'kcols': [0], 'name': 'nodim.xlsx'}
+    bad, _g = cons.coverage(str(ledger_src), str(nod), want, check=True)
+    check('10-2 확인 — <dimension> 이 없는 장부는 맞지 않는다(coverage check · verify_xlsx)', dim_of(nod) is None
+          and 'dimension' in bad and 'dimension' in cons.verify_xlsx(str(nod), want), bad)
+    b0 = nod.read_bytes()
+    changed = cons.fix_dimensions(str(nod))
+    check('10-2 fix_dimensions — 없는 크기를 달고(A1:B2) · 두 번째는 그대로 · 임시 파일 없음', changed and dim_of(nod) == 'A1:B2'
+          and not cons.fix_dimensions(str(nod)) and not os.path.exists(str(nod) + cons.DIM_TMP)
+          and cons.coverage(str(ledger_src), str(nod), want, check=True)[0] == '' and b0 != nod.read_bytes(), dim_of(nod))
+    # 틀린 크기(A1 만 적은 것) · 접두가 붙은 네임스페이스 · r= 없는 칸
+    wrong = X / 'u' / 'wrong.xlsx'
+    shutil.copy(nod, wrong)
+    _set_dimension(wrong, 'A1')
+    pre = X / 'u' / 'prefixed.xlsx'
+    with zipfile.ZipFile(nod) as zin, zipfile.ZipFile(pre, 'w', zipfile.ZIP_DEFLATED) as zout:
+        for i in zin.infolist():
+            b = zin.read(i)
+            if i.filename == 'xl/worksheets/sheet1.xml':
+                b = (b'<x:worksheet xmlns:x="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><x:sheetPr/><x:sheetData>'
+                     b'<x:row><x:c t="inlineStr"><x:is><x:t>a</x:t></x:is></x:c><x:c/><x:c t="inlineStr"><x:is><x:t>b</x:t></x:is></x:c></x:row>'
+                     b'<x:row r="4"><x:c r="B4"/></x:row></x:sheetData></x:worksheet>')
+            zout.writestr(i, b)
+    cons.fix_dimensions(str(wrong))
+    cons.fix_dimensions(str(pre))
+    with zipfile.ZipFile(pre) as zf:
+        px = zf.read('xl/worksheets/sheet1.xml')
+    gap = X / 'u' / 'gap.xlsx'
+    wb = openpyxl.Workbook(write_only=True)
+    ws = wb.create_sheet('Sheet')
+    ws.append([])
+    ws.append([None, 'b2', None, 'd2'])
+    ws.append([None, None, 'c3'])
+    ws.append([])
+    wb.save(gap)
+    cons.fix_dimensions(str(gap))
+    check('10-2 빈 줄 · 왼쪽이 빈 칸 — 실제 칸의 범위(B2:D3)', dim_of(gap) == 'B2:D3' and cons.dimension_bad(str(gap)) == '', dim_of(gap))
+    check('10-2 틀린 크기는 고치고 · 접두 네임스페이스는 같은 접두로 sheetPr 뒤에 · r= 없는 칸도 센다(A1:C4)',
+          dim_of(wrong) == 'A1:B2' and b'<x:sheetPr/><x:dimension ref="A1:C4"/><x:sheetData>' in px, (dim_of(wrong), px[:200]))
+
+
 def regressions_ui(check, work: Path) -> None:
     """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
     import re
@@ -2671,6 +2880,7 @@ def main() -> int:
     regressions7(check, work)
     regressions8(check, work)
     regressions9(check, work)
+    regressions10(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

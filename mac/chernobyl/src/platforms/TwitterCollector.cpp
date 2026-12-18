@@ -8001,6 +8001,13 @@ void TwitterCollector::checkNewPosts(const QJsonObject &config, const std::atomi
 
     int newCount = 0;
     int newMedia = 0;
+    // ★ 기억한 계정 폴더가 없어졌으면(합치기로 옮김 · 지움) 새로 만들어 받지 않는다(검토 10회차) — 수집을 다시 하면 새 자리로 정해진다
+    if (m_currentUserDir.isEmpty() || !QFileInfo(m_currentUserDir).isDir()) {
+        m_backend->log(QString("계정 폴더가 없습니다(%1) — 합치기 · 저장 경로 바꾸기 뒤에는 수집을 한 번 다시 시작하십시오")
+                           .arg(m_currentUserDir.isEmpty() ? QStringLiteral("기억 없음") : m_currentUserDir), "warning", "twitter");
+        stopDaemon();
+        return;
+    }
     QString mediaDir = m_currentUserDir + "/media";
     QDir().mkpath(mediaDir);
 

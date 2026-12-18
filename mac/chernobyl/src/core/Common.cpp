@@ -2610,4 +2610,158 @@ bool consClaimAgainstDeliveries(const std::function<void()> &publish, const std:
     return true;
 }
 
+
+// ── 합치기 뒤 보류(검토 10회차) ─────────────────────────────────────────────────────────────────────────────────
+QString consCanonPlatform(const QString &platform)
+{
+    const QString p = platform.section(QLatin1Char('#'), 0, 0).trimmed().toLower();
+    if (p == QLatin1String("x")) return QStringLiteral("twitter");
+    if (p == QLatin1String("bsky")) return QStringLiteral("bluesky");
+    return p;
+}
+
+static QString consNormPath(const QString &p)
+{
+    QString x = p.trimmed();
+    if (x.startsWith(QLatin1Char('~'))) x.replace(0, 1, QDir::homePath());
+    if (x.isEmpty()) return QString();
+    return QDir::cleanPath(QFileInfo(x).absoluteFilePath()).normalized(QString::NormalizationForm_C);
+}
+
+static bool consSamePath(const QString &a, const QString &idA, const QString &b, const QString &idB)
+{
+    if (!idA.isEmpty() && !idB.isEmpty()) return idA == idB;
+    return !a.isEmpty() && consNormPath(a) == consNormPath(b);
+}
+
+QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, const QString &mode, const QString &target)
+{
+    const QString cmd = done.value(QStringLiteral("cmd")).toString();
+    const QString rid = done.value(QStringLiteral("runId")).toString();
+    if (rid.isEmpty() || cmd == QLatin1String("plan") || done.value(QStringLiteral("empty")).toBool()) return holds;
+    const QJsonObject c = done.value(QStringLiteral("counts")).toObject();
+    auto n = [&c](const char *k) { return c.value(QLatin1String(k)).toInt(); };
+    QJsonArray roots;
+    QString kind;
+    if (cmd == QLatin1String("run") || cmd == QLatin1String("resume")) {
+        const QString m = done.value(QStringLiteral("mode")).toString(mode);
+        const bool did = done.value(QStringLiteral("did")).toBool() || n("placed") || n("trashed") || n("merged") || n("unions")
+                         || n("staged");
+        if (m != QLatin1String("move") || !did || done.value(QStringLiteral("finished")).toBool()) return holds;
+        roots = done.value(QStringLiteral("sources")).toArray();
+        kind = QStringLiteral("move");
+    } else if (cmd == QLatin1String("undo")) {
+        if (done.value(QStringLiteral("needResume")).toBool() || (!n("restored") && !n("removed") && !done.value(QStringLiteral("ok")).toBool()))
+            return holds;
+        const QString t = done.value(QStringLiteral("target")).toString(target);
+        if (!t.isEmpty()) roots.append(t);
+        kind = QStringLiteral("undo");
+    } else {
+        return holds;
+    }
+    QJsonArray out;
+    for (const QJsonValue &v : holds)
+        if (v.toObject().value(QStringLiteral("runId")).toString() != rid) out.append(v);   // 같은 판의 앞 보류는 바꾼다
+    if (roots.isEmpty()) return out;
+    QJsonArray ids, plats;
+    for (const QJsonValue &r : roots) ids.append(pathIdentity(consNormPath(r.toString())));
+    for (const QJsonValue &p : done.value(QStringLiteral("platforms")).toArray()) {
+        const QString cp = consCanonPlatform(p.toString());
+        if (!cp.isEmpty() && !plats.contains(cp)) plats.append(cp);
+    }
+    out.append(QJsonObject{{"runId", rid}, {"kind", kind}, {"roots", roots}, {"ids", ids}, {"platforms", plats},
+                           {"released", QJsonArray()}, {"at", QDateTime::currentMSecsSinceEpoch()}});
+    return out;
+}
+
+bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey)
+{
+    if (holds.isEmpty()) return false;
+    const QString cp = consCanonPlatform(platform), np = consNormPath(path);
+    if (np.isEmpty()) return false;
+    const QString idP = pathIdentity(np);
+    for (const QJsonValue &v : holds) {
+        const QJsonObject h = v.toObject();
+        const QJsonArray plats = h.value(QStringLiteral("platforms")).toArray();
+        if (!plats.isEmpty() && !plats.contains(cp)) continue;
+        if (!watchKey.isEmpty() && h.value(QStringLiteral("released")).toArray().contains(watchKey)) continue;
+        const QJsonArray roots = h.value(QStringLiteral("roots")).toArray(), ids = h.value(QStringLiteral("ids")).toArray();
+        for (int i = 0; i < roots.size(); ++i) {
+            const QString r = roots.at(i).toString();
+            QString idR = i < ids.size() ? ids.at(i).toString() : QString();
+            if (idR.isEmpty()) idR = pathIdentity(consNormPath(r));   // 그때 빠져 있던 디스크 — 지금 다시 잰다
+            if (consSamePath(np, idP, r, idR)) return true;
+        }
+    }
+    return false;
+}
+
+bool consDeliveryHeld(const QJsonArray &holds, const QString &dest)
+{
+    if (holds.isEmpty()) return false;
+    const QString d = consNormPath(dest);
+    // 위 폴더마다 정체를 한 번만 잰다(없으면 빈 것 — 글자로 견준다)
+    QList<QPair<QString, QString>> ups;   // (경로, 정체)
+    for (QString cur = QFileInfo(d).absolutePath(); !cur.isEmpty(); ) {
+        ups.append(qMakePair(cur, pathIdentity(cur)));
+        if (cur == QLatin1String("/")) break;
+        const QString up = QFileInfo(cur).absolutePath();
+        if (up == cur) break;
+        cur = up;
+    }
+    for (const QJsonValue &v : holds) {
+        const QJsonObject h = v.toObject();
+        if (h.value(QStringLiteral("kind")).toString() != QLatin1String("move")) continue;
+        const QJsonArray plats = h.value(QStringLiteral("platforms")).toArray();
+        const QJsonArray roots = h.value(QStringLiteral("roots")).toArray(), ids = h.value(QStringLiteral("ids")).toArray();
+        for (int i = 0; i < roots.size(); ++i) {
+            const QString r = roots.at(i).toString();
+            const QString idR = i < ids.size() ? ids.at(i).toString() : QString();
+            for (const auto &u : ups) {
+                if (!consSamePath(u.first, u.second, r, idR)) continue;
+                const QString rest = d.mid(u.first == QLatin1String("/") ? 1 : u.first.size() + 1);
+                const QString first = consCanonPlatform(rest.section(QLatin1Char('/'), 0, 0));
+                if (rest.contains(QLatin1Char('/')) && (plats.isEmpty() ? true : plats.contains(first))) return true;
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+bool consCaptureOwnerMissing(const QString &dest, QString *owner)
+{
+    const QString d = QDir::cleanPath(dest);
+    QString o;
+    const int at = d.lastIndexOf(QLatin1String("/captures/"));
+    if (at > 0) o = d.left(at);
+    else o = QFileInfo(QFileInfo(d).absolutePath()).absolutePath();
+    if (owner) *owner = o;
+    return !o.isEmpty() && !QFileInfo(o).isDir();
+}
+
+bool consTwitterDirCurrent(const QString &userDir, const QString &twitterPath)
+{
+    const QString root = consNormPath(twitterPath);
+    if (userDir.isEmpty() || root.isEmpty() || !QFileInfo(userDir).isDir()) return false;
+    const QString twId = pathIdentity(root + QStringLiteral("/twitter"));
+    return !twId.isEmpty() && pathIdentityChain(userDir).mid(1).contains(twId);   // 자기 자신(…/twitter)이 아니라 그 안
+}
+
+QJsonArray consHoldsRelease(const QJsonArray &holds, const QString &runId, const QString &watchKey)
+{
+    QJsonArray out;
+    for (const QJsonValue &v : holds) {
+        QJsonObject h = v.toObject();
+        const bool hit = runId.isEmpty() || h.value(QStringLiteral("runId")).toString() == runId;
+        if (!hit) { out.append(h); continue; }
+        if (watchKey.isEmpty()) continue;   // 통째로 거둔다
+        QJsonArray rel = h.value(QStringLiteral("released")).toArray();
+        if (!rel.contains(watchKey)) rel.append(watchKey);
+        h.insert(QStringLiteral("released"), rel);
+        out.append(h);
+    }
+    return out;
+}
+
 } // namespace Common

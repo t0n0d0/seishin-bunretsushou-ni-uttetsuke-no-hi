@@ -43,6 +43,10 @@ public:
     //   남의 프로세스 트리를 통째로 죽인다.
     void forgetDaemonPid() { m_daemonPid.store(0); }
     QString newestTweetId() const { return m_newestTweetId; }
+    // '새 트윗 확인' 이 받을 계정 폴더(마지막 수집의 <저장 경로>/twitter/<대상>) — 백엔드가 지금 설정과 견준다(검토 10회차)
+    QString currentUserDir() const { return m_currentUserDir; }
+    // 그 기억을 버린다(합치기로 옮김 · 저장 경로가 바뀜) — 다음 수집이 다시 정한다
+    void forgetLastTarget() { m_currentUserDir.clear(); m_newestTweetId.clear(); }
 
 private:
     // Twitter GraphQL API endpoints
