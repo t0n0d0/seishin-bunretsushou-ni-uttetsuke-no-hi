@@ -535,7 +535,35 @@ def load_ro(op, src):
       모자라게 적으면(A1 만 적은 것도 흔하다) 그 아래 줄 · 오른쪽 칸을 못 읽었고, coverage() 도 같은 방식으로 읽어 '다 담겼다' 고
       보고 옮기기가 받은 곳 장부를 휴지통으로 보냈다(검토 3회차 2026-12-12). 읽는 길(합치기 · 담겼나 보기 · 저장 뒤 확인 · 미리 보기)이
       모두 이것으로 연다."""
-    wb = op.load_workbook(src, read_only=True, data_only=False)
+    # ★ 읽기 전용 시트는 열 때 <dimension> 을 찾아 시트 XML 을 훑는다 — 그 줄이 없는 장부(openpyxl 쓰기 전용 · 합친 장부)는 시트를
+    #   끝까지 한 번 더 읽었다(15만 줄이면 수십 초). 아래에서 어차피 버리는 크기라 열 때는 읽지 않는다(검토 8회차)
+    # ★ 같은 까닭으로 시트에 딸린 관계 목록(xl/worksheets/_rels — 링크마다 한 줄)도 읽지 않는다. 읽기 전용 판은 그것을 읽기만 하고
+    #   쓰지 않는데, 트위터 장부는 글 주소 · 프로필 그림이 모두 링크라 6만 줄이면 1천만 바이트 · 수십만 개의 객체가 됐다
+    ro_cls = get_size = xr = get_dep = None
+    try:
+        from openpyxl.worksheet import _read_only as ro_mod
+        ro_cls = ro_mod.ReadOnlyWorksheet
+        get_size = ro_cls.__dict__.get('_get_size')
+        if get_size is not None:
+            ro_cls._get_size = lambda self: None
+        from openpyxl.reader import excel as xr
+        from openpyxl.packaging.relationship import RelationshipList
+        get_dep = xr.__dict__.get('get_dependents')
+        if get_dep is not None:
+            def _deps(archive, filename, _real=get_dep):
+                if '/worksheets/_rels/' in filename:
+                    return RelationshipList()
+                return _real(archive, filename)
+            xr.get_dependents = _deps
+    except Exception:   # noqa: BLE001 — 다른 판의 openpyxl — 그대로 연다
+        pass
+    try:
+        wb = op.load_workbook(src, read_only=True, data_only=False)
+    finally:
+        if ro_cls is not None and get_size is not None:
+            ro_cls._get_size = get_size
+        if xr is not None and get_dep is not None:
+            xr.get_dependents = get_dep
     for ws in wb.worksheets:
         reset = getattr(ws, 'reset_dimensions', None)
         if reset:
@@ -697,161 +725,650 @@ def extend_header(low: list, hdr_o: list, tw: bool):
     return add, [], ''
 
 
+# ★ 큰 장부(검토 8회차 2026-12-18) — 트위터 수집기의 장부는 15만 줄을 넘기도 한다(TwitterCollector 는 15만 줄 위에서만 줄 기억을
+#   건너뛴다). 예전엔 모을 곳 장부를 꾸밈까지 통째로 읽는 판(openpyxl 일반 판)으로 열고, 트위터 장부면 두 줄만 붙여도 모든 칸(값 ·
+#   꾸밈 사본 · 링크)을 읽어 다시 썼고, 담겼나 보기는 합친 장부의 모든 시트를 줄 목록으로 들고 있었다 — 2만 줄에 21초 · 611MB,
+#   6만 줄에 62초 · 1.6GB(1천 줄마다 약 1초 · 27MB). 그동안 진행도 안 알리고 멈춤도 보지 않았다.
+#   지금: 모을 곳은 읽기 전용으로 한 번 훑어 키 → 줄 번호 · 빈칸 표시만 들고, 받은 곳을 훑어 새 키와 채울 빈칸을 셈한다. 쓸 것이
+#   없으면 다시 쓰지 않는다. 쓸 것이 있으면 쓰기 전용 통합문서로 줄을 흘려 다시 쓴다(트위터는 수집기 saveExcelStreaming 처럼
+#   created_at 내림차순 — 장부가 이미 그 차례면 새 줄만 사이사이에 끼운다). 담겼나 보기 · 저장 뒤 확인은 키 → 줄 지도만 쓴다.
+#   줄을 ROW_TICK 개 읽을 때마다 멈춤을 보고 진행을 알린다(Runner 가 _TICK 을 단다).
+ROW_TICK = 2000
+ROWS_TMP = '.rows'   # 흘려 쓰는 동안 시트 XML 을 모으는 임시 파일 — '<합친 장부 임시 파일>.rows'(모을 곳 디스크 · 이어 하기가 치운다)
+_TICK = [None]   # Runner.merge 가 단다 — f(알림 글). 없으면 멈춤만 본다
+
+
+def _check(note: str = '') -> None:
+    """큰 장부를 읽고 쓰는 사이사이 — 멈춤이면 InterruptedError(부른 쪽이 임시 파일 · 일지를 치우고 판이 멈춘다), 아니면 진행 알림."""
+    if STOP.is_set():
+        raise InterruptedError('중지')
+    f = _TICK[0]
+    if f:
+        f(note)
+
+
+def _rows_ro(ws, values_only: bool = True):
+    """읽기 전용 시트의 줄 — (줄 번호, 줄). ★ 빈 줄도 번호를 비우지 않고 낸다(openpyxl 이 빠진 줄을 빈 줄로 채운다)."""
+    for r, row in enumerate(ws.iter_rows(min_row=1, values_only=values_only), 1):
+        yield r, row
+
+
+def _blank_at(row, c: int, bm: int) -> int:
+    """(빈칸이면 1, bookmark_count 의 '0' 이면 2, 아니면 0) — 같은 ID 의 줄에서 받은 곳 값으로 채울 수 있는 칸인가(수집기와 같은 규칙)."""
+    tv = _cellstr(row[c]).strip() if c < len(row) else ''
+    if not tv:
+        return 1
+    if c == bm and tv == '0':
+        return 2
+    return 0
+
+
+class _Rebuild:
+    """합칠 것이 있다 — save(path) 가 모을 곳 장부를 path 에 새로 쓴다(모을 곳 자체는 건드리지 않는다)."""
+
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+    def save(self, path: str) -> None:
+        op = _openpyxl()
+        meta = _sheet_meta(self.dst, self.spath) if self.single else None
+        if meta is None:
+            # 시트가 여럿 · 이름 붙은 범위 · 합친 칸 · 조건부 서식 같은 것이 있는 장부 — 예전처럼 통째로 읽어 고친다(드물다 · 수집기는 쓰지 않는다)
+            _check('장부를 통째로 읽는 중 — %s' % os.path.basename(self.dst))
+            wb = _apply_full(op, self)
+            _check('저장하는 중 — %s' % os.path.basename(self.dst))
+            wb.save(path)
+            return
+        _stream_rebuild(op, self, meta, path)
+
+
 def merge_rows(src: str, dst: str):
-    """src 장부의 줄을 dst 통합문서(openpyxl, 꾸밈 그대로)에 붙인다 — 저장은 하지 않는다.
-    (wb, 붙인 줄 수, 채운 칸 수, 붙인 칸 이름들, 붙이지 못한 칸 이름들, 담지 못한 까닭들, 검증용 {머리, 키 집합, 줄 수}).
+    """src 장부의 줄을 dst 장부에 합칠 계획을 세운다 — 저장은 하지 않는다.
+    (쓸 것 | None, 붙인 줄 수, 채운 칸 수, 붙인 칸 이름들, 붙이지 못한 칸 이름들, 담지 못한 까닭들, 검증용 {머리, 키 집합, 줄 수}).
+    쓸 것(_Rebuild)의 save(path) 가 합친 장부를 path 에 쓴다 — 붙일 줄 · 채울 칸 · 붙일 칸이 없으면 None(다시 쓰지 않는다).
     합칠 수 없으면 MergeRefused. ★ 받은 곳에만 있는 칸은 모을 곳 머리 끝에 붙인다(extend_header). 붙이지 못한 칸 · ID 가 빈 줄은
-    '담지 못한 까닭' 으로 돌려준다 — 부른 쪽이 받은 곳 장부를 휴지통으로 보내지 않고 옆에도 둔다."""
+    '담지 못한 까닭' 으로 돌려준다 — 부른 쪽이 받은 곳 장부를 휴지통으로 보내지 않고 옆에도 둔다.
+    ★ 모을 곳 · 받은 곳 모두 읽기 전용으로 훑는다(키 → 줄 번호 · 빈칸 표시만 든다 — 위 '큰 장부' 참고)."""
     op = _openpyxl()
     if op is None:
         raise MergeRefused('이 파이썬에 openpyxl 이 없습니다')
+    name = os.path.basename(dst)
     try:
-        wb = op.load_workbook(dst)    # ★ 꾸밈 · 칸 너비 · 시트 차례를 그대로 두려고 읽기 전용이 아닌 판으로
-        t = find_table(wb)
-        kv = not t and _kv_only(wb)
+        wt = load_ro(op, dst)
     except Exception as ex:
         raise MergeRefused('모을 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
-    if kv:
-        raise MergeRefused(KV_SHEET)
-    if not t:
-        raise MergeRefused('모을 곳의 장부에서 ID 칸을 찾지 못했습니다')
-    ws, hrow, hdr, kcols, spec = t
-    dup = _dup_names(hdr)
-    if dup:
-        # ★ 같은 이름의 칸이 둘 — 칸 짝을 이름으로 맞추면 뒤 칸이 앞 칸을 덮고 담겼는지 보기(coverage)도 첫 칸만 본다(검토 2026-12-11)
-        raise MergeRefused('모을 곳 장부의 ' + DUP_HDR % ', '.join(dup[:4]))
-    low = [h.lower() for h in hdr]
-    while low and not low[-1]:
-        low.pop()
-    tw = TWEET_SORTED <= set(low)
-    uncovered = []
+    wo = None
     try:
-        wo = load_ro(op, src)   # 수식 칸은 '=…' 글로 온다
-    except Exception as ex:
-        raise MergeRefused('받은 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
-    try:
-        to = find_table(wo)
+        try:
+            t = find_table(wt)
+            kv = not t and _kv_only(wt)
+        except Exception as ex:
+            raise MergeRefused('모을 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
+        if kv:
+            raise MergeRefused(KV_SHEET)
+        if not t:
+            raise MergeRefused('모을 곳의 장부에서 ID 칸을 찾지 못했습니다')
+        ws, hrow, hdr, kcols, spec = t
+        dup = _dup_names(hdr)
+        if dup:
+            # ★ 같은 이름의 칸이 둘 — 칸 짝을 이름으로 맞추면 뒤 칸이 앞 칸을 덮고 담겼는지 보기(coverage)도 첫 칸만 본다(검토 2026-12-11)
+            raise MergeRefused('모을 곳 장부의 ' + DUP_HDR % ', '.join(dup[:4]))
+        low = [h.lower() for h in hdr]
+        while low and not low[-1]:
+            low.pop()
+        nlow0 = len(low)
+        tw = TWEET_SORTED <= set(low)
+        uncovered = []
+        try:
+            wo = load_ro(op, src)   # 수식 칸은 '=…' 글로 온다
+        except Exception as ex:
+            raise MergeRefused('받은 곳의 장부를 읽지 못했습니다 (%s)' % type(ex).__name__)
+        try:
+            to = find_table(wo)
+        except Exception as ex:
+            raise MergeRefused('받은 곳의 장부를 끝까지 읽지 못했습니다 (%s)' % type(ex).__name__)
         if not to or to[4] != spec:
             if not to and _kv_only(wo):
                 raise MergeRefused('받은 곳의 ' + KV_SHEET)
             raise MergeRefused('받은 곳의 장부에서 같은 ID 칸(%s)을 찾지 못했습니다' % '+'.join(spec))
-        _wso, hrow_o, hdr_o, kcols_o, _spec = to
+        wso, hrow_o, hdr_o, kcols_o, _spec = to
         dup = _dup_names(hdr_o)
         if dup:
             raise MergeRefused('받은 곳 장부의 ' + DUP_HDR % ', '.join(dup[:4]))
         add, dropped, why = extend_header(low, hdr_o, tw)
-        if add:
-            # 붙일 자리가 비어 있어야 한다(머리 없는 칸에 값이 있으면 그 값과 섞인다)
-            cols = [p + 1 for p, _h in add]
-            busy = any(_cellstr(ws.cell(row=r, column=c).value).strip()
-                       for r in range(1, (ws.max_row or 0) + 1) for c in cols if c <= (ws.max_column or 0))
-            if busy:
-                dropped = [h for _p, h in add if h.lower() in {x.strip().lower() for x in hdr_o}] + dropped
-                add, why = [], '모을 곳 장부의 머리 없는 칸에 값이 있어 칸을 붙이지 못했습니다'
-        if dropped:
-            uncovered.append('%s — %s' % (why or '칸을 붙이지 못했습니다', ', '.join(dropped[:8])))
-        if add:
-            from copy import copy
-            last_h = ws.cell(row=hrow, column=max(1, len(low)))
-            for p, name in add:
-                cell = ws.cell(row=hrow, column=p + 1)
-                cell.value = name
-                cell.data_type = 's'
-                if last_h.has_style:
-                    cell._style = copy(last_h._style)
-                low.append(name.lower())
-        ncol = max(len(low), ws.max_column or 0)
-        cmap = {}
+        low_x = low + [h.lower() for _p, h in add]   # 칸을 붙인다면의 머리(붙일 자리가 비었나는 아래 훑기에서 본다)
+        cmap_x = {}
         for j, h in enumerate(hdr_o):
             hl = h.strip().lower()
-            if hl and hl in low:
-                cmap[j] = low.index(hl)
-        # 모을 곳의 줄 — 키 → 줄 번호
-        rows_t, last = {}, hrow
-        for r, row in enumerate(ws.iter_rows(min_row=hrow + 1, max_row=ws.max_row, values_only=True), hrow + 1):
-            if any(_cellstr(v).strip() for v in row):
-                last = r
-            if _is_sep(row):
-                continue
-            k = _key(row, kcols)
-            if k and k not in rows_t:
-                rows_t[k] = r
-        n_t = len(rows_t)
-        keys_o, new_rows, new_by_key, filled, nokey = set(), [], {}, 0, 0
-        bm = low.index('bookmark_count') if tw and 'bookmark_count' in low else -1
-        for row in _wso.iter_rows(min_row=hrow_o + 1, values_only=True):
-            if _is_sep(row):
-                continue
-            k = _key(row, kcols_o)
-            if not k:
+            if hl and hl in low_x:
+                cmap_x[j] = low_x.index(hl)
+        tcols = sorted(set(cmap_x.values()))
+        bm = low_x.index('bookmark_count') if tw and 'bookmark_count' in low_x else -1
+        ccol = low_x.index('created_at') if tw else -1
+        addc = [p for p, _h in add]
+        # ── 모을 곳을 한 번 훑는다 — 키 → 첫 줄 번호 · 그 줄의 채울 수 있는 칸(비트) · 마지막 자료 줄 · 차례 · 붙일 자리가 비었나
+        rows_t, blanks, zeros = {}, {}, set()
+        last, busy, ordered, prev, maxcol, nrows = hrow, False, True, None, 0, 0
+        try:
+            for r, row in _rows_ro(ws):
+                if r % ROW_TICK == 0:
+                    _check('장부 읽는 중 — %s %d줄' % (name, r))
+                nrows = r
+                if len(row) > maxcol:
+                    maxcol = len(row)
+                if addc and not busy and any(c < len(row) and _cellstr(row[c]).strip() for c in addc):
+                    busy = True
+                if r <= hrow:
+                    continue
                 if any(_cellstr(v).strip() for v in row):
-                    nokey += 1    # ★ ID 가 빈 줄 — 붙일 자리를 모른다(수집기도 ID 로만 줄을 안다). 버리지 않고 알린다
-                continue
-            keys_o.add(k)
-            if k in new_by_key:
-                # 받은 곳 안에서 같은 ID 가 두 번 — 앞 줄의 빈칸만 채운다
-                vals = new_by_key[k]
-                for j, c in cmap.items():
-                    ov = _cellstr(row[j]) if j < len(row) else ''
-                    if ov.strip() and not str(vals.get(c, '')).strip():
-                        vals[c] = ov
-                continue
-            if k in rows_t:
-                # ★ 같은 ID — 모을 곳의 줄이 이긴다. 빈칸만 채운다(트위터 수집기와 같은 규칙: bookmark_count 의 '0' 도 빈칸)
-                r = rows_t[k]
-                for j, c in cmap.items():
-                    ov = _cellstr(row[j]) if j < len(row) else ''
-                    if not ov.strip():
+                    last = r
+                if _is_sep(row):
+                    continue
+                if tw and ordered:
+                    s = _cellstr(row[ccol]) if ccol < len(row) else ''
+                    if prev is not None and s > prev:
+                        ordered = False
+                    prev = s
+                k = _key(row, kcols)
+                if k and k not in rows_t:
+                    rows_t[k] = r
+                    m = 0
+                    for c in tcols:
+                        b = _blank_at(row, c, bm)
+                        if b:
+                            m |= 1 << c
+                            if b == 2:
+                                zeros.add(r)
+                    if m:
+                        blanks[r] = m
+        except InterruptedError:
+            raise
+        except Exception as ex:
+            raise MergeRefused('모을 곳의 장부를 끝까지 읽지 못했습니다 (%s)' % type(ex).__name__)
+        if add and busy:
+            # 붙일 자리가 비어 있어야 한다(머리 없는 칸에 값이 있으면 그 값과 섞인다)
+            dropped = [h for _p, h in add if h.lower() in {x.strip().lower() for x in hdr_o}] + dropped
+            add, why = [], '모을 곳 장부의 머리 없는 칸에 값이 있어 칸을 붙이지 못했습니다'
+        if dropped:
+            uncovered.append('%s — %s' % (why or '칸을 붙이지 못했습니다', ', '.join(dropped[:8])))
+        low = low + [h.lower() for _p, h in add]
+        cmap = {j: c for j, c in cmap_x.items() if c < len(low)}
+        n_t = len(rows_t)
+        # ── 받은 곳을 훑는다 — 새 줄 · 같은 ID 줄의 채울 칸
+        new_rows, new_by_key, fills, filled, nokey = [], {}, {}, 0, 0
+        try:
+            for i, row in enumerate(wso.iter_rows(min_row=hrow_o + 1, values_only=True), 1):
+                if i % ROW_TICK == 0:
+                    _check('받은 곳 장부 읽는 중 — %s %d줄' % (name, i))
+                if _is_sep(row):
+                    continue
+                k = _key(row, kcols_o)
+                if not k:
+                    if any(_cellstr(v).strip() for v in row):
+                        nokey += 1    # ★ ID 가 빈 줄 — 붙일 자리를 모른다(수집기도 ID 로만 줄을 안다). 버리지 않고 알린다
+                    continue
+                if k in new_by_key:
+                    # 받은 곳 안에서 같은 ID 가 두 번 — 앞 줄의 빈칸만 채운다
+                    vals = new_by_key[k]
+                    for j, c in cmap.items():
+                        ov = _cellstr(row[j]) if j < len(row) else ''
+                        if ov.strip() and not str(vals.get(c, '')).strip():
+                            vals[c] = ov
+                    continue
+                if k in rows_t:
+                    # ★ 같은 ID — 모을 곳의 줄이 이긴다. 빈칸만 채운다(트위터 수집기와 같은 규칙: bookmark_count 의 '0' 도 빈칸)
+                    r = rows_t[k]
+                    m = blanks.get(r, 0)
+                    if not m:
                         continue
-                    cell = ws.cell(row=r, column=c + 1)
-                    tv = _cellstr(cell.value).strip()
-                    if not tv or (c == bm and tv == '0'):
-                        if tv != ov:
-                            cell.value = ov
-                            cell.data_type = 's'
-                            filled += 1
-                continue
-            vals = {}
-            for j, c in cmap.items():
-                ov = _cellstr(row[j]) if j < len(row) else ''
-                if ov != '':
-                    vals[c] = ov
-            new_rows.append(vals)
-            new_by_key[k] = vals
+                    f = fills.get(r)
+                    for j, c in cmap.items():
+                        if not (m >> c) & 1:
+                            continue
+                        ov = _cellstr(row[j]) if j < len(row) else ''
+                        if not ov.strip():
+                            continue
+                        cur = f[c] if f and c in f else ('0' if c == bm and r in zeros else '')
+                        tv = _cellstr(cur).strip()
+                        if not tv or (c == bm and tv == '0'):
+                            if tv != ov:
+                                if f is None:
+                                    f = fills[r] = {}
+                                f[c] = ov
+                                filled += 1
+                    continue
+                vals = {}
+                for j, c in cmap.items():
+                    ov = _cellstr(row[j]) if j < len(row) else ''
+                    if ov != '':
+                        vals[c] = ov
+                new_rows.append(vals)
+                new_by_key[k] = vals
+        except InterruptedError:
+            raise
+        except Exception as ex:
+            # ★ 읽기 전용 통합문서는 줄을 읽을 때에야 시트를 푼다 — 뒷부분이 깨진 장부(나쁜 압축 · CRC · 잘못된 XML · 잘린 사본)는
+            #   여기서 ParseError · zlib.error · BadZipFile 을 낸다(OSError 가 아니다). 판 전체가 죽지 않게 '합치지 못함' 으로 —
+            #   부른 쪽이 받은 곳 장부를 그대로 두고 옆에 '(from X)' 로 둔다(검토 2026-12-11)
+            raise MergeRefused('받은 곳의 장부를 끝까지 읽지 못했습니다 (%s)' % type(ex).__name__)
         if nokey:
             uncovered.append('ID 가 빈 줄 %d개' % nokey)
-    except MergeRefused:
-        raise
-    except Exception as ex:
-        # ★ 읽기 전용 통합문서는 줄을 읽을 때에야 시트를 푼다 — 뒷부분이 깨진 장부(나쁜 압축 · CRC · 잘못된 XML · 잘린 사본)는
-        #   여기서 ParseError · zlib.error · BadZipFile 을 낸다(OSError 가 아니다). 판 전체가 죽지 않게 '합치지 못함' 으로 —
-        #   부른 쪽이 받은 곳 장부를 그대로 두고 옆에 '(from X)' 로 둔다(검토 2026-12-11)
-        raise MergeRefused('받은 곳의 장부를 끝까지 읽지 못했습니다 (%s)' % type(ex).__name__)
+        single = len(wt.worksheets) == 1 and not len(getattr(wt, 'defined_names', {}) or {})
+        sheet = ws.title
+        spath = getattr(ws, '_worksheet_path', '')
     finally:
-        wo.close()
-    if new_rows:
-        if tw:
-            _write_sorted(ws, hrow, last, ncol, low.index('created_at'), new_rows)
+        wt.close()
+        if wo is not None:
+            wo.close()
+    keys = set(rows_t)
+    keys.update(new_by_key)
+    want = {'header': low, 'keys': keys, 'rows': max(n_t, len(keys)), 'sheet': sheet, 'hrow': hrow, 'kcols': kcols, 'name': name}
+    job = None
+    if new_rows or filled or add:
+        job = _Rebuild(dst=dst, sheet=sheet, spath=spath, single=single, hrow=hrow, last=last, nrows=nrows, ncol=max(len(low), maxcol),
+                       nlow0=nlow0, add=add, fills=fills, new_rows=new_rows, tw=tw, ccol=ccol, ordered=ordered)
+    return job, len(new_rows), filled, [h for _p, h in add], dropped, uncovered, want
+
+
+def _apply_full(op, job):
+    """예전 길 — 모을 곳을 꾸밈까지 통째로(일반 판) 읽어 머리 칸 · 빈칸 · 새 줄을 넣은 통합문서(저장 전)."""
+    from copy import copy
+    wb = op.load_workbook(job.dst)    # ★ 꾸밈 · 칸 너비 · 시트 차례를 그대로 두려고 읽기 전용이 아닌 판으로
+    ws = wb[job.sheet]
+    if job.add:
+        last_h = ws.cell(row=job.hrow, column=max(1, job.nlow0))
+        for p, nm in job.add:
+            cell = ws.cell(row=job.hrow, column=p + 1)
+            cell.value = nm
+            cell.data_type = 's'
+            if last_h.has_style:
+                cell._style = copy(last_h._style)
+    for r, f in job.fills.items():
+        for c, v in f.items():
+            cell = ws.cell(row=r, column=c + 1)
+            cell.value = v
+            cell.data_type = 's'
+    if job.new_rows:
+        ncol = max(job.ncol, ws.max_column or 0)
+        if job.tw:
+            _write_sorted(ws, job.hrow, job.last, ncol, job.ccol, job.new_rows)
         else:
-            for i, vals in enumerate(new_rows, last + 1):
+            for i, vals in enumerate(job.new_rows, job.last + 1):
                 for c, v in vals.items():
                     cell = ws.cell(row=i, column=c + 1)
                     cell.value = v
                     cell.data_type = 's'   # ★ '=…' 글이 수식이 되지 않게
-    keys = set(rows_t) | set(new_by_key)
-    want = {'header': low, 'keys': keys, 'rows': max(n_t, len(keys)), 'sheet': ws.title,
-            'hrow': hrow, 'kcols': kcols}
-    return wb, len(new_rows), filled, [h for _p, h in add], dropped, uncovered, want
+    return wb
 
 
-def coverage(src: str, merged: str, want: dict) -> list:
+_SHEET_TAGS = {'sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData', 'hyperlinks', 'pageMargins',
+               'pageSetup', 'printOptions', 'headerFooter'}
+_MAIN_NS = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+_REL_NS = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+_PKG_REL_NS = '{http://schemas.openxmlformats.org/package/2006/relationships}'
+
+
+def _sheet_meta(path: str, spath: str):
+    """흘려 다시 쓰기에 필요한 시트의 나머지 — {'cols': [...], 'freeze': 'A2' | None, 'links': {줄: [(칸, target, location, display, tooltip)]}}.
+    줄 자료(sheetData)는 바이트로 건너뛰고 앞뒤만 읽는다. 흘려 쓰기가 지키지 못하는 것(합친 칸 · 조건부 서식 · 자료 검사 · 표 · 그림 ·
+    이름 붙은 네임스페이스 접두 · 범위 링크 …)이 있으면 None — 부른 쪽이 예전 길(통째로)로 간다."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    if not spath:
+        return None
+    try:
+        zf = zipfile.ZipFile(path)
+    except Exception:   # noqa: BLE001
+        return None
+    try:
+        rels_path = '%s/_rels/%s.rels' % tuple(spath.rsplit('/', 1))
+        rels = {}
+        if rels_path in zf.namelist():
+            for _ev, el in ET.iterparse(zf.open(rels_path)):
+                if el.tag == _PKG_REL_NS + 'Relationship':
+                    if not el.get('Type', '').endswith('/hyperlink'):
+                        return None   # 그림 · 주석 · 표 같은 딸린 것 — 흘려 쓰기가 옮기지 못한다
+                    rels[el.get('Id')] = el.get('Target')
+                el.clear()
+        pp = ET.XMLPullParser(events=('start', 'end'))
+        out = {'cols': [], 'freeze': None, 'links': {}}
+        depth = [0]
+        hl_box = [None]
+
+        def take(ok_tail: bool) -> bool:
+            for ev, el in pp.read_events():
+                if ev == 'start':
+                    depth[0] += 1
+                    if depth[0] == 2:
+                        tag = el.tag
+                        if not tag.startswith(_MAIN_NS) or tag[len(_MAIN_NS):] not in _SHEET_TAGS:
+                            return False
+                        if tag == _MAIN_NS + 'hyperlinks':
+                            hl_box[0] = el
+                    continue
+                depth[0] -= 1
+                tag = el.tag[len(_MAIN_NS):] if el.tag.startswith(_MAIN_NS) else el.tag
+                if tag == 'col':
+                    out['cols'].append(dict(el.attrib))
+                elif tag == 'pane':
+                    if el.get('state') in ('frozen', 'frozenSplit') and el.get('topLeftCell'):
+                        out['freeze'] = el.get('topLeftCell')
+                elif tag == 'hyperlink':
+                    ref = el.get('ref', '')
+                    if ':' in ref:
+                        return False
+                    m = re.match(r'^([A-Z]{1,3})(\d+)$', ref)
+                    if not m:
+                        return False
+                    from openpyxl.utils import column_index_from_string
+                    rid = el.get(_REL_NS + 'id')
+                    target = rels.get(rid) if rid else None
+                    if rid and target is None:
+                        return False
+                    out['links'].setdefault(int(m.group(2)), []).append(
+                        (column_index_from_string(m.group(1)) - 1, target, el.get('location'), el.get('display'), el.get('tooltip')))
+                    if hl_box[0] is not None:
+                        hl_box[0].clear()   # 다 읽은 링크 요소를 버린다(15만 줄이면 수십만 개)
+                elif tag == 'sheetPr':
+                    if any(ch.tag not in (_MAIN_NS + 'outlinePr', _MAIN_NS + 'pageSetUpPr') for ch in el):
+                        return False
+            return True
+
+        with zf.open(spath) as f:
+            buf, head_done, tail, n = b'', False, False, 0
+            while True:
+                chunk = f.read(1 << 20)
+                n += 1
+                if n % 8 == 0:
+                    _check()
+                if not chunk:
+                    break
+                buf += chunk
+                if not head_done:
+                    i = buf.find(b'<sheetData')
+                    if i < 0:
+                        if b'sheetData' in buf:   # 접두가 붙은 이름(x:sheetData) — 모르는 꼴
+                            return None
+                        continue
+                    j = buf.find(b'>', i)
+                    if j < 0:
+                        continue
+                    pp.feed(buf[:i])
+                    if not take(False):
+                        return None
+                    head_done = True
+                    if buf[j - 1:j] == b'/':   # <sheetData/>
+                        tail, buf = True, buf[j + 1:]
+                    else:
+                        buf = buf[j + 1:]
+                if head_done and not tail:
+                    k = buf.find(b'</sheetData>')
+                    if k < 0:
+                        buf = buf[-16:]
+                        continue
+                    tail, buf = True, buf[k + len(b'</sheetData>'):]
+                if tail:
+                    pp.feed(buf)
+                    buf = b''
+                    if not take(True):
+                        return None
+            if not head_done or not tail:
+                return None
+            pp.close()
+            if not take(True):
+                return None
+        return out
+    except InterruptedError:
+        raise
+    except Exception:   # noqa: BLE001 — 모르는 꼴은 예전 길로
+        return None
+    finally:
+        zf.close()
+
+
+_XL_ERRORS = ('#NULL!', '#DIV/0!', '#VALUE!', '#REF!', '#NAME?', '#NUM!', '#N/A')
+
+
+def _stream_rebuild(op, job, meta: dict, path: str) -> None:
+    """모을 곳 장부를 쓰기 전용 통합문서로 path 에 다시 쓴다 — 머리 위 줄 · 머리(붙인 칸은 머리 끝 칸의 꾸밈으로) · 자료 줄(값 · 갈래 ·
+    꾸밈 · 링크 그대로, 채운 빈칸은 글로) · 새 줄(꾸밈 없이 글로). 트위터는 created_at 내림차순(같은 값이면 있던 줄 먼저 — 예전
+    _write_sorted 와 같은 차례)이고 구분 줄은 끝에, 나머지는 있던 줄 뒤에 새 줄. 칸 너비 · 틀 고정도 옮긴다."""
+    from copy import copy
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.utils import get_column_letter
+    from openpyxl.worksheet.dimensions import ColumnDimension
+    from openpyxl.worksheet.hyperlink import Hyperlink
+    name = os.path.basename(job.dst)
+    nwb = op.Workbook(write_only=True)
+    nws = nwb.create_sheet(job.sheet)
+    for a in meta['cols']:
+        try:
+            mn, mx = int(a.get('min', 0)), int(a.get('max', 0))
+        except ValueError:
+            continue
+        if mn < 1 or mx < mn:
+            continue
+        kw = {'min': mn, 'max': mx}
+        if a.get('width') is not None:
+            kw['width'] = float(a['width'])
+        for b in ('hidden', 'customWidth', 'bestFit'):
+            if a.get(b) in ('1', 'true'):
+                kw[b] = True
+        nws.column_dimensions[get_column_letter(mn)] = ColumnDimension(nws, **kw)
+    if meta['freeze']:
+        nws.freeze_panes = meta['freeze']
+    # ★ 시트 XML 을 모으는 임시 파일을 모을 곳 디스크의 숨은 이름으로(openpyxl 은 시스템 임시 폴더 — 15만 줄이면 수백 MB 를 내장
+    #   디스크에 썼고, 멈추거나 죽으면 거기 남았다). 칸 너비 · 틀 고정을 단 뒤에 만든다(머리 부분을 이때 쓴다)
+    from openpyxl.worksheet import _writer as wmod
+    rows_tmp = path + ROWS_TMP
+    _unlink_quiet(rows_tmp)
+    nws._writer = wmod.WorksheetWriter(nws, out=rows_tmp)
+    wmod.ALL_TEMP_FILES.append(rows_tmp)   # 저장이 끝나면 openpyxl 이 이 목록에서 빼며 지운다(cleanup)
+    nws._writer.write_top()
+    links = meta['links']
+    styles = {}
+
+    def style_of(rc):
+        sid = getattr(rc, '_style_id', 0)
+        if not sid:
+            return None
+        st = styles.get(sid)
+        if st is None:
+            tmpl = WriteOnlyCell(nws)
+            tmpl.font, tmpl.fill, tmpl.border = copy(rc.font), copy(rc.fill), copy(rc.border)
+            tmpl.alignment, tmpl.protection = copy(rc.alignment), copy(rc.protection)
+            tmpl.number_format = rc.number_format
+            st = styles[sid] = copy(tmpl._style)
+        return st
+
+    def link(cell, hl) -> None:
+        # ★ cell.hyperlink = … 은 칸 자리(coordinate)를 바로 읽는다 — 쓰기 전용 칸은 줄에 붙일 때에야 자리가 정해진다(그때 ref 를 단다)
+        cell._hyperlink = Hyperlink(ref='', target=hl[1], location=hl[2], display=hl[3], tooltip=hl[4])
+        if cell.value is None:
+            cell.value = hl[1] or hl[2]   # 통째로 연 판과 같게 — 빈 칸에 링크를 달면 주소를 값으로
+
+    def as_text(v) -> bool:
+        return isinstance(v, str) and (v.startswith('=') or v in _XL_ERRORS)
+
+    def out_row(r, cells, fill=None, extra=None):
+        """읽은 줄(ReadOnlyCell 들) → 쓸 줄. r: 원래 줄 번호(링크 · 채울 칸), fill: {칸: 글}, extra: [(칸, 글, 꾸밈)] (붙일 머리 칸)."""
+        lk = links.get(r)
+        lk = {x[0]: x for x in lk} if lk else None
+        n = len(cells)
+        if fill:
+            n = max(n, max(fill) + 1)
+        if extra:
+            n = max(n, max(c for c, _v, _s in extra) + 1)
+        if lk:
+            n = max(n, max(lk) + 1)
+        row = [None] * n
+        for c, rc in enumerate(cells):
+            v = rc.value
+            dt = getattr(rc, 'data_type', 'n')
+            st = style_of(rc)
+            if fill and c in fill:
+                v, dt = fill[c], 's'
+            hl = lk.get(c) if lk else None
+            if st is None and hl is None and not (dt == 'e' or (dt == 's' and as_text(v))):
+                row[c] = v
+                continue
+            cell = WriteOnlyCell(nws, value=v)
+            if v is not None and dt in ('s', 'e'):
+                cell.data_type = dt   # ★ 값을 넣으면 '=…' 이 수식(f) · '#N/A' 가 오류(e)로 바뀐다 — 원래 갈래로
+            if st is not None:
+                cell._style = copy(st)
+            if hl is not None:
+                link(cell, hl)
+            row[c] = cell
+        for c in range(len(cells), n):
+            v = fill.get(c) if fill else None
+            hl = lk.get(c) if lk else None
+            if v is None and hl is None:
+                continue
+            cell = WriteOnlyCell(nws, value=v)
+            if v is not None:
+                cell.data_type = 's'
+            if hl is not None:
+                link(cell, hl)
+            row[c] = cell
+        for c, v, st in extra or ():
+            cell = WriteOnlyCell(nws, value=v)
+            cell.data_type = 's'
+            if st is not None:
+                cell._style = copy(st)
+            row[c] = cell
+        while row and row[-1] is None:
+            row.pop()
+        return row
+
+    def new_row(vals):
+        n = max(vals) + 1 if vals else 0
+        row = [None] * n
+        for c, v in vals.items():
+            if as_text(v):
+                cell = WriteOnlyCell(nws, value=v)
+                cell.data_type = 's'
+                row[c] = cell
+            else:
+                row[c] = v
+        return row
+
+    def sort_key(v) -> str:
+        return _cellstr(v)
+
+    try:
+        _stream_rows(op, job, nws, out_row, new_row, sort_key, style_of, name)
+        _check('장부 저장하는 중 — %s' % name)
+        nwb.save(path)
+    except BaseException:
+        try:   # 쓰던 것을 닫는다(닫지 않으면 openpyxl 이 버려진 쓰개를 정리하며 오류를 찍는다)
+            if not nws.closed:
+                nws.close()
+        except Exception:   # noqa: BLE001
+            pass
+        _unlink_quiet(rows_tmp)
+        if rows_tmp in wmod.ALL_TEMP_FILES:
+            wmod.ALL_TEMP_FILES.remove(rows_tmp)
+        raise
+
+
+def _stream_rows(op, job, nws, out_row, new_row, sort_key, style_of, name: str) -> None:
+    """_stream_rebuild 의 줄 흘리기 — 모을 곳을 읽기 전용으로 한 줄씩 읽어 nws 에 붙인다."""
+    wt = load_ro(op, job.dst)
+    try:
+        ws = wt[job.sheet]
+        seps, held = [], []
+        news = job.new_rows
+        if job.tw:
+            # 새 줄은 created_at 내림차순(같은 값이면 받은 곳의 차례) — sorted(reverse=True) 는 같은 값의 차례를 지킨다
+            news = sorted(news, key=lambda v: sort_key(v.get(job.ccol)), reverse=True)
+        ni = 0
+        written = 0
+        for r, cells in _rows_ro(ws, values_only=False):
+            if r % ROW_TICK == 0:
+                _check('장부 쓰는 중 — %s %d/%d줄' % (name, r, job.nrows))
+            if r < job.hrow:
+                nws.append(out_row(r, cells))
+                continue
+            if r == job.hrow:
+                extra = None
+                if job.add:
+                    lc = job.nlow0 - 1
+                    st = style_of(cells[lc]) if 0 <= lc < len(cells) else None
+                    extra = [(p, nm, st) for p, nm in job.add]
+                nws.append(out_row(r, cells, extra=extra))
+                continue
+            if r > job.last:
+                break   # 마지막 자료 줄 뒤의 빈 줄 — 예전처럼 새 줄 · 구분 줄이 그 자리에 온다
+            vals = [c.value for c in cells]
+            if _is_sep(vals):
+                if job.tw:
+                    seps.append(out_row(r, cells))
+                else:
+                    nws.append(out_row(r, cells))
+                continue
+            row = out_row(r, cells, fill=job.fills.get(r))
+            if not job.tw:
+                nws.append(row)
+                continue
+            key = sort_key(vals[job.ccol]) if job.ccol < len(vals) else ''
+            if not job.ordered:
+                held.append((key, row))
+                continue
+            while ni < len(news) and sort_key(news[ni].get(job.ccol)) > key:
+                nws.append(new_row(news[ni]))
+                ni += 1
+                written += 1
+            nws.append(row)
+        if held:
+            # 차례가 흐트러진 장부(손으로 고친 것) — 있던 줄만 모아 정렬한다(예전처럼 같은 값이면 있던 줄 먼저 · 새 줄은 그 뒤)
+            _check('장부 정렬하는 중 — %s' % name)
+            merged = [(k, 0, i, row) for i, (k, row) in enumerate(held)]
+            merged += [(sort_key(v.get(job.ccol)), 1, i, v) for i, v in enumerate(news)]
+            merged.sort(key=lambda x: (x[1], x[2]))
+            merged.sort(key=lambda x: x[0], reverse=True)
+            for _k, isnew, _i, x in merged:
+                nws.append(new_row(x) if isnew else x)
+            ni = len(news)
+            del held, merged
+        for v in news[ni:]:
+            nws.append(new_row(v))
+        for row in seps:
+            nws.append(row)
+    finally:
+        wt.close()
+
+
+def coverage(src: str, merged: str, want: dict, check: bool = False):
     """받은 곳 장부의 '값이 있는 모든 칸' 이 합친 장부에 담겼나 — 따로 다시 읽어 본다. 담기지 않은 까닭들([] 이면 모두 담김).
     · 표 시트: 머리 위 줄은 모을 곳의 머리 위 줄에 그대로 있어야 · 머리의 칸은 모을 곳 머리에 · 줄마다 같은 ID 의 줄이 있고 값이 있던
       칸마다 그 칸이 비어 있지 않아야 한다(같은 ID 면 모을 곳의 값이 이긴다 — 수집기도 같은 ID 를 같은 글로 보고 있던 줄을 둔다).
     · 다른 시트: 값이 있으면 모을 곳에 같은 이름의 시트가 있고 그 줄들을 모두 가져야 한다(시트는 옮겨 붙이지 않는다).
-    ★ 옮기기는 이것이 [] 일 때만 받은 곳 장부를 휴지통으로 보낸다."""
+    ★ 옮기기는 이것이 [] 일 때만 받은 곳 장부를 휴지통으로 보낸다.
+    ★ 합친 장부를 통째로 들지 않는다(검토 8회차) — 받은 곳 줄마다 '값이 있던 칸' 비트만 키 → 비트로 들고, 합친 장부는 한 줄씩 흘려
+      그 키의 첫 줄만 본다(예전엔 합친 장부의 모든 시트를 줄 목록으로 들었다 — 15만 줄이면 GB 단위).
+    check=True 면 같은 훑기에서 verify_xlsx 의 확인(머리 · 키 · 줄 수)도 한다 — (verify 까닭 | '', 까닭들). 합친 장부를 두 번 읽지 않게."""
+    if check:
+        state = {'keys': set(), 'n': 0, 'hdr': None}
+        gaps = _coverage(src, merged, want, state)
+        if state['hdr'] is None and want['sheet'] not in (state.get('sheets') or ()):
+            return '다시 열지 못했습니다 (시트 없음)', gaps
+        if state.get('error'):
+            return state['error'], gaps
+        if state['hdr'] != want['header']:
+            return '머리가 달라졌습니다', gaps
+        if not want['keys'] <= state['keys']:
+            return 'ID %d개가 빠졌습니다' % len(want['keys'] - state['keys']), gaps
+        if state['n'] < want['rows']:
+            return '줄이 줄었습니다(%d < %d)' % (state['n'], want['rows']), gaps
+        return '', gaps
+    return _coverage(src, merged, want, None)
+
+
+def _coverage(src: str, merged: str, want: dict, state) -> list:
     op = _openpyxl()
     gaps = []
+    name = os.path.basename(want.get('name') or src)
     try:
         wo = load_ro(op, src)
     except Exception as ex:
@@ -860,94 +1377,166 @@ def coverage(src: str, merged: str, want: dict) -> list:
         with open(merged, 'rb') as f:
             wt = load_ro(op, f)
             try:
-                tsheets = {}
-                for ws in wt.worksheets:
-                    tsheets[ws.title] = [_norm_row(r) for r in ws.iter_rows(values_only=True)]
+                hrow = want['hrow']
+                tws = wt[want['sheet']] if want['sheet'] in wt.sheetnames else None
+                tpre, thdr = set(), []
+                if state is not None:
+                    state['sheets'] = list(wt.sheetnames)
+                if tws is not None:
+                    for r, row in _rows_ro(tws):
+                        if r >= hrow:
+                            thdr = [h.lower() for h in _norm_row(row)]
+                            if state is not None:
+                                hv = [_cellstr(v).strip().lower() for v in row]
+                                while hv and not hv[-1]:
+                                    hv.pop()
+                                state['hdr'] = hv
+                            break
+                        tpre.add(_norm_row(row))
+                to = find_table(wo)
+                if not to:
+                    _verify_pass(tws, want, state)
+                    return ['받은 곳 장부에서 ID 칸을 찾지 못했습니다']
+                so, hrow_o, hdr_o, kcols_o, _spec = to
+                dup = _dup_names(hdr_o) or _dup_names(thdr)
+                if dup:   # 같은 이름의 칸 — 아래의 '그 이름의 첫 칸' 보기로는 덮인 값을 찾지 못한다
+                    _verify_pass(tws, want, state)
+                    return [DUP_HDR % ', '.join(dup[:4])]
+                tcol = {}
+                for j, h in enumerate(hdr_o):
+                    hl = h.strip().lower()
+                    if hl and hl in thdr:
+                        tcol[j] = thdr.index(hl)
+                need = {}   # 키 → 값이 있던 칸(받은 곳 칸 번호) 비트 — 같은 키의 줄이 여럿이면 줄마다(목록)
+                miss_rows = miss_cells = nokey = 0
+                miss_cols = set()
+                for i, row in enumerate(so.iter_rows(values_only=True), 1):
+                    if i % ROW_TICK == 0:
+                        _check('담겼나 보는 중 — %s %d줄' % (name, i))
+                    nr = _norm_row(row)
+                    if not nr:
+                        continue
+                    if i < hrow_o:
+                        if nr not in tpre:
+                            miss_rows += 1
+                        continue
+                    if i == hrow_o:
+                        for h in nr:
+                            if h and h.lower() not in thdr:
+                                miss_cols.add(h)
+                        continue
+                    if _is_sep(row):
+                        continue
+                    k = _key(row, kcols_o)
+                    if not k:
+                        nokey += 1
+                        continue
+                    m = 0
+                    for j, v in enumerate(nr):
+                        if not v:
+                            continue
+                        h = hdr_o[j].strip().lower() if j < len(hdr_o) else ''
+                        if not h:
+                            miss_cells += 1
+                            continue
+                        if j not in tcol:
+                            miss_cols.add(hdr_o[j].strip())
+                            continue
+                        m |= 1 << j
+                    old = need.get(k)
+                    if old is None:
+                        need[k] = m
+                    elif isinstance(old, list):
+                        old.append(m)
+                    else:
+                        need[k] = [old, m]
+                kc = want['kcols']
+                seen = set()
+                vkeys = state['keys'] if state is not None else None
+                if tws is not None and (need or state is not None):
+                    for r, row in _rows_ro(tws):
+                        if r % ROW_TICK == 0:
+                            _check('담겼나 보는 중 — %s %d줄' % (name, r))
+                        if r <= hrow or _is_sep(row):
+                            continue
+                        k = _key(row, kc)
+                        if vkeys is not None and k and k not in vkeys:
+                            vkeys.add(k)
+                            state['n'] += 1
+                        if not k or k in seen or k not in need:
+                            continue
+                        seen.add(k)
+                        tr = _norm_row(row)
+                        ms = need[k]
+                        for m in (ms if isinstance(ms, list) else (ms,)):
+                            j = 0
+                            while m:
+                                if m & 1:
+                                    c = tcol[j]
+                                    if c >= len(tr) or not tr[c]:
+                                        miss_cells += 1
+                                m >>= 1
+                                j += 1
+                for k, ms in need.items():
+                    if k not in seen:
+                        miss_rows += len(ms) if isinstance(ms, list) else 1
+                if miss_cols:
+                    gaps.append('모을 곳 장부에 없는 칸 — %s' % ', '.join(sorted(miss_cols)[:8]))
+                if nokey:
+                    gaps.append('ID 가 빈 줄 %d개' % nokey)
+                if miss_rows:
+                    gaps.append('담기지 않은 줄 %d개' % miss_rows)
+                if miss_cells:
+                    gaps.append('담기지 않은 칸 %d개' % miss_cells)
+                for ws in wo.worksheets:
+                    if ws.title == so.title:
+                        continue
+                    rows = [r for r in (_norm_row(x) for x in ws.iter_rows(values_only=True)) if r]
+                    if not rows:
+                        continue
+                    if ws.title not in wt.sheetnames:
+                        gaps.append("다른 시트 '%s' 의 줄 %d개" % (ws.title, len(rows)))
+                        continue
+                    left = set(rows)
+                    for r, row in _rows_ro(wt[ws.title]):
+                        if r % ROW_TICK == 0:
+                            _check()
+                        left.discard(_norm_row(row))
+                        if not left:
+                            break
+                    if left:
+                        gaps.append("다른 시트 '%s' 의 줄 %d개" % (ws.title, sum(1 for r in rows if r in left)))
             finally:
                 wt.close()
-        to = find_table(wo)
-        if not to:
-            return ['받은 곳 장부에서 ID 칸을 찾지 못했습니다']
-        so, hrow_o, hdr_o, kcols_o, _spec = to
-        trows = tsheets.get(want['sheet'], [])
-        hrow = want['hrow']
-        thdr = [h.lower() for h in (list(trows[hrow - 1]) if len(trows) >= hrow else [])]
-        dup = _dup_names(hdr_o) or _dup_names(thdr)
-        if dup:   # 같은 이름의 칸 — 아래의 '그 이름의 첫 칸' 보기로는 덮인 값을 찾지 못한다
-            return [DUP_HDR % ', '.join(dup[:4])]
-        tpre = set(trows[:hrow - 1])
-        tby = {}
-        kc = want['kcols']
-        for r in trows[hrow:]:
-            if _is_sep(r):
-                continue
-            k = _key(r, kc)
-            if k and k not in tby:
-                tby[k] = r
-        miss_rows = miss_cells = nokey = 0
-        miss_cols = set()
-        for i, row in enumerate(so.iter_rows(values_only=True), 1):
-            nr = _norm_row(row)
-            if not nr:
-                continue
-            if i < hrow_o:
-                if nr not in tpre:
-                    miss_rows += 1
-                continue
-            if i == hrow_o:
-                for h in nr:
-                    if h and h.lower() not in thdr:
-                        miss_cols.add(h)
-                continue
-            if _is_sep(row):
-                continue
-            k = _key(row, kcols_o)
-            if not k:
-                nokey += 1
-                continue
-            tr = tby.get(k)
-            if tr is None:
-                miss_rows += 1
-                continue
-            for j, v in enumerate(nr):
-                if not v:
-                    continue
-                h = hdr_o[j].strip().lower() if j < len(hdr_o) else ''
-                if not h:
-                    miss_cells += 1
-                    continue
-                if h not in thdr:
-                    miss_cols.add(hdr_o[j].strip())
-                    continue
-                c = thdr.index(h)
-                if c >= len(tr) or not tr[c]:
-                    miss_cells += 1
-        if miss_cols:
-            gaps.append('모을 곳 장부에 없는 칸 — %s' % ', '.join(sorted(miss_cols)[:8]))
-        if nokey:
-            gaps.append('ID 가 빈 줄 %d개' % nokey)
-        if miss_rows:
-            gaps.append('담기지 않은 줄 %d개' % miss_rows)
-        if miss_cells:
-            gaps.append('담기지 않은 칸 %d개' % miss_cells)
-        for ws in wo.worksheets:
-            if ws.title == so.title:
-                continue
-            rows = [r for r in (_norm_row(x) for x in ws.iter_rows(values_only=True)) if r]
-            if not rows:
-                continue
-            have = set(tsheets.get(ws.title, []))
-            if ws.title not in tsheets or any(r not in have for r in rows):
-                gaps.append("다른 시트 '%s' 의 줄 %d개" % (ws.title, sum(1 for r in rows if r not in have)))
+    except InterruptedError:
+        raise
     except Exception as ex:
+        if state is not None:
+            state['error'] = '다시 열지 못했습니다 (%s)' % type(ex).__name__
         return ['담겼는지 확인하지 못했습니다 (%s)' % type(ex).__name__]
     finally:
         wo.close()
     return gaps
 
 
+def _verify_pass(tws, want: dict, state) -> None:
+    """coverage(check=True) 가 일찍 끝날 때 — verify 의 키 · 줄 수만 따로 센다."""
+    if state is None or tws is None:
+        return
+    for r, row in _rows_ro(tws):
+        if r % ROW_TICK == 0:
+            _check()
+        if r <= want['hrow'] or _is_sep(row):
+            continue
+        k = _key(row, want['kcols'])
+        if k and k not in state['keys']:
+            state['keys'].add(k)
+            state['n'] += 1
+
+
 def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list) -> None:
-    """트위터 장부 — 수집기(saveExcelStreaming)처럼 created_at 내림차순으로 줄을 다시 놓는다. 칸의 값 · 꾸밈 · 링크를 함께 옮긴다."""
+    """트위터 장부(예전 길 — 통째로 연 통합문서) — 수집기(saveExcelStreaming)처럼 created_at 내림차순으로 줄을 다시 놓는다.
+    칸의 값 · 꾸밈 · 링크를 함께 옮긴다."""
     from copy import copy
     data, seps = [], []
     for r in range(hrow + 1, last + 1):
@@ -973,8 +1562,9 @@ def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list
 
 
 def verify_xlsx(path: str, want: dict) -> str:
-    """저장한 것을 다시 열어 본다 — 머리가 같고 · 키가 모두 있고 · 줄이 줄지 않았나. '' 이면 맞다."""
+    """저장한 것을 다시 열어 본다 — 머리가 같고 · 키가 모두 있고 · 줄이 줄지 않았나. '' 이면 맞다(한 줄씩 흘려 읽는다)."""
     op = _openpyxl()
+    name = os.path.basename(want.get('name') or path)
     try:
         with open(path, 'rb') as f:
             wb = load_ro(op, f)
@@ -983,6 +1573,8 @@ def verify_xlsx(path: str, want: dict) -> str:
                 rows = ws.iter_rows(min_row=1, values_only=True)
                 keys, n = set(), 0
                 for r, row in enumerate(rows, 1):
+                    if r % ROW_TICK == 0:
+                        _check('저장한 장부 확인하는 중 — %s %d줄' % (name, r))
                     if r < want['hrow']:
                         continue
                     if r == want['hrow']:
@@ -1000,6 +1592,8 @@ def verify_xlsx(path: str, want: dict) -> str:
                         n += 1
             finally:
                 wb.close()
+    except InterruptedError:
+        raise
     except Exception as ex:
         return '다시 열지 못했습니다 (%s)' % type(ex).__name__
     if not want['keys'] <= keys:
@@ -2025,7 +2619,24 @@ class Runner:
             else:
                 self.keep_src(src, '합친 숨은 장부에 받은 곳의 항목이 모두 들지 않았습니다')
 
+    def note(self, text: str) -> None:
+        """큰 장부를 읽고 쓰는 동안의 진행 — 0.5초에 한 번(파일 수 · 바이트는 그대로, 무엇을 하는지만 덧붙인다)."""
+        now = time.time()
+        if now - self.last_emit >= 0.5:
+            self.last_emit = now
+            emit('progress', phase='run', files_done=self.files_done, files_total=self.files_total,
+                 bytes_done=self.bytes_done, bytes_total=self.bytes_total, note=text)
+
     def merge(self, op: dict) -> None:
+        # ★ 큰 장부는 읽고 쓰는 데 오래 걸린다 — 줄 몇천 개마다 멈춤을 보고 진행을 알린다(검토 8회차). 멈추면 InterruptedError —
+        #   만든 임시 파일과 일지의 이 일을 치우고(모을 곳 장부 · 받은 곳 장부는 그대로) 판이 멈춘다. 이어 하기가 다시 합친다
+        _TICK[0] = self.note
+        try:
+            self._merge(op)
+        finally:
+            _TICK[0] = None
+
+    def _merge(self, op: dict) -> None:
         src, dst = op['src'], op['dst']
         if not os.path.lexists(dst):
             self.place(op, op['base'])
@@ -2044,22 +2655,26 @@ class Runner:
                 return
         except OSError:
             pass
+        _check('장부 여는 중 — %s' % os.path.basename(dst))
         try:
-            wb, added, filled, cols, dropped, uncovered, want = merge_rows(src, dst)
+            job, added, filled, cols, dropped, uncovered, want = merge_rows(src, dst)
         except MergeRefused as ex:
             self.keep_aside(op, str(ex))
             return
-        checked = dst
         part = ''
-        if added or filled or cols:
+        seq = 0
+        if job is not None:
+            _check()
             before = sha256_of(dst)
             backup = self.backup(dst, 'xlsx_backup', before)
             part = self.tmp_for(dst, '.xlsx')
             seq = self.j.start('merge', src=src, dst=dst, backup=backup, before=before, tmp=part, shash=h, park=bool(added))
             try:
-                wb.save(part)
+                job.save(part)
                 _fsync(part)
-                bad = verify_xlsx(part, want)
+                # ★ 저장한 것을 다시 열어 본다(머리 · 키 · 줄 수) — 받은 곳의 '값이 있는 모든 칸' 이 담겼나와 한 번에 읽는다
+                _check('저장한 장부 확인하는 중 — %s' % os.path.basename(dst))
+                bad, gaps = coverage(src, part, want, check=True)
             except BaseException:
                 _unlink_quiet(part)
                 self.j.void(seq)
@@ -2069,9 +2684,10 @@ class Runner:
                 self.j.void(seq, why=bad)
                 self.keep_aside(op, '합친 장부를 확인하지 못했습니다 — ' + bad)
                 return
-            checked = part
-        # ★ 받은 곳의 '값이 있는 모든 칸' 이 담겼나 — 합친 것을 따로 다시 읽어 본다(옮기기의 휴지통은 이것이 다 맞을 때만)
-        gaps = coverage(src, checked, want) if _openpyxl() else ['다시 읽지 못했습니다']
+        else:
+            # ★ 받은 곳의 '값이 있는 모든 칸' 이 담겼나 — 모을 곳 장부를 따로 다시 읽어 본다(옮기기의 휴지통은 이것이 다 맞을 때만)
+            _check('담겼나 보는 중 — %s' % os.path.basename(dst))
+            gaps = coverage(src, dst, want)
         for g in uncovered:
             if g not in gaps:
                 gaps.insert(0, g)
@@ -2424,9 +3040,10 @@ def _reconcile(t: str, j, ents: dict, hc, for_undo: bool = False) -> tuple:
         op, src, dst, h = e.get('op'), e.get('src', ''), e.get('dst', ''), e.get('hash', '')
         try:
             tmp = e.get('tmp') or ''
-            if tmp and os.path.basename(tmp).startswith('.cons-') and contains(t, os.path.dirname(tmp)) \
-                    and os.path.isfile(tmp) and not os.path.islink(tmp):   # 우리 임시 파일만(모을 곳 안 · 보통 파일)
-                _unlink_quiet(tmp)
+            for x in ((tmp, tmp + ROWS_TMP) if tmp else ()):   # ★ 장부를 흘려 쓰던 줄 임시 파일(.rows)도 — 검토 8회차
+                if os.path.basename(x).startswith('.cons-') and contains(t, os.path.dirname(x)) \
+                        and os.path.isfile(x) and not os.path.islink(x):   # 우리 임시 파일만(모을 곳 안 · 보통 파일)
+                    _unlink_quiet(x)
             if op in ('copy', 'move'):
                 rec = e.get('trash') or ''   # 휴지통으로 보내기 전에 적어 둔 자리(보낸 뒤 끊겼을 수 있다)
                 rec_ok = op == 'move' and rec and not os.path.lexists(src) and os.path.isfile(rec) \

@@ -2552,4 +2552,62 @@ QStringList pathIdentityChain(const QString &path)
     return out;
 }
 
+QList<ConsRootGroup> consGroupByIdentity(const QStringList &paths, const QStringList &ids)
+{
+    QList<ConsRootGroup> out;
+    QHash<QString, int> byId;
+    for (int i = 0; i < paths.size(); ++i) {
+        const QString id = i < ids.size() ? ids.at(i) : QString();
+        if (!id.isEmpty()) {
+            const auto it = byId.constFind(id);
+            if (it != byId.constEnd()) {
+                ConsRootGroup &g = out[it.value()];
+                g.members << i;
+                if (paths.at(i) != paths.at(g.first) && !g.aliases.contains(paths.at(i))) g.aliases << paths.at(i);
+                continue;
+            }
+            byId.insert(id, out.size());
+        }
+        ConsRootGroup g;
+        g.first = i;
+        g.members << i;
+        out << g;
+    }
+    return out;
+}
+
+// ★ seq_cst — 배달은 '수를 올림 → 합치기를 봄', 합치기는 '알림 → 수를 봄'. 둘 다 순서가 바뀌지 않아야 서로를 지나치지 못한다
+static std::atomic<int> g_captureDeliveries{0};
+
+bool captureDeliveryBegin(const std::function<bool()> &blocked)
+{
+    g_captureDeliveries.fetch_add(1, std::memory_order_seq_cst);
+    if (blocked && blocked()) {
+        g_captureDeliveries.fetch_sub(1, std::memory_order_seq_cst);
+        return false;
+    }
+    return true;
+}
+
+void captureDeliveryEnd()
+{
+    g_captureDeliveries.fetch_sub(1, std::memory_order_seq_cst);
+}
+
+int captureDeliveriesActive()
+{
+    return g_captureDeliveries.load(std::memory_order_seq_cst);
+}
+
+bool consClaimAgainstDeliveries(const std::function<void()> &publish, const std::function<void()> &unpublish)
+{
+    if (publish) publish();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (g_captureDeliveries.load(std::memory_order_seq_cst) > 0) {
+        if (unpublish) unpublish();
+        return false;
+    }
+    return true;
+}
+
 } // namespace Common

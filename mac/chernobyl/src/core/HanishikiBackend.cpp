@@ -8135,6 +8135,9 @@ bool HanishikiBackend::deliverStagedFile(const QString &staged, const QString &d
 //   거르고, 붙어 있는데 실패한 것은 deliverStagedFile 이 한동안 쉰다. 다른 걸음이 지금 옮기는 중이면 기다리지 않는다.
 bool HanishikiBackend::retryStagedCapture(const QString &dest)
 {
+    // 배달과 같다 — 합치기가 옮기는 중이면 하지 않고, 하는 동안은 합치기가 시작하지 않게(검토 8회차)
+    const Common::CaptureDeliveryScope delivering([this]() { return consolidateBlocksAny(); });
+    if (!delivering.ok()) return false;
     if (!m_stagedDeliverMutex.tryLock()) return false;
     const auto unlock = qScopeGuard([this]() { m_stagedDeliverMutex.unlock(); });
     const QString key = QDir::cleanPath(QFileInfo(dest).absoluteFilePath());
@@ -8166,10 +8169,14 @@ bool HanishikiBackend::retryStagedCapture(const QString &dest)
 
 int HanishikiBackend::deliverStagedCaptures(const QString &twitterRoot)
 {
-    // ★ 합치기가 twitter 폴더를 옮기는 중이면 배달하지 않는다 — 캡쳐를 계정 폴더(받은 곳일 수 있다)에 놓고 대신 카드를 바꿔 쓴다
+    // ★ 합치기가 플랫폼 폴더를 옮기는 중이면 배달하지 않는다 — 캡쳐를 계정 폴더(받은 곳일 수 있다)에 놓고 대신 카드를 바꿔 쓴다
     //   (검토 4회차: 크롤 시작 · 앱 시작의 배달은 수집의 막음을 거치지 않았다). 임시 디스크에 그대로 남아 다음 수집 · 크롤 때 배달된다
-    if (consolidateBlocks(QStringLiteral("twitter"))) {
-        log("합치기가 twitter 폴더를 옮기는 중이라 못 옮긴 캡쳐의 배달을 합치기 뒤로 미룹니다", "info", "twitter");
+    // ★ 배달하는 내내 '배달 중' 수를 올려 둔다(검토 8회차) — 예전엔 시작할 때만 보아, 이미 돌던 배달(앱 시작 · 크롤 시작의 배경
+    //   스레드) 위로 합치기가 시작해 옮기고 휴지통에 보낸 계정 폴더에 캡쳐가 다시 생겼다. 합치기는 이 수가 0 일 때만 시작한다.
+    //   ★ 옆 기록의 dest 는 트위터만이 아니다(픽시브 · 인스타 · 텀블러 · 블루스카이의 캡쳐도) — 어느 플랫폼을 옮기든 막는다
+    const Common::CaptureDeliveryScope delivering([this]() { return consolidateBlocksAny(); });
+    if (!delivering.ok()) {
+        log("합치기가 플랫폼 폴더를 옮기는 중이라 못 옮긴 캡쳐의 배달을 합치기 뒤로 미룹니다", "info", "twitter");
         return 0;
     }
     // 앱 시작(배경 스레드)과 수집 시작이 겹쳐도 같은 파일을 둘이 옮기지 않게(★ r56 검토 — 트위터의 대신 카드 쓰기도 같은 잠금을 잡는다)
@@ -23955,6 +23962,13 @@ bool HanishikiBackend::consolidateBlocks(const QString &platform) const
     return m_consolidatePlatforms.contains(consCanon(platform));
 }
 
+bool HanishikiBackend::consolidateBlocksAny() const
+{
+    if (!m_consolidateRunning.load()) return false;
+    QMutexLocker lk(&m_consolidateMutex);
+    return !m_consolidatePlatforms.isEmpty();
+}
+
 void HanishikiBackend::consolidatePlan(const QString &json)   { consolidateStart(QStringLiteral("plan"), json); }
 void HanishikiBackend::consolidateRun(const QString &json)    { consolidateStart(QStringLiteral("run"), json); }
 void HanishikiBackend::consolidateResume(const QString &json) { consolidateStart(QStringLiteral("resume"), json); }
@@ -24013,8 +24027,6 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
                 if ((it.key() == p || it.key().startsWith(p + "#")) && it.value() && !it.value()->isFinished()) on = true;
             if (!on && (p == QLatin1String("youtube") || p == QLatin1String("niconico")))
                 on = ytWorkerBusy(p) || ytBatchAlive(p);
-            // 옛 트위터 보기를 만드는 중 — 계정 폴더마다 view/ 를 쓴다(검토 4회차)
-            if (!on && p == QLatin1String("twitter") && s_twitterViewerBusy.loadAcquire()) on = true;
             if (on) busy << p;
         }
         if (!busy.isEmpty()) {
@@ -24024,10 +24036,32 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
             return;
         }
     }
-    {
+    // ★ 막을 플랫폼을 '먼저' 알리고 그 뒤에 옛 트위터 보기 · 캡쳐 배달을 본다(검토 8회차) — 그쪽은 표시를 올린 뒤 합치기를 본다.
+    //   예전엔 보고 나서 알려, 그 사이에 시작한 배달 · 보기가 둘 다 지나갔다. 둘이 돌고 있으면 알린 것을 거두고 거절한다
+    auto publish = [this, &plats]() {
         QMutexLocker lk(&m_consolidateMutex);
         m_consolidatePlatforms = plats;
         m_consolidateNoted.clear();
+    };
+    auto unpublish = [this]() {
+        QMutexLocker lk(&m_consolidateMutex);
+        m_consolidatePlatforms.clear();
+    };
+    if (plats.isEmpty()) {
+        publish();
+    } else {
+        QString why;
+        if (!Common::consClaimAgainstDeliveries(publish, unpublish))
+            why = QStringLiteral("못 옮긴 캡쳐를 저장 폴더로 옮기는 중입니다 — 끝난 뒤 다시 하십시오");
+        else if (plats.contains(QStringLiteral("twitter")) && s_twitterViewerBusy.loadAcquire()) {   // 옛 트위터 보기 — 계정 폴더마다 view/ 를 쓴다(검토 4회차)
+            unpublish();
+            why = QStringLiteral("수집이 돌고 있습니다(twitter) — 수집이 끝난 뒤 다시 하십시오");
+        }
+        if (!why.isEmpty()) {
+            m_consolidateRunning = false;
+            send(QJsonObject{{"ev", "busy"}, {"cmd", cmd}, {"why", why}});
+            return;
+        }
     }
     m_consolidateStop = false;
     auto release = [this]() {
@@ -24282,22 +24316,32 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         // ★ 같은 폴더(장치 · inode)면 한 줄로 — 대소문자를 가리지 않는 디스크의 'Save' · 'save', 링크로 닿는 같은 폴더.
         //   글자가 다르면 다른 줄(대소문자를 가리는 외장의 두 폴더). 화면에는 정체(id)와 위 폴더들의 정체(chain)를 보낸다 —
         //   화면은 이것으로 같은 곳 · 겹침을 본다(글자를 작게 맞춰 견주지 않는다 · 검토 5회차)
-        struct Probe { Item it; bool present = false; QString id; };
+        // ★ 합친 줄도 다른 이름(aliases)을 함께 보낸다(검토 8회차) — 화면은 이름마다 정체를 적는다. 예전엔 둘째 이름을 버려
+        //   화면이 그 이름의 정체를 몰랐고, 같은 폴더를 다른 이름으로 쓰던 탭 · 内閣会 감시를 '저장 경로 바꾸기' 가 건너뛰었다
+        //   (옮긴 뒤 빈 폴더에서 장부 없이 처음부터 받음). 되돌리기 · 모을 곳 빼기도 같은 비교를 쓴다
+        struct Probe { Item it; bool present = false; QString id; QStringList aliases; };
         QList<Probe> probes;
-        QHash<QString, int> byId;
-        for (const Item &it : items) {
-            if (Common::appQuitting()) return;
-            const bool present = Common::saveVolumePresent(it.path);
-            const QString id = present ? Common::pathIdentity(it.path) : QString();
-            if (!id.isEmpty() && byId.contains(id)) {
-                Item &base = probes[byId.value(id)].it;
-                for (const QString &l : it.labels) if (!base.labels.contains(l)) base.labels << l;
-                for (const QString &l : it.tabLabels) if (!base.tabLabels.contains(l)) base.tabLabels << l;
-                base.tab = base.tab || it.tab;
-                continue;
+        {
+            QStringList paths, ids;
+            QList<bool> pres;
+            for (const Item &it : items) {
+                if (Common::appQuitting()) return;
+                const bool present = Common::saveVolumePresent(it.path);
+                paths << it.path;
+                pres << present;
+                ids << (present ? Common::pathIdentity(it.path) : QString());
             }
-            if (!id.isEmpty()) byId.insert(id, probes.size());
-            probes.append(Probe{it, present, id});
+            for (const Common::ConsRootGroup &g : Common::consGroupByIdentity(paths, ids)) {
+                Probe pr{items.at(g.first), pres.at(g.first), ids.at(g.first), g.aliases};
+                for (int m : g.members) {
+                    if (m == g.first) continue;
+                    const Item &it = items.at(m);
+                    for (const QString &l : it.labels) if (!pr.it.labels.contains(l)) pr.it.labels << l;
+                    for (const QString &l : it.tabLabels) if (!pr.it.tabLabels.contains(l)) pr.it.tabLabels << l;
+                    pr.it.tab = pr.it.tab || it.tab;
+                }
+                probes.append(pr);
+            }
         }
         QSet<QString> knownIds;
         for (const Probe &pr : probes) if (!pr.id.isEmpty()) knownIds.insert(pr.id);
@@ -24309,7 +24353,8 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
             const bool exists = present && QFileInfo(it.path).isDir();
             QJsonObject o{{"path", it.path}, {"label", it.labels.join(" · ")}, {"present", present}, {"exists", exists},
                           {"free", double(present ? Common::freeSpace(it.path) : 0)}, {"id", pr.id},
-                          {"chain", exists ? QJsonArray::fromStringList(Common::pathIdentityChain(it.path)) : QJsonArray()}};
+                          {"chain", exists ? QJsonArray::fromStringList(Common::pathIdentityChain(it.path)) : QJsonArray()},
+                          {"aliases", QJsonArray::fromStringList(pr.aliases)}};
             int data = 0;   // <뿌리>/<플랫폼>/ 아래의 숨지 않은 항목 수(계정 폴더 · 유튜브 파일) — 끊긴 NAS 는 위에서 걸렀다
             QJsonArray nested;
             if (exists) {

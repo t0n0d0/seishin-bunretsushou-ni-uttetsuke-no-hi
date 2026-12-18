@@ -1857,6 +1857,235 @@ function renderOrganizeAccounts() {}
 """
 
 
+def _tw_ledger(p: Path, header: list, rows: list, links=True, freeze=True, width=True) -> Path:
+    """수집기(QXlsx) 꼴의 트위터 장부 — 머리는 굵게 · 파랑 바탕, 주소 칸은 링크(파랑 밑줄), 칸 너비 · 틀 고정. rows: [{머리: 값}]."""
+    from openpyxl.styles import Font, PatternFill
+    p.parent.mkdir(parents=True, exist_ok=True)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(header)
+    for c in ws[1]:
+        c.font = Font(bold=True, color='FFFFFF')
+        c.fill = PatternFill('solid', fgColor='0070C0')
+    for i, r in enumerate(rows, 2):
+        for j, h in enumerate(header, 1):
+            v = r.get(h)
+            if v is None:
+                continue
+            cell = ws.cell(row=i, column=j)
+            cell.value = v
+            cell.data_type = 's'
+            if links and isinstance(v, str) and v.startswith('https://'):
+                cell.hyperlink = v
+                cell.font = Font(color='0000FF', underline='single')
+    if width:
+        ws.column_dimensions['C'].width = 50
+    if freeze:
+        ws.freeze_panes = 'A2'
+    wb.save(p)
+    return p
+
+
+def _xl_cells(p: Path) -> tuple:
+    """견줄 것 — 줄마다 칸의 (값, 갈래, 굵게, 글자색, 밑줄, 바탕, 링크) · 칸 너비 · 틀 고정 · 시트 이름."""
+    wb = openpyxl.load_workbook(p)
+    ws = wb.active
+    rows = []
+    for row in ws.iter_rows():
+        out = []
+        for c in row:
+            if c.value is None and not c.has_style:
+                out.append(None)
+                continue
+            fc = c.font.color
+            out.append((c.value, c.data_type if c.value is not None else None, bool(c.font.b),
+                        (fc.rgb if isinstance(fc.rgb, str) else ('theme', fc.theme)) if fc is not None else None, c.font.u, c.fill.fgColor.rgb,
+                        c.hyperlink.target if c.hyperlink is not None else None))
+        while out and out[-1] is None:
+            out.pop()
+        rows.append(out)
+    while rows and not rows[-1]:
+        rows.pop()
+    return rows, {k: v.width for k, v in ws.column_dimensions.items() if v.width}, ws.freeze_panes, ws.title
+
+
+PERF_CHILD = r'''
+import importlib.util, os, resource, sys, time
+tools, d, kind = sys.argv[1], sys.argv[2], sys.argv[3]
+sys.path.insert(0, tools)
+spec = importlib.util.spec_from_file_location('c', os.path.join(tools, 'consolidate.py'))
+c = importlib.util.module_from_spec(spec); spec.loader.exec_module(c)
+t, s = os.path.join(d, 't.xlsx'), os.path.join(d, 's_%s.xlsx' % kind)
+t0 = time.time()
+res = c.merge_rows(s, t)
+job, added, want = res[0], res[1], res[-1]
+part = os.path.join(d, 'm_%s.xlsx' % kind)
+if added:
+    (job.save if hasattr(job, 'save') else job.save)(part)
+    if hasattr(c, '_Rebuild'):
+        bad, gaps = c.coverage(s, part, want, check=True)
+    else:
+        bad, gaps = c.verify_xlsx(part, want), c.coverage(s, part, want)
+else:
+    bad, gaps = '', c.coverage(s, t, want)
+print('RESULT', added, repr(bad), len(gaps), '%.2f' % (time.time() - t0), '%.0f' % (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1 << 20)))
+'''
+
+
+def regressions8(check, work: Path) -> None:
+    """검토 8회차 1 — 큰 트위터 장부 합치기가 모을 곳 크기만큼 메모리 · 시간을 쓰고(2만 줄 21초 · 611MB) 진행도 멈춤도 없었다.
+    · 읽기 전용으로 훑어 쓸 것이 없으면 다시 쓰지 않는다(쓸 것 None) · 쓸 것이 있으면 흘려 다시 쓴다 — 예전 길(통째로)과 칸마다 같은
+      결과(값 · 갈래 · 꾸밈 · 링크 · 칸 너비 · 틀 고정 · created_at 차례 · 붙인 칸의 머리 꾸밈)
+    · 멈춤을 줄 몇천 개마다 본다(쓰는 중에 멈추면 모을 곳 · 받은 곳 그대로 · 임시 파일 없음 · 이어 하기가 마저) · 진행(note)을 알린다
+    · 2만 줄 장부에 새 줄 2개 — 시간 · 최대 메모리가 예전의 몇 분의 1."""
+    import random
+    import subprocess
+    if not XL:
+        return
+    X = work / 'r8'
+    shutil.rmtree(X, ignore_errors=True)
+    H15, H17 = list(cons.TWEET_COLUMNS[:15]), list(cons.TWEET_COLUMNS[:17])
+
+    def tw_row(i, ca, **kw):
+        r = {'id': str(i), 'tweet_url': 'https://x.com/a/status/%d' % i, 'text': 'text %d' % i, 'author_username': 'alice',
+             'bookmark_count': '0', 'created_at': ca}
+        r.update(kw)
+        return r
+
+    base = [tw_row(100 + i, '2025-11-%02d 10:00:00' % (28 - i)) for i in range(20)]
+    base[3]['text'] = ''                 # 빈칸 — 받은 곳 값으로 채운다
+    base[5]['created_at'] = base[4]['created_at']   # 같은 때 — 있던 줄 먼저
+    src_rows = [tw_row(900, '2025-11-30 00:00:00', text='=1+1'),            # 가장 새 글 · '=' 로 시작하는 글
+                tw_row(901, base[4]['created_at'], text='#N/A', retweet_time='x'),   # 있던 줄과 같은 때 · 오류 꼴 글 · 붙일 칸
+                tw_row(902, '2025-11-15 12:00:00', source='https://src.example/a'),
+                tw_row(103, base[3]['created_at'], text='filled', bookmark_count='5'),   # 같은 ID — 빈칸 · '0' 채움
+                tw_row(904, '')]                                                     # created_at 이 빈 새 줄 — 맨 뒤
+    for tag, rows in (('차례대로', base), ('흐트러진', random.Random(8).sample(base, len(base)))):
+        d = X / tag
+        t = _tw_ledger(d / 't.xlsx', H15, rows)
+        s = _tw_ledger(d / 's.xlsx', H17, src_rows, freeze=False, width=False)
+        job, added, filled, cols, dropped, unc, want = cons.merge_rows(str(s), str(t))
+        meta = cons._sheet_meta(str(t), job.spath) if job is not None else None
+        check('8-1 [%s] 쓸 것이 있다 — 흘려 쓰는 길(앞뒤만 읽어 링크 · 너비 · 틀 고정을 안다)' % tag,
+              job is not None and meta is not None and len(meta['links']) == 20 and meta['freeze'] == 'A2' and job.ordered == (tag == '차례대로'),
+              (job and job.ordered, meta and len(meta['links'])))
+        job.save(str(d / 'new.xlsx'))
+        cons._apply_full(openpyxl, job).save(str(d / 'old.xlsx'))
+        a, b = _xl_cells(d / 'new.xlsx'), _xl_cells(d / 'old.xlsx')
+        check('8-1 [%s] 흘려 쓴 장부 = 예전 길(통째로)로 쓴 장부 — 칸마다 값 · 갈래 · 꾸밈 · 링크, 칸 너비 · 틀 고정 · 시트 이름' % tag,
+              a == b, [(i, x, y) for i, (x, y) in enumerate(zip(a[0], b[0])) if x != y][:3] or a[1:] + b[1:])
+        ids = [r[0][0] for r in a[0][1:]]
+        hdr = a[0][0]
+        check('8-1 [%s] created_at 내림차순(같은 때면 있던 줄 먼저 · 빈 때는 맨 뒤) · 붙인 칸의 머리는 머리 꾸밈 그대로' % tag,
+              ids[:1] == ['900'] and ids.index('104') < ids.index('105') < ids.index('901') and ids[-1] == '904'
+              and [h[0] for h in hdr] == H17 and hdr[15][2:6] == hdr[16][2:6] == hdr[14][2:6]
+              and hdr[14][2] is True and str(hdr[14][5]).endswith('0070C0'),
+              (ids, hdr[14:]))
+        rr = {r[0][0]: r for r in a[0][1:]}
+        check("8-1 [%s] 채운 빈칸 · '0' 은 글로 · '=…' · '#N/A' 는 글(수식 · 오류 아님) · 있던 링크는 그대로 · 새 줄은 꾸밈 없이" % tag,
+              filled == 2 and added == 4 and rr['103'][2][:2] == ('filled', 's') and rr['103'][7][:2] == ('5', 's')
+              and rr['900'][2][:2] == ('=1+1', 's') and rr['901'][2][:2] == ('#N/A', 's')
+              and rr['101'][1][6] == 'https://x.com/a/status/101' and str(rr['101'][1][3]).endswith('0000FF')
+              and rr['900'][1][6] is None, (filled, added, rr['103'][:8], rr['900'][:3], rr['101'][1]))
+        bad, gaps = cons.coverage(str(s), str(d / 'new.xlsx'), want, check=True)
+        check('8-1 [%s] 저장 뒤 확인 · 담겼나 보기(한 번에 읽음) — 다 맞음' % tag, bad == '' and gaps == [], (bad, gaps))
+    # 블루스카이(트위터가 아닌 장부) — 있던 줄 뒤에 붙인다 · 예전 길과 같다
+    d = X / 'bsky'
+    t = wb_write(d / 't.xlsx', BS_HDR, [['post', 'at://b/%d' % i, 'https://bsky.app/p/%d' % i, 't%d' % i, 'ja', '2025'] for i in range(5)])
+    s = wb_write(d / 's.xlsx', BS_HDR, [['post', 'at://b/9', '', '=2', '', ''], ['post', 'at://b/1', '', '', 'en', '']])
+    job, added, filled, *_r, want = cons.merge_rows(str(s), str(t))
+    job.save(str(d / 'new.xlsx'))
+    cons._apply_full(openpyxl, job).save(str(d / 'old.xlsx'))
+    a, b = _xl_cells(d / 'new.xlsx'), _xl_cells(d / 'old.xlsx')
+    check('8-1 블루스카이 장부 — 흘려 쓴 것 = 예전 길 · 새 줄은 끝에', a == b and [r[1][0] for r in a[0][1:]][-1] == 'at://b/9' and added == 1,
+          (a[0][-2:], b[0][-2:]))
+    # 쓸 것이 없다 — 다시 쓰지 않는다(예전엔 늘 통째로 읽은 통합문서를 돌려줬다)
+    d = X / 'none'
+    t = _tw_ledger(d / 't.xlsx', H15, base)
+    s = _tw_ledger(d / 's.xlsx', H15, [dict(base[0]), dict(base[7])])
+    res = cons.merge_rows(str(s), str(t))
+    check('8-1 받은 곳이 모을 곳에 다 있다 — 쓸 것 없음(None · 다시 쓰지 않음)', res[0] is None and res[1] == 0 and res[2] == 0, res[:3])
+
+    # ── 멈춤 — 쓰는 중에 멈추면 모을 곳 · 받은 곳 그대로 · 임시 파일 없음 · 일지에 끝난 merge 없음 · 이어 하기가 마저 합친다
+    big = [tw_row(10 ** 6 + i, '2025-%02d-%02d %02d:00:00' % (1 + (5999 - i) // 600, 1 + (5999 - i) // 24 % 25, (5999 - i) % 24))
+           for i in range(5999, -1, -1)]
+    A, T = X / 'stop' / 'A', X / 'stop' / 'T'
+    ta = _tw_ledger(T / 'twitter' / 'al' / 'al_complete.xlsx', H15, big, freeze=False)
+    _tw_ledger(A / 'twitter' / 'al' / 'al_complete.xlsx', H15, [tw_row(7, '2026-01-01 00:00:00'), tw_row(8, '2024-01-01 00:00:00')], freeze=False)
+    t0, a0 = ta.read_bytes(), (A / 'twitter' / 'al' / 'al_complete.xlsx').read_bytes()
+    real_note = cons.Runner.note
+    notes = []
+
+    def stop_on_write(self, text):
+        notes.append(text)
+        if '쓰는 중' in text:
+            org.STOP.set()
+    cons.Runner.note = stop_on_write
+    try:
+        done, _p = go('run', [(A, 'A')], T, mode='move')
+    finally:
+        cons.Runner.note = real_note
+        org.STOP.clear()
+    jp = sorted(cons.journals(T))[-1] if cons.journals(T) else None
+    ents = [json.loads(x) for x in Path(jp).read_text().splitlines() if x.strip()] if jp else []
+    merged_done = [e for e in ents if e.get('op') == 'merge' and e.get('state') == 'done']
+    check('8-1 장부를 쓰는 중에 멈춤 — 판이 멈춤 · 모을 곳 · 받은 곳 장부 그대로 · 임시 파일 없음 · 끝난 merge 없음',
+          not done['ok'] and done.get('stopped') and ta.read_bytes() == t0
+          and (A / 'twitter' / 'al' / 'al_complete.xlsx').read_bytes() == a0 and not temps(T) and not merged_done
+          and not [x for x in __import__('openpyxl').worksheet._writer.ALL_TEMP_FILES if os.path.exists(x)],
+          (done.get('why'), done.get('stopped'), temps(T), merged_done, notes[-2:]))
+    check('8-1 큰 장부를 읽는 동안 진행을 알린다(줄 수)', any('장부 읽는 중' in n and '2000줄' in n for n in notes), notes[:4])
+    d2, _p = go('resume', [], T)
+    check('8-1 이어 하기가 마저 합친다(새 줄 2개 · 받은 곳은 휴지통으로)', d2['ok'] and len(wb_rows(ta)) == 6002
+          and not (A / 'twitter' / 'al' / 'al_complete.xlsx').exists(), (d2.get('why'), len(wb_rows(ta))))
+    ev = [e for e in EVENTS if e.get('ev') == 'progress' and e.get('note')]
+    check("8-1 진행 알림(progress) 에 무엇을 하는지(note) — 화면이 '합치는 중' 옆에 보인다", bool(ev), len(ev))
+
+    # ── 시간 · 메모리 — 2만 줄(38칸 · 주소 칸 링크) 장부에 새 줄 2개 / 새 줄 없음. 예전: 2만 줄 21초 · 611MB(검토 8회차, 이 맥 12초 · 410MB)
+    P = X / 'perf'
+    P.mkdir(parents=True, exist_ok=True)
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.worksheet.hyperlink import Hyperlink
+    H = list(cons.TWEET_COLUMNS)
+
+    def perf_ledger(p, ids):
+        wb = openpyxl.Workbook(write_only=True)
+        ws = wb.create_sheet('Sheet1')
+        ws.column_dimensions['C'].width = 50
+        hdr = []
+        for h in H:
+            x = WriteOnlyCell(ws, h)
+            x.font, x.fill = Font(bold=True, color='FFFFFF'), PatternFill('solid', fgColor='0070C0')
+            hdr.append(x)
+        ws.append(hdr)
+        for i in ids:
+            row = [None] * len(H)
+            row[0] = str(i)
+            for c, u in ((1, 'https://x.com/a/status/%d' % i), (29, 'https://pbs.twimg.com/p/%d.jpg' % i)):
+                cu = WriteOnlyCell(ws, u)
+                cu._hyperlink = Hyperlink(ref='', target=u)
+                cu.font = Font(color='0000FF', underline='single')
+                row[c] = cu
+            row[2], row[6], row[7], row[14] = ('text %d ' % i) * 8, 'alice', '0', '2025-01-01 %010d' % i
+            ws.append(row)
+        wb.save(p)
+    N = 20000
+    perf_ledger(P / 't.xlsx', range(10 ** 6 + N, 10 ** 6, -1))
+    perf_ledger(P / 's_add.xlsx', [10 ** 6 + N + 5, 10 ** 6 + 7])
+    perf_ledger(P / 's_none.xlsx', [10 ** 6 + 9, 10 ** 6 + 7])
+    (P / 'child.py').write_text(PERF_CHILD)
+    for kind, tmax, mmax in (('add', 9.0, 260), ('none', 4.0, 200)):
+        r = subprocess.run([sys.executable, '-B', str(P / 'child.py'), str(TOOLS), str(P), kind], capture_output=True, text=True, timeout=300)
+        line = next((x for x in r.stdout.splitlines() if x.startswith('RESULT')), '')
+        f = line.split()
+        ok = len(f) == 6 and f[2] == "''" and f[3] == '0'
+        sec, mb = (float(f[4]), float(f[5])) if ok else (999.0, 9999.0)
+        check('8-1 2만 줄 장부 · 새 줄 %s — %.1f초(< %.0f) · 최대 %.0fMB(< %d) · 확인 다 맞음' % ('2개' if kind == 'add' else '없음', sec, tmax, mb, mmax),
+              ok and f[1] == ('1' if kind == 'add' else '0') and sec < tmax and mb < mmax, (line, r.stderr[-400:]))
+    shutil.rmtree(X, ignore_errors=True)
+
+
 def regressions_ui(check, work: Path) -> None:
     """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
     import re
@@ -2190,6 +2419,7 @@ def main() -> int:
     regressions5(check, work)
     regressions6(check, work)
     regressions7(check, work)
+    regressions8(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

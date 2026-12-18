@@ -5,6 +5,8 @@
 //   9 内閣会 감시의 예전 경로는 실제로 받던 곳(빈 값이면 기본)으로 적고 되돌릴 때 도는 内閣会에도 넘김
 // 검토 6회차(2026-12-18): 10 걷지 않은(빠진 디스크) 받은 곳을 쓰던 탭 · 감시는 바꾸지 않음 · 11 'done' 전에 끊긴 판을 이어 하면
 //   did 는 도우미가 일지로 잰 것 · 12 '앱이 아는 곳 불러오기' 의 답을 다른 잼이 가로채지 않음(요청 번호)
+// 검토 8회차(2026-12-18): 16 같은 폴더의 다른 이름(aliases — Downloads · downloads)을 쓰는 탭 · 内閣会 감시도 저장 경로 바꾸기 · 되돌리기 ·
+//   17 모을 곳의 링크(다른 이름)인 받은 곳은 빼고 보낸다
 
 function check(name, ok, detail) {
     print((ok ? '  ✔ ' : '  ✘ ') + name + (ok || detail === undefined ? '' : '  — ' + JSON.stringify(detail)));
@@ -33,8 +35,9 @@ reset();
 roots([{ path: '/E/Save', exists: true, present: true, id: '1:10', chain: ['1:10', '1:2', '1:1'] },
        { path: '/E/save', exists: true, present: true, id: '1:11', chain: ['1:11', '1:2', '1:1'] },
        { path: '/E/Save/twitter', exists: true, present: true, id: '1:12', chain: ['1:12', '1:10', '1:2', '1:1'] },
-       { path: '/I/Save', exists: true, present: true, id: '2:5', chain: ['2:5', '2:2', '2:1'] },
-       { path: '/I/save', exists: true, present: true, id: '2:5', chain: ['2:5', '2:2', '2:1'] },
+       // ★ 백엔드는 같은 정체의 다른 이름을 한 줄로 합치고 aliases 로 보낸다(검토 8회차 — 예전 시험은 백엔드가 보내지 않는 꼴로 두 줄을 넣어
+       //   다른 이름을 버리는 것을 가렸다)
+       { path: '/I/Save', exists: true, present: true, id: '2:5', chain: ['2:5', '2:2', '2:1'], aliases: ['/I/save'] },
        { path: '/I/link/twitter', exists: true, present: true, id: '2:9', chain: ['2:9', '2:5', '2:2', '2:1'] }]);
 check('7 외장(대소문자 구분)의 Save · save 는 다른 곳(글자를 작게 맞추지 않음)', !_consSame('/E/Save', '/E/save') && !_consSame('/E/Save/', '/E/save'));
 check('7 외장 save 와 Save/twitter 는 겹치지 않음', !_consOverlap('/E/save', '/E/Save/twitter') && _consOverlap('/E/Save', '/E/Save/twitter'));
@@ -226,4 +229,51 @@ ev({ ev: 'done', cmd: 'undo', ok: false, partial: true, needResume: true, runId:
 check("15 needResume — '되돌림' 으로 적지 않고 이어 하기 · 되돌리기 단추가 켜진 채", !consConf.last.undone && consConf.last.stopped === true
       && el('cons-resume-btn').disabled === false && el('cons-undo-btn').disabled === false && el('cons-meta').textContent === '이어 하기 먼저', [consConf.last, el('cons-meta').textContent]);
 check('15 이어 하기를 먼저 하라고 알린다', LOGS.some(l => l.indexOf('되돌리지 않았습니다') >= 0 && l.indexOf('이어 하기') >= 0), LOGS);
+
+// ── 16. 같은 폴더의 다른 이름(검토 8회차) — 대소문자를 가리지 않는 내장 디스크의 /H/Downloads · /H/downloads. 백엔드는 한 줄 + aliases
+reset();
+el('twitter-path').value = '/H/Downloads';
+el('bsky-path').value = '/H/downloads';
+naikakukaiWatches = [{ platform: 'bluesky', target: 'bob', path: '/H/downloads' }, { platform: 'twitter', target: 'al', path: '/H/Other' }];
+roots([{ path: '/H/Downloads', exists: true, present: true, id: '1:5', chain: ['1:5', '1:2', '1:1'], aliases: ['/H/downloads'] },
+       { path: '/H/Other', exists: true, present: true, id: '1:6', chain: ['1:6', '1:2', '1:1'] }]);
+check('16 다른 이름도 정체를 안다(같은 곳)', _consSame('/H/Downloads', '/H/downloads') && _consSame('/H/downloads/', '/H/Downloads')
+      && !_consSame('/H/downloads', '/H/Other'), _consInfo);
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r16', target: '/T', mode: 'move', sources: ['/H/Downloads'], platforms: ['twitter', 'bluesky'], home: '/H', did: true });
+ev({ ev: 'done', cmd: 'run', ok: true, runId: 'r16', counts: { placed: 5 }, sources: ['/H/Downloads'], platforms: ['twitter', 'bluesky'], home: '/H', did: true });
+CONFIRMS.length = 0;
+consolidateRepath();
+check('16 저장 경로 바꾸기 — 다른 이름(/H/downloads)을 쓰던 블루스카이 탭 · 内閣会 감시도 모을 곳으로(확인 창에 함께) · 다른 곳은 그대로',
+      el('twitter-path').value === '/T' && el('bsky-path').value === '/T' && naikakukaiWatches[0].path === '/T' && naikakukaiWatches[1].path === '/H/Other'
+      && /Bluesky 탭: \/H\/downloads/.test(CONFIRMS[0] || '') && /Twitter 탭/.test(CONFIRMS[0] || ''),
+      [el('bsky-path').value, naikakukaiWatches, CONFIRMS]);
+CONFIRMS.length = 0;
+consConf.last.undone = true;
+_consRepathRestore(consConf.last, 0);
+check('16 되돌리면 각 이름 그대로 예전 값으로(블루스카이 탭 · 감시는 /H/downloads)',
+      el('twitter-path').value === '/H/Downloads' && el('bsky-path').value === '/H/downloads' && naikakukaiWatches[0].path === '/H/downloads',
+      [el('twitter-path').value, el('bsky-path').value, naikakukaiWatches]);
+// 모을 곳이 다른 이름으로 적힌 경우 — 되돌리기의 '지금도 모을 곳을 가리키나' 도 정체로 본다
+reset();
+roots([{ path: '/I/T', exists: true, present: true, id: '2:7', chain: ['2:7', '2:1'], aliases: ['/I/t'] }]);
+el('twitter-path').value = '/I/t';
+consConf.last = { runId: 'r16b', target: '/I/T', home: '/H', undone: true, repath: { target: '/I/T', tabs: [{ id: 'twitter-path', label: 'Twitter 탭', from: '/A' }], watches: [] } };
+_consRepathRestore(consConf.last, 0);
+check('16 탭이 모을 곳의 다른 이름(/I/t)을 가리켜도 되돌린다', el('twitter-path').value === '/A', el('twitter-path').value);
+
+// ── 17. 모을 곳의 링크(다른 이름)인 받은 곳 — 정체가 같으니 '모을 곳과 같아' 빼고 보낸다(도우미가 '겹칩니다' 로 막지 않게)
+reset();
+consConf.target = '/d/T';
+roots([{ path: '/d/Tlink', exists: true, present: true, id: '4:9', chain: ['4:9', '4:2', '4:1'], aliases: ['/d/T'] }]);
+consConf.sources = [{ path: '/d/Tlink', label: '링크', on: true }, { path: '/d/A', label: 'A', on: true }];
+const q17 = _consRequest();
+check('17 켜 둔 받은 곳이 모을 곳의 링크면 요청에서 뺀다', q17.sources.map(s => s.path).join(',') === '/d/A', q17);
+reset();
+consConf.target = '/d/T';
+roots([{ path: '/d/T', exists: true, present: true, id: '4:9', chain: ['4:9', '4:2', '4:1'], aliases: ['/d/Tlink'] },
+       { path: '/d/A', exists: true, present: true, id: '4:3', chain: ['4:3', '4:2', '4:1'] }], true);
+check('17 불러오기 — 모을 곳(과 그 링크)은 꺼서 넣고 다른 곳은 켠다',
+      consConf.sources.length === 2 && consConf.sources.find(s => s.path === '/d/T').on === false && consConf.sources.find(s => s.path === '/d/A').on === true
+      && _consSame('/d/Tlink', consConf.target), consConf.sources);
 print('END');

@@ -360,6 +360,7 @@ public:   // ↓ 슬롯도 Q_INVOKABLE 도 아니다 — QWebChannel 은 이것�
     //   수집기는 '경로에 파일이 있나' 와 엑셀로 받은 것을 가리는데, 옮기는 도중에 받으면 같은 장부를 두 쪽이 고쳐 쓴다.
     //   platform 은 'twitter#2' · 'x' · 'bsky' 도 받는다. 미리 보기(plan)는 아무것도 바꾸지 않으므로 막지 않는다.
     bool consolidateBlocks(const QString &platform) const;
+    bool consolidateBlocksAny() const;   // 합치기가 어느 플랫폼이든 옮기는 중인가(캡쳐 배달은 플랫폼을 가리지 않고 멈춘다)
 private:
     void consolidateStart(const QString &cmd, const QString &json);
     // 손으로 시작한 백업 스레드가 끝날 때까지 맥을 붙든다 — t->start() 바로 앞에서 메인 스레드가 부른다.

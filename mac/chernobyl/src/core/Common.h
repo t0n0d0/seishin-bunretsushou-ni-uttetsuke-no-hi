@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <functional>
 
 namespace Common {
 
@@ -361,5 +362,32 @@ QString consRootOfSource(const QString &source, const QString &platform = QStrin
 QString pathIdentity(const QString &path);
 // 그 경로와 위 폴더들의 정체(자기부터 '/' 까지) — 한쪽이 다른 쪽 안인가를 inode 로 본다
 QStringList pathIdentityChain(const QString &path);
+// 앱이 아는 저장 뿌리 가운데 같은 폴더(정체 ids — 빈 것은 저마다 따로)끼리 묶는다 — first: 대표(먼저 온 이름), aliases: 같은 폴더의
+//   다른 이름들(대소문자를 가리지 않는 디스크의 Downloads · downloads, 링크). ★ 화면은 이름마다 정체를 적어야 같은 곳을 안다 —
+//   예전엔 다른 이름을 버려 '저장 경로 바꾸기' · 内閣会 감시 · 되돌리기 · 모을 곳 빼기가 그 이름을 놓쳤다(검토 8회차)
+struct ConsRootGroup { int first = -1; QList<int> members; QStringList aliases; };
+QList<ConsRootGroup> consGroupByIdentity(const QStringList &paths, const QStringList &ids);
+
+// ── 캡쳐 배달과 합치기(검토 8회차) — 배달(deliverStagedCaptures)은 계정 폴더(받은 곳일 수 있다)에 캡쳐를 놓고 카드를 바꿔 쓴다.
+//   예전엔 배달이 시작할 때만 합치기를 보아, 이미 돌던 배달(앱 시작 · 크롤 시작의 배경 스레드) 위로 옮기기가 시작해 옮기고 휴지통에
+//   보낸 계정 폴더에 캡쳐가 다시 생겼다. 배달은 도는 내내 수를 올려 두고(begin~end), 합치기는 막을 플랫폼을 먼저 알린 뒤 이 수를
+//   본다 — 둘이 서로를 지나치지 못한다(먼저 알리고 → 상대를 본다, 양쪽 모두).
+// blocked(): 지금 합치기가 막는가. 수를 올린 뒤 본다 — 막으면 수를 내리고 false
+bool captureDeliveryBegin(const std::function<bool()> &blocked);
+void captureDeliveryEnd();
+int captureDeliveriesActive();
+// 합치기 쪽 — publish()(막을 플랫폼을 알림) 뒤에 배달 수를 본다. 배달이 돌고 있으면 unpublish() 하고 false
+bool consClaimAgainstDeliveries(const std::function<void()> &publish, const std::function<void()> &unpublish);
+// begin/end 를 짝지어 준다(일찍 돌아가도 end)
+class CaptureDeliveryScope {
+public:
+    explicit CaptureDeliveryScope(const std::function<bool()> &blocked) : m_ok(captureDeliveryBegin(blocked)) {}
+    ~CaptureDeliveryScope() { if (m_ok) captureDeliveryEnd(); }
+    bool ok() const { return m_ok; }
+    CaptureDeliveryScope(const CaptureDeliveryScope &) = delete;
+    CaptureDeliveryScope &operator=(const CaptureDeliveryScope &) = delete;
+private:
+    bool m_ok;
+};
 
 } // namespace Common

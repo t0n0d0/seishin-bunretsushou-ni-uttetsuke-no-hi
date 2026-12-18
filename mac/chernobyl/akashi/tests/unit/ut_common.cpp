@@ -617,6 +617,85 @@ static void testConsPaths(const QString &base)
     }
 }
 
+// 검토 8회차 2 — 앱이 아는 저장 뿌리를 같은 폴더(정체)끼리 묶을 때 다른 이름을 버리지 않는다(aliases). 예전엔 둘째 이름을 버려
+//   화면이 그 이름의 정체를 몰랐다 — 그 이름을 쓰던 탭 · 内閣会 감시를 '저장 경로 바꾸기' 가 건너뛰었다
+static void testConsAliases(const QString &base)
+{
+    const QString d = base + "/consalias";
+    QDir().mkpath(d + "/Downloads");
+    QDir().mkpath(d + "/Other");
+    QFile::link(d + "/Downloads", d + "/DLlink");
+    const bool ci = QFileInfo::exists(d + "/downloads");
+    QStringList paths{d + "/Downloads", d + "/Other", d + "/DLlink", d + "/gone", d + "/gone2"};
+    if (ci) paths << d + "/downloads";
+    paths << d + "/Downloads";   // 같은 글자로 두 번(설정 · 화면 양쪽) — 다른 이름이 아니다
+    QStringList ids;
+    for (const QString &p : paths) ids << Common::pathIdentity(p);
+    const QList<Common::ConsRootGroup> g = Common::consGroupByIdentity(paths, ids);
+    QStringList want{d + "/DLlink"};
+    if (ci) want << d + "/downloads";
+    const bool okFirst = !g.isEmpty() && g.first().first == 0 && g.first().aliases == want
+        && g.first().members.size() == want.size() + 2;
+    check(ci ? "합치기 뿌리 묶기 — 같은 폴더의 다른 이름(링크 · 대소문자)을 aliases 로 함께(같은 글자는 한 번)"
+             : "합치기 뿌리 묶기 — 같은 폴더의 다른 이름(링크)을 aliases 로 함께(같은 글자는 한 번)",
+          okFirst, g.isEmpty() ? QString() : g.first().aliases.join(" | "));
+    // 정체를 모르는 곳(없는 폴더 · 빠진 디스크)은 이름이 달라도 저마다 따로 · 다른 폴더도 따로
+    check("합치기 뿌리 묶기 — 다른 폴더 · 정체를 모르는 곳은 저마다 한 줄", g.size() == 4 && g.at(1).first == 1 && g.at(2).first == 3
+          && g.at(3).first == 4 && g.at(1).aliases.isEmpty() && g.at(2).aliases.isEmpty(), QString::number(g.size()));
+}
+
+// 검토 8회차 3 — 캡쳐 배달은 도는 내내 '배달 중' 을 올려 두고, 합치기는 막을 플랫폼을 알린 뒤 그것을 본다(서로 지나치지 못한다)
+static void testCaptureDeliveryGuard()
+{
+    QMutex mu;
+    bool published = false;
+    auto blocked = [&]() { QMutexLocker lk(&mu); return published; };
+    auto publish = [&]() { QMutexLocker lk(&mu); published = true; };
+    auto unpublish = [&]() { QMutexLocker lk(&mu); published = false; };
+    {
+        const Common::CaptureDeliveryScope a(blocked);
+        check("캡쳐 배달 — 도는 동안 배달 중 수가 올라 있다", a.ok() && Common::captureDeliveriesActive() == 1, QString::number(Common::captureDeliveriesActive()));
+        check("캡쳐 배달 — 이미 도는 배달이 있으면 합치기가 시작하지 않는다(알린 것을 거둠)", !Common::consClaimAgainstDeliveries(publish, unpublish) && !published);
+    }
+    check("캡쳐 배달 — 끝나면 수가 내려간다", Common::captureDeliveriesActive() == 0, QString::number(Common::captureDeliveriesActive()));
+    check("캡쳐 배달 — 배달이 없으면 합치기가 시작한다(막을 플랫폼을 알림)", Common::consClaimAgainstDeliveries(publish, unpublish) && published);
+    {
+        const Common::CaptureDeliveryScope b(blocked);
+        check("캡쳐 배달 — 합치기가 도는 중이면 배달하지 않는다(수를 남기지 않음)", !b.ok() && Common::captureDeliveriesActive() == 0);
+    }
+    unpublish();
+    // 두 스레드가 동시에 — 배달과 합치기가 '둘 다 지나가는' 일이 없어야 한다(먼저 알리고 → 상대를 본다)
+    std::atomic<int> both{0}, deliveries{0}, claims{0};
+    std::atomic<bool> inDelivery{false}, inCons{false};
+    const int N = 20000;
+    QThread *t1 = QThread::create([&]() {
+        for (int i = 0; i < N; ++i) {
+            const Common::CaptureDeliveryScope sc(blocked);
+            if (!sc.ok()) continue;
+            inDelivery = true;
+            if (inCons.load()) both++;
+            deliveries++;
+            inDelivery = false;
+        }
+    });
+    QThread *t2 = QThread::create([&]() {
+        for (int i = 0; i < N; ++i) {
+            if (!Common::consClaimAgainstDeliveries(publish, unpublish)) continue;
+            inCons = true;
+            if (inDelivery.load()) both++;
+            claims++;
+            inCons = false;
+            unpublish();
+        }
+    });
+    t1->start(); t2->start();
+    t1->wait(); t2->wait();
+    delete t1; delete t2;
+    check("캡쳐 배달 — 동시에 시작해도 배달과 합치기가 함께 돌지 않는다(2만 번씩)", both.load() == 0 && Common::captureDeliveriesActive() == 0
+          && deliveries.load() > 0 && claims.load() > 0,
+          QString("both=%1 deliveries=%2 claims=%3").arg(both.load()).arg(deliveries.load()).arg(claims.load()));
+}
+
 int main(int argc, char **argv)
 {
     qputenv("PYTHONDONTWRITEBYTECODE", "1");   // 앱과 같다(main.cpp) — 시험이 부르는 파이썬도 .pyc 를 남기지 않게
@@ -636,6 +715,8 @@ int main(int argc, char **argv)
     testCarryOver(td.path());
     testUa();
     testConsPaths(td.path());
+    testConsAliases(td.path());
+    testCaptureDeliveryGuard();
     std::printf("%s\n", g_fail ? "실패" : "통과");
     return g_fail ? 1 : 0;
 }

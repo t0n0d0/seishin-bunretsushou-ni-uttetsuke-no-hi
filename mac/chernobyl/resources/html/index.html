@@ -7849,8 +7849,17 @@
             // 늦게 온 옛 답이 새 답의 잰 값(붙어 있나 · 빈 공간)을 덮지 않게 — 더 새 요청의 답을 이미 받았으면 잰 값은 두고 넣기만 본다
             const fresh = !req || req >= _consInfoReq;
             if (fresh && req) _consInfoReq = req;
-            (r.roots || []).forEach(x => { if (fresh || !_consInfo[_consKeyOf(x.path)]) _consInfo[_consKeyOf(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')),
-                id: String(x.id || ''), chain: Array.isArray(x.chain) ? x.chain.map(String) : [] }; });
+            // ★ 백엔드는 같은 폴더(정체)의 다른 이름(대소문자를 가리지 않는 디스크의 Downloads · downloads, 링크)을 한 줄로 합치고
+            //   aliases 로 함께 보낸다 — 이름마다 같은 잰 값(정체 · 위 폴더 정체 · 붙어 있나 · 빈 공간)을 적는다. 예전엔 대표 이름만 적어
+            //   다른 이름을 쓰던 탭 · 内閣会 감시를 '저장 경로 바꾸기' · 되돌리기 · 모을 곳 빼기가 놓쳤다(검토 8회차)
+            (r.roots || []).forEach(x => {
+                const info = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')),
+                    id: String(x.id || ''), chain: Array.isArray(x.chain) ? x.chain.map(String) : [] };
+                [x.path].concat(Array.isArray(x.aliases) ? x.aliases : []).forEach(p => {
+                    const k = _consKeyOf(p);
+                    if (k && (fresh || !_consInfo[k])) _consInfo[k] = Object.assign({}, info, { nested: info.nested.slice(), chain: info.chain.slice() });
+                });
+            });
             if (fresh) _consTargets = (r.targets || []).filter(x => x.exists);
             const targets = (r.targets || []).filter(x => x.exists);
             if (_consAddReq && req === _consAddReq) {
@@ -8269,7 +8278,8 @@
                 const tot = ev.bytes_total || 0, done = ev.bytes_done || 0;
                 const frac = tot > 0 ? done / tot : (ev.files_total ? (ev.files_done || 0) / ev.files_total : 0);
                 document.getElementById('cons-progress-fill').style.width = Math.min(100, Math.round(frac * 1000) / 10) + '%';
-                meta.textContent = { run: '합치는 중', resume: '이어 하는 중', undo: '되돌리는 중' }[_consCmd] + ' — ' + (ev.files_done || 0) + '/' + (ev.files_total || 0) + '개 · ' + _consGB(done) + '/' + _consGB(tot);
+                meta.textContent = { run: '합치는 중', resume: '이어 하는 중', undo: '되돌리는 중' }[_consCmd] + ' — ' + (ev.files_done || 0) + '/' + (ev.files_total || 0) + '개 · ' + _consGB(done) + '/' + _consGB(tot)
+                    + (ev.note ? ' · ' + ev.note : '');   // ★ 큰 장부를 읽고 쓰는 동안 무엇을 하는지(검토 8회차 — 몇 분씩 멈춘 듯 보였다)
                 const now = Date.now();
                 if (!_consProg) _consProg = { t0: now, f0: frac };
                 const el = (now - _consProg.t0) / 1000, gained = frac - _consProg.f0;
