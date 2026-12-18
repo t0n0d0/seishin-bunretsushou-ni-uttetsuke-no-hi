@@ -225,6 +225,10 @@ def stage_phase(check, a: int) -> None:
                 if '크롤 완료' in txt or '중단' in txt:
                     break
                 time.sleep(0.2)
+        # 고리는 트위터 로그를 먼저 · 크롤 로그를 나중에 읽는다 — 그 사이에 '✅ 캡쳐 완료' 와 '크롤 완료' 가 한 묶음(300ms)으로
+        # 들어오면 끝난 것은 보았는데 앞선 줄은 못 본다. 백엔드는 ✅ 를 먼저 적으니, 끝난 뒤 한 번 더 읽는다
+        time.sleep(1.0)
+        tw = p.eval("(document.getElementById('twitter-log')||{}).innerText||''", retry=True) or tw
         check('캡처 폴더를 읽기 전용으로 둠', capdir is not None)
         if capdir is None:
             return
@@ -232,7 +236,9 @@ def stage_phase(check, a: int) -> None:
         check('옮기지 못한 쪽 — 임시 디스크에 두었다고 알림', unlocked, tw[-300:].replace('\n', ' / '))
         check('옮기지 못한 쪽 — \'✅ 캡쳐 완료\' 라고 말하지 않음', ('✅ 캡쳐 완료: ' + names[0]) not in tw)
         check('옮긴 쪽(임시 디스크를 거쳐) — ✅ 캡쳐 완료 · 제 자리에 있음',
-              ('✅ 캡쳐 완료: ' + names[1]) in tw and (capdir / names[1]).is_file())
+              ('✅ 캡쳐 완료: ' + names[1]) in tw and (capdir / names[1]).is_file(),
+              '로그에 %s · 파일 %s — %s' % (('✅ 캡쳐 완료: ' + names[1]) in tw, (capdir / names[1]).is_file(),
+                                       ' / '.join(l for l in tw.splitlines() if names[1] in l or '배달' in l or '임시' in l)[-600:]))
         m = re.search(r'크롤 완료: (\d+)/(\d+)', txt)
         check('저장으로 센 것은 옮긴 쪽 하나', bool(m) and m.group(1) == '1', m.groups() if m else txt[-200:])
         staged = [f for f in _staged(names[0]) if not f.name.endswith('.dest.json') and not f.name.endswith('.part')]
