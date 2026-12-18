@@ -215,7 +215,8 @@ def main() -> int:
             # ~/Downloads 는 이 시험의 받은 곳이 아니다 — 끈다
             p.eval("consolidateToggleSource(consConf.sources.findIndex(function(s){return s.path===%s}), false)" % json.dumps(str(dl)))
             # 후보가 갈리지 않으면(ambiguous) 모을 곳을 저절로 고르지 않는다
-            p.eval("consConf.target=''; _consWantAdd=true; onConsolidateRoots(JSON.stringify({roots:[], ambiguous:true,"
+            # (불러오기의 답처럼 — 그 요청 번호를 달아 보낸다 · 검토 6회차)
+            p.eval("consConf.target=''; _consAddReq=++_consReqSeq; onConsolidateRoots(JSON.stringify({req:_consAddReq, roots:[], ambiguous:true,"
                    " targets:[{path:'/fake/one',label:'a',exists:true,uses:1,data:0},{path:'/fake/two',label:'b',exists:true,uses:1,data:0}]}))")
             amb = p.eval('consConf.target')
             p.eval('consolidateSetTarget(%s)' % json.dumps(str(T)))

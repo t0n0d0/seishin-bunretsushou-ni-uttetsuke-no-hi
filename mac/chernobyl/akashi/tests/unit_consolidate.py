@@ -820,20 +820,20 @@ def regressions3(check, work: Path) -> None:
                 return real_clone(src, tmp)
             org.clone_or_copy = clone_stop
             if not XL:   # 장부가 없으면 사본을 휴지통으로 보내는 중에
-                def trash_stop(p):
+                def trash_stop(p, note=None):
                     state['n'] += 1
                     if state['n'] == 2:
                         org.STOP.set()
-                    return real_trash(p)
+                    return real_trash(p, note)
                 cons.to_trash = trash_stop
         elif how == 'top':
             org.STOP.set()
         else:
-            def trash_eio(p):
+            def trash_eio(p, note=None):
                 state['n'] += 1
                 if state['n'] == 1:
                     raise OSError(errno.EIO, 'Input/output error', p)
-                return real_trash(p)
+                return real_trash(p, note)
             cons.to_trash = trash_eio
         try:
             d1, _p = go('undo', [], T)
@@ -1388,6 +1388,178 @@ def regressions5(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
+def regressions6(check, work: Path) -> None:
+    """검토 6회차(2026-12-18)의 도우미 쪽 — 휴지통 자리를 먼저 적음 · 끊긴 장부 되돌리기 · 둘 이상 합친 장부 되돌리기 ·
+    걸은 받은 곳만 알림 · 이어 하기의 did."""
+    R = work / 'regr6'
+    shutil.rmtree(R, ignore_errors=True)
+    trash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(trash)
+    kinds = [('json', '.hanishiki_media_retry_al.json')] + ([('xlsx', 'al_complete.xlsx')] if XL else [])
+
+    def put(p: Path, kind: str, ids: list) -> None:
+        if kind == 'json':
+            mk(p, json.dumps({i: {} for i in ids}).encode())
+        else:
+            wb_write(p, ['id', 'tweet_url'], [[i, 'u' + i] for i in ids])
+
+    def ids_of(p: Path, kind: str) -> list:
+        return _jkeys(p) if kind == 'json' else _ledger_ids(p)
+
+    # ── 1. 받은 곳 파일을 휴지통으로 보낸 뒤 'done' 전에 죽음 → 이어 하기 → 되돌리기: 그 파일이 받은 곳으로 돌아온다
+    X = R / 'trash_kill'
+    A, B, T = X / 'A', X / 'B', X / 'T'
+    mk(A / 'twitter' / 'alice' / '1.jpg', b'SAME')
+    mk(B / 'twitter' / 'alice' / '1.jpg', b'SAME')
+    before = {k: snap(X / k) for k in ('A', 'B')}
+    undo_kill = _kill_on('trash')
+    try:
+        cons.handle(dict(cmd='run', target=str(T), mode='move', sources=[{'path': str(A), 'label': 'A'}, {'path': str(B), 'label': 'B'}]))
+        killed = False
+    except KeyboardInterrupt:
+        killed = True
+    finally:
+        undo_kill()
+    jp = cons.journals(str(T))[0]
+    _m, ents = cons.read_journal(jp)
+    te = next((x for x in ents.values() if x.get('op') == 'trash'), {})
+    check('1 (준비) 휴지통으로 보낸 뒤 끊김 — start 에 보낼 자리(dst)를 먼저 적었다', killed and te.get('state') == 'start'
+          and te.get('dst') and os.path.isfile(te['dst']), (killed, te))
+    d2, _p = go('resume', [], T)
+    _m, ents = cons.read_journal(jp)
+    te2 = ents.get(te.get('seq'), {})
+    check("1 이어 하기 — 보낸 자리에 같은 지문이면 '끝남'(버리지 않음)", d2['ok'] and te2.get('state') == 'done' and te2.get('dst') == te.get('dst'),
+          (d2, te2))
+    d3, _p = go('undo', [], T)
+    check('1 되돌리기 — 휴지통으로 간 받은 곳 파일까지 제자리로(받은 곳 둘 다 처음 그대로)',
+          d3['ok'] and all(snap(X / k) == before[k] for k in before), (d3, {k: snap(X / k) for k in before}))
+
+    # 1b. 다른 디스크 옮기기(복사 → 휴지통) — 휴지통으로 보낸 뒤 'done' 전에 죽음: 보낸 자리를 먼저 적어 이어 하기가 그것을 적는다
+    X = R / 'trash_kill_x'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / '2.jpg', b'TWO')
+    before = snap(A)
+    ino0 = os.lstat(A / 'twitter' / 'alice' / '2.jpg').st_ino
+    real_mr, real_tt = cons._move_rename, cons.to_trash
+
+    def exdev(_s, _d):
+        raise OSError(errno.EXDEV, 'cross-device')
+
+    def tt_kill(path, note=None):
+        r = real_tt(path, note)
+        raise KeyboardInterrupt
+    cons._move_rename, cons.to_trash = exdev, tt_kill
+    try:
+        cons.handle(dict(cmd='run', target=str(T), mode='move', sources=[{'path': str(A), 'label': 'A'}]))
+        killed = False
+    except KeyboardInterrupt:
+        killed = True
+    finally:
+        cons._move_rename, cons.to_trash = real_mr, real_tt
+    jp = cons.journals(str(T))[0]
+    _m, ents = cons.read_journal(jp)
+    me = next((x for x in ents.values() if x.get('op') == 'move' and x.get('how') == 'copy'), {})
+    check('1b (준비) 복사 → 휴지통 뒤 끊김 — 보낸 자리(trash)를 보내기 전에 적었다', killed and me.get('state') == 'start'
+          and me.get('trash') and os.path.isfile(me['trash']), (killed, me))
+    d2, _p = go('resume', [], T)
+    _m, ents = cons.read_journal(jp)
+    check('1b 이어 하기 — 끝남에 휴지통 자리를 적는다', d2['ok'] and ents[me['seq']].get('state') == 'done'
+          and ents[me['seq']].get('trash') == me.get('trash'), (d2, ents.get(me.get('seq'))))
+    d3, _p = go('undo', [], T)
+    check('1b 되돌리기 — 휴지통의 그 파일(처음 그 파일 · 같은 inode)이 제자리로', d3['ok'] and snap(A) == before
+          and os.lstat(A / 'twitter' / 'alice' / '2.jpg').st_ino == ino0, (d3, snap(A), before))
+
+    # ── 2. 되돌리기가 합친 장부를 휴지통으로 보낸 뒤 원본을 두기 전에 죽음 → 다시 되돌리기가 마저 한다
+    for kind, name in kinds:
+        for bad_backup in (False, True):
+            X = R / ('undo_kill_%s_%s' % (kind, 'bad' if bad_backup else 'ok'))
+            A, T = X / 'A', X / 'T'
+            tl = T / 'twitter' / 'al' / name
+            put(tl, kind, ['1'])
+            put(A / 'twitter' / 'al' / name, kind, ['1', '2'])
+            d1, _p = go('run', [(A, 'A')], T)
+            real_pub = org.publish
+
+            def pub_kill(src, dst, *a, **kw):
+                if os.path.basename(src).startswith(cons.UNDO_TMP):
+                    raise KeyboardInterrupt
+                return real_pub(src, dst, *a, **kw)
+            org.publish = pub_kill
+            try:
+                cons.handle(dict(cmd='undo', target=str(T)))
+                killed = False
+            except KeyboardInterrupt:
+                killed = True
+            finally:
+                org.publish = real_pub
+            check('2 [%s%s] (준비) 합친 장부를 휴지통으로 보낸 뒤 끊김 — 장부가 제자리에 없다' % (kind, ' · 원본 망가짐' if bad_backup else ''),
+                  d1['ok'] and killed and not tl.exists(), (d1, killed))
+            if bad_backup:
+                _m, ents = cons.read_journal(cons.journals(str(T))[0])
+                b = next(x for x in ents.values() if x.get('op') in ('merge', 'union'))['backup']
+                Path(b).write_bytes(b'broken')
+            d2, _p = go('undo', [], T)
+            if not bad_backup:
+                check('2 [%s] 다시 되돌리기 — 떠 둔 원본을 제자리에 둔다(제자리로 1 · 알림 없음 · 끝남)' % kind,
+                      d2['ok'] and d2['counts']['restored'] >= 1 and d2['counts']['conflicts'] == 0 and ids_of(tl, kind) == ['1']
+                      and not any('합친 뒤 장부가 바뀌었습니다' in m for m in logs('warning')), (d2, tl.exists() and ids_of(tl, kind)))
+            else:
+                check('2 [%s] 원본이 망가졌으면 휴지통의 합친 장부를 제자리로 돌려놓고 알린다(장부가 없어지지 않음)' % kind,
+                      tl.exists() and ids_of(tl, kind) == ['1', '2'] and d2['counts']['conflicts'] >= 1, (d2, tl.exists() and ids_of(tl, kind)))
+
+    # ── 3. 옮기기 — 같은 장부에 받은 곳 둘(A · B)의 장부를 합친 판을 되돌리면 모을 곳 장부도 처음으로 · 받은 곳 장부도 제자리로
+    for kind, name in kinds:
+        X = R / ('two_src_' + kind)
+        A, B, T = X / 'A', X / 'B', X / 'T'
+        tl = T / 'twitter' / 'al' / name
+        put(tl, kind, ['1'])
+        put(A / 'twitter' / 'al' / name, kind, ['1', '2'])
+        put(B / 'twitter' / 'al' / name, kind, ['1', '3'])
+        mk(A / 'twitter' / 'al' / 'a.jpg', b'A')
+        mk(B / 'twitter' / 'al' / 'b.jpg', b'B')
+        before = {k: snap(X / k) for k in ('A', 'B')}
+        d1, _p = go('run', [(A, 'A'), (B, 'B')], T, mode='move')
+        check('3 [%s] (준비) 옮기기로 두 받은 곳 장부를 합침 — 받은 곳 장부는 휴지통으로' % kind,
+              d1['ok'] and sorted(ids_of(tl, kind)) == ['1', '2', '3'] and not (A / 'twitter' / 'al' / name).exists(), d1)
+        d2, _p = go('undo', [], T)
+        check('3 [%s] 되돌리기 — 모을 곳 장부는 처음(1)으로 · 받은 곳 둘 다 처음 그대로 · 알림 없음' % kind,
+              d2['ok'] and d2['counts']['conflicts'] == 0 and ids_of(tl, kind) == ['1'] and all(snap(X / k) == before[k] for k in before),
+              (d2, ids_of(tl, kind), {k: snap(X / k) for k in before}))
+
+    # ── 4. 빠진 디스크의 받은 곳 — 'start' · 'done' 의 sources 는 걸은 곳만, 빠진 곳은 skipped 로
+    X = R / 'dead_src'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'bluesky' / 'bob' / 'p.jpg', b'P')
+    N = Path('/Volumes/FakeNAS_regr6_zz/DL')
+    EVENTS.clear()
+    d1 = cons.handle(dict(cmd='run', target=str(T), mode='copy', sources=[{'path': str(A), 'label': 'A'}, {'path': str(N), 'label': 'N'}]))
+    st = next((e for e in EVENTS if e['ev'] == 'start'), {})
+    check('4 빠진 받은 곳은 걷지 않았다 — start · done 의 sources 에서 빼고 skipped 로',
+          d1['ok'] and d1.get('sources') == [str(A)] and d1.get('skipped') == [str(N)] and st.get('sources') == [str(A)]
+          and st.get('skipped') == [str(N)], (d1, st))
+
+    # ── 5. 'run done' 전에 끊긴 판을 이어 하면 — 이번 숫자는 0 이어도 일지로 잰 did=True
+    X = R / 'did_resume'
+    A, T = X / 'A', X / 'T'
+    for i in range(3):
+        mk(A / 'instagram' / 'u' / ('%d.jpg' % i), b'I%d' % i)
+    d1, _p = go('run', [(A, 'A')], T, mode='move')
+    jp = Path(cons.journals(str(T))[0])
+    lines = [ln for ln in jp.read_text(encoding='utf-8').splitlines() if not ('"op": "run"' in ln and '"state": "done"' in ln)]
+    jp.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    EVENTS.clear()
+    d2 = cons.handle(dict(cmd='resume', target=str(T)))
+    st = next((e for e in EVENTS if e['ev'] == 'start'), {})
+    check("5 (준비) 'done' 전에 끊긴 판 — 이어 하기는 새로 둔 것이 없다", d1['ok'] and d2['ok'] and d2['counts']['placed'] == 0, (d1, d2))
+    check('5 이어 하기의 start · done 에 일지로 잰 did=True(앞 부분이 다 놓음)', d2.get('did') is True and st.get('did') is True, (d2, st))
+    EVENTS.clear()
+    B = X / 'B'
+    mk(B / 'instagram' / 'u' / '0.jpg', b'I0')
+    d3 = cons.handle(dict(cmd='run', target=str(T), mode='copy', sources=[{'path': str(B), 'label': 'B'}]))
+    check('5 한 일 없는 새 판은 그대로 빈 판(empty · did 없음)', d3.get('empty') and not d3.get('did'), d3)
+    shutil.rmtree(R, ignore_errors=True)
+
+
 JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 UI_PRELUDE = r"""
 var window = globalThis;
@@ -1749,6 +1921,7 @@ def main() -> int:
     regressions3(check, work)
     regressions4(check, work)
     regressions5(check, work)
+    regressions6(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

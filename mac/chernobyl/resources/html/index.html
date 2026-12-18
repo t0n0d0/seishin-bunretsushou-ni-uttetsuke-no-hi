@@ -7637,7 +7637,9 @@
             ['naikakukai-path', '内閣会 기본 경로']];
         function _consBlank() { return { sources: [], target: '', platforms: CONS_PLATFORMS.map(p => p[0]), mode: 'copy', last: null }; }
         let consConf = _consBlank();
-        let _consRunning = false, _consCmd = '', _consPlan = null, _consPlanKey = '', _consWantAdd = false;
+        let _consRunning = false, _consCmd = '', _consPlan = null, _consPlanKey = '';
+        // 잼 요청 번호 — 답이 부른 차례로 오지 않는다(스레드마다 따로). 불러오기의 답은 그 번호로만 가린다(검토 6회차)
+        let _consReqSeq = 0, _consAddReq = 0, _consInfoReq = 0;
         let _consProg = null;          // {t0, b0} — 남은 시간(ETA)을 재는 기준
         let _consPrevLast;             // 'start' 를 받기 전의 마지막 합치기 — 한 일이 없는 판(empty)이면 되돌린다
         const CONS_NO_PLAT = '플랫폼을 하나 이상 고르십시오';   // 체크를 모두 끄면 '모든 플랫폼' 이 아니라 '없음'(검토 2026-12-11)
@@ -7829,27 +7831,35 @@
         // 백엔드에 잴 곳을 보낸다 — 지금 목록 · 모을 곳 · 화면의 각 탭 저장 경로(아직 저장되지 않은 값도)
         function _consProbe(add) {
             if (!backend || !backend.consolidateSuggestRoots) return;
-            _consWantAdd = !!add;
+            // ★ 요청마다 번호를 붙여 보내고 백엔드가 답에 돌려준다 — 불러오기(add)의 답은 그 번호일 때만 넣는다. 예전엔 전역 깃발 하나라
+            //   답이 오기 전에 다른 잼(모을 곳 바꿈 · 탭 바꿈)이 시작되면 깃발이 꺼져 불러오기의 답을 말없이 버렸다(검토 6회차)
+            const req = ++_consReqSeq;
+            if (add) _consAddReq = req;
             const extra = consConf.sources.map(s => ({ path: s.path, label: s.label || '직접 고른 곳' }));
             if (consConf.target) extra.push({ path: consConf.target, label: '모을 곳' });
             // 탭 경로 — 진짜 정한 값만 '쓰는 곳' 으로 센다(tab). 기본값 그대로인 칸은 받은 곳 후보로만(default — 백엔드도 세지 않는다)
             CONS_TAB_PATHS.forEach(kv => { const e = document.getElementById(kv[0]); if (e && e.value.trim()) extra.push(_consTabReal(e) ? { path: e.value.trim(), label: kv[1], tab: true } : { path: e.value.trim(), label: kv[1] + '(기본값)', default: true }); });
             if (window._secondaryPath) extra.push({ path: String(window._secondaryPath), label: '보조 경로(설정)' });
-            backend.consolidateSuggestRoots(JSON.stringify(extra));
+            backend.consolidateSuggestRoots(JSON.stringify({ req: req, extra: extra }));
         }
         function consolidateLoadSuggest() { if (!_consRunning) _consProbe(true); }
         window.onConsolidateRoots = function(raw) {
             let r; try { r = JSON.parse(raw); } catch (e) { return; }
-            (r.roots || []).forEach(x => { _consInfo[_consKeyOf(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')),
+            const req = typeof r.req === 'number' ? r.req : 0;
+            // 늦게 온 옛 답이 새 답의 잰 값(붙어 있나 · 빈 공간)을 덮지 않게 — 더 새 요청의 답을 이미 받았으면 잰 값은 두고 넣기만 본다
+            const fresh = !req || req >= _consInfoReq;
+            if (fresh && req) _consInfoReq = req;
+            (r.roots || []).forEach(x => { if (fresh || !_consInfo[_consKeyOf(x.path)]) _consInfo[_consKeyOf(x.path)] = { present: !!x.present, exists: !!x.exists, free: x.free || 0, nested: (x.nested || []).map(n => String(n).normalize('NFC')),
                 id: String(x.id || ''), chain: Array.isArray(x.chain) ? x.chain.map(String) : [] }; });
-            _consTargets = (r.targets || []).filter(x => x.exists);
-            if (_consWantAdd) {
-                _consWantAdd = false;
+            if (fresh) _consTargets = (r.targets || []).filter(x => x.exists);
+            const targets = (r.targets || []).filter(x => x.exists);
+            if (_consAddReq && req === _consAddReq) {
+                _consAddReq = 0;
                 let added = 0;
                 // 모을 곳을 먼저 정한다 — 그 자리는 받은 곳 목록에 꺼서 넣는다(켜 두면 겹침으로 막힌다)
                 // ★ 후보가 갈리지 않으면(진짜 정한 탭이 없음 · 쓰는 탭 수와 받은 자료가 같음) 고르지 않는다 — 사용자가 고른다
-                if (!consConf.target && _consTargets[0] && !r.ambiguous) consConf.target = _consNorm(_consTargets[0].path);
-                else if (!consConf.target && _consTargets.length) appendLog('모을 곳 후보가 하나로 갈리지 않아 고르지 않았습니다 — 후보를 누르거나 찾아보기로 고르십시오', 'warning', 'consolidate');
+                if (!consConf.target && targets[0] && !r.ambiguous) consConf.target = _consNorm(targets[0].path);
+                else if (!consConf.target && targets.length) appendLog('모을 곳 후보가 하나로 갈리지 않아 고르지 않았습니다 — 후보를 누르거나 찾아보기로 고르십시오', 'warning', 'consolidate');
                 (r.roots || []).forEach(x => {
                     // 폴더가 없는 곳(한 번도 받지 않은 탭 경로)은 넣지 않는다. 빠진 디스크는 넣되 꺼 둔다(붙인 뒤 켜면 된다)
                     if (!x.exists && x.present) return;
@@ -8036,8 +8046,12 @@
             try { renderOrganizeAccounts(); } catch (e) {}
         }
         function _consRepathPlan() {
-            const last = consConf.last;
-            if (!last || !last.runId || last.undone || !Array.isArray(last.sources) || !Array.isArray(last.platforms)) return null;
+            const L0 = consConf.last;
+            if (!L0 || !L0.runId || L0.undone || !Array.isArray(L0.sources) || !Array.isArray(L0.platforms)) return null;
+            // ★ 걸은 받은 곳만 — 도우미는 걸은 곳만 sources 로 보내고, 빠진 디스크 · 읽지 못한 곳은 skipped 로 따로 보낸다. 그런 곳을 쓰던
+            //   탭 · 감시까지 모을 곳으로 바꾸면 합치지 않은 곳의 장부 · 표시를 두고 빈 모을 곳에 처음부터 다시 받았다(검토 6회차)
+            const skip = Array.isArray(L0.skipped) ? L0.skipped : [];
+            const last = Object.assign({}, L0, { sources: L0.sources.filter(x => !skip.some(k => _consSame(_consExpand(k, L0.home || _consHome), _consExpand(x, L0.home || _consHome)))) });
             // ★ 모을 곳에 아무것도 두지 않은 판(같음뿐 · 만든 폴더뿐)으로는 바꾸지 않는다(검토 5회차)
             if (last.did === false) return null;
             const t = _consNorm(last.target), home = last.home || _consHome;
@@ -8237,7 +8251,10 @@
                         mode: ev.mode || (keep ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode)), at: Date.now(), stopped: true, undone: false,
                         sources: Array.isArray(ev.sources) ? ev.sources.slice() : (keep && prev.sources) || null,
                         platforms: Array.isArray(ev.platforms) ? ev.platforms.slice() : (keep && prev.platforms) || null,
-                        home: ev.home || (keep && prev.home) || '', did: !!(keep && prev.did) };
+                        home: ev.home || (keep && prev.home) || '',
+                        // ★ 이어 하기는 도우미가 일지로 잰 것(앞 판이 놓은 것) — 'done' 전에 끊긴 판도 놓은 것이 있으면 did(검토 6회차)
+                        did: ev.did === true || !!(keep && prev.did),
+                        skipped: Array.isArray(ev.skipped) ? ev.skipped.slice() : [] };
                     consolidateSave();
                     _consButtons();
                 }
@@ -8302,12 +8319,17 @@
                     } else if (ev.runId) {
                         const prev = consConf.last && consConf.last.runId === ev.runId ? consConf.last : null;
                         // 모을 곳에 무엇을 두었나(놓음 · 장부 · 숨은 장부 · 옮기기의 휴지통) — 이어 하기는 앞 부분의 것도
-                        const did = !!(c.placed || c.merged || c.unions || c.trashed) || !!(prev && prev.did);
+                        //   ★ 도우미가 일지 전체로 잰 did 를 먼저 — 'done' 전에 끊긴 판을 이어 하면 이번 숫자는 0(앞 판이 다 놓음)이라
+                        //     저장 경로 바꾸기가 숨고 막혔다(검토 6회차)
+                        const did = ev.did === true || !!(c.placed || c.merged || c.unions || c.trashed) || !!(prev && prev.did);
                         consConf.last = { runId: ev.runId, target: prev ? prev.target : _consNorm(consConf.target),
                             mode: prev ? prev.mode : ((_consPlan && _consPlan.mode) || consConf.mode), at: Date.now(), stopped: !!ev.stopped, undone: false,
                             sources: Array.isArray(ev.sources) ? ev.sources.slice() : (prev && prev.sources) || null,
                             platforms: Array.isArray(ev.platforms) ? ev.platforms.slice() : (prev && prev.platforms) || null,
-                            home: ev.home || (prev && prev.home) || '', did: did };
+                            home: ev.home || (prev && prev.home) || '', did: did,
+                            skipped: Array.isArray(ev.skipped) ? ev.skipped.slice() : (prev && prev.skipped) || [] };
+                        if (Array.isArray(ev.skipped) && ev.skipped.length)
+                            appendLog('살피지 못한 받은 곳(빠진 디스크 · 읽을 수 없음)은 합치지 않았고 저장 경로 바꾸기에서도 뺍니다 — ' + _orgEsc(ev.skipped.join(' · ')), 'warning', 'consolidate');
                     }   // runId 없는 끝(내림 · 실패) — 'start' 가 적은 '멈춤' 을 그대로 둔다(이어 하기로 마저)
                     _consPrevLast = undefined;
                     if (ev.stopped) appendLog('합치기를 멈췄습니다 — <b>이어 하기</b> 로 마저 끝낼 수 있습니다' + (ev.why ? ' (' + _orgEsc(ev.why) + ')' : ''), 'warning', 'consolidate');

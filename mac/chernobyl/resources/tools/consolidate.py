@@ -399,8 +399,8 @@ def trash_dir_for(path: str) -> str:
     return os.path.join(cur, '.Trashes', str(os.getuid()))
 
 
-def to_trash(path: str) -> str:
-    """받은 곳의 파일을 휴지통으로(이름 바꾸기만 — 같은 이름이 있으면 'name (2)'). 옮긴 자리를 돌려준다. 못 하면 OSError."""
+def trash_slot(path: str) -> str:
+    """path 를 보낼 휴지통 자리(같은 이름이 있으면 'name (2)' …) — 아직 옮기지 않는다. 못 하면 OSError."""
     d = trash_dir_for(path)
     os.makedirs(d, exist_ok=True)
     if os.stat(d).st_dev != os.lstat(path).st_dev:
@@ -409,9 +409,21 @@ def to_trash(path: str) -> str:
     k = 1
     while True:
         cand = os.path.join(d, org.numbered(name, k))
-        if not os.path.lexists(cand) and org.publish(path, cand):
+        if not os.path.lexists(cand):
             return cand
         k += 1
+
+
+def to_trash(path: str, note=None) -> str:
+    """받은 곳의 파일을 휴지통으로(이름 바꾸기만 — 같은 이름이 있으면 'name (2)'). 옮긴 자리를 돌려준다. 못 하면 OSError.
+    ★ note(자리) — 옮기기 '전에' 그 자리를 일지에 적게 한다(검토 6회차: 옮긴 뒤 적기 전에 죽으면 이어 하기가 그 일을 버려, 되돌리기가
+      휴지통의 그 파일을 찾지 못했다). 옮기는 사이 그 자리가 생기면 다음 자리를 다시 적고 그리로 옮긴다."""
+    while True:
+        cand = trash_slot(path)
+        if note:
+            note(cand)
+        if org.publish(path, cand):
+            return cand
 
 
 def _in_trash(path: str) -> bool:
@@ -1230,6 +1242,7 @@ class Plan:
         self.planned: dict = {}     # 맞춘 경로(pkey) → (받은 곳 경로, stat) — 이번에 둘 것
         self.hc: dict = {}          # 경로 → (크기, 시각, inode, 지문)
         self.alive: list = []
+        self.walked: list = []       # 실제로 걸은 받은 곳(살아 있고 읽힌 곳) — '저장 경로 바꾸기' 는 이것만(검토 6회차)
         self.last_emit = 0.0
         self.tchecked: set = set()   # 링크 · 겹침을 본 모을 곳 안의 폴더
         self.same_noop = 0           # 같은 바이트라 할 일이 없는 파일(복사) — 실행의 'same' 에 그대로 센다(옮기기는 실행 때 확인하며 센다)
@@ -1531,6 +1544,7 @@ class Plan:
             except OSError as ex:
                 self.flags['denied'].append({'path': s['path'], 'why': str(ex.strerror or ex)})
                 continue
+            self.walked.append(s)
             for n in names:
                 if n.startswith('.'):
                     continue
@@ -1774,15 +1788,23 @@ class Runner:
         if contains(self.target, src):
             self.keep_src(src, '모을 곳 안의 파일입니다')
             return False
-        seq = self.j.start(what, src=src, hash=h)
+        seqs = []
+
+        def note(cand: str) -> None:
+            # ★ 보낼 자리를 옮기기 전에 적는다(start 의 dst) — 옮긴 뒤 끊겨도 이어 하기가 그 자리로 '끝남' 을 적는다(검토 6회차)
+            if not seqs:
+                seqs.append(self.j.start(what, src=src, hash=h, dst=cand))
+            else:
+                self.j.put(seq=seqs[0], dst=cand)
         try:
-            dst = to_trash(src)
+            dst = to_trash(src, note)
         except OSError as ex:
-            self.j.void(seq, why=str(ex.strerror or ex))
+            if seqs:
+                self.j.void(seqs[0], why=str(ex.strerror or ex))
             self.c['kept_source'] += 1
             self.err('휴지통으로 옮기지 못해 받은 곳에 그대로 둡니다 — %s (%s)' % (src, ex.strerror or ex))
             return False
-        self.j.done(seq, dst=dst)
+        self.j.done(seqs[0], dst=dst)
         self.c['trashed'] += 1
         return True
 
@@ -1927,7 +1949,8 @@ class Runner:
                 self.keep_src(src, '모을 곳의 파일과 같은 파일입니다')
             else:
                 try:
-                    trash = to_trash(src)
+                    # ★ 보낼 자리를 먼저 일지에(같은 seq 의 trash) — 보낸 뒤 'done' 전에 끊겨도 이어 하기 · 되돌리기가 찾는다(검토 6회차)
+                    trash = to_trash(src, lambda cand: self.j.put(seq=seq, trash=cand))
                     self.c['trashed'] += 1
                 except OSError as ex:
                     self.c['kept_source'] += 1
@@ -2156,11 +2179,31 @@ def _finish(ok: bool, counts: dict, why: str = '', **kw) -> dict:
     return ev
 
 
-def _run_info(cfg: dict) -> dict:
+_DID_OPS = ('copy', 'move', 'merge', 'union', 'trash')
+
+
+def _journal_did(jpath: str) -> bool:
+    """이 판(앞의 끊긴 부분 포함)이 모을 곳에 무엇을 두었나 — 일지의 끝난 놓기 · 장부 합치기 · 숨은 장부 · 옮기기의 휴지통.
+    ★ 이어 하기의 숫자는 이번 부분의 것뿐이다 — 'done' 전에 끊긴 판을 이어 하면 0 이라 화면이 '한 일 없음' 으로 보았다(검토 6회차)."""
+    _metas, ents = read_journal(jpath)
+    return any(e.get('state') == 'done' and not e.get('undone') and e.get('op') in _DID_OPS for e in ents.values())
+
+
+def _run_info(cfg: dict, plan=None, jpath: str = '') -> dict:
     """화면이 '마지막 합치기' 로 적어 둘 것 — 이 판의 받은 곳 · 플랫폼(이어 하기는 기록의 것)과 홈(탭 경로의 '~' 를 풀어 견주게).
-    '저장 경로 바꾸기' 는 이것으로 이 판의 받은 곳을 쓰던 탭만 고친다(검토 2026-12-11)."""
-    return {'sources': [s['path'] for s in cfg.get('sources') or []], 'platforms': list(cfg.get('platforms') or []),
+    '저장 경로 바꾸기' 는 이것으로 이 판의 받은 곳을 쓰던 탭만 고친다(검토 2026-12-11).
+    ★ sources 는 이 부분이 실제로 걸은 곳만 — 빠진 디스크 · 읽지 못한 곳은 skipped 로 따로(검토 6회차: 걷지 않은 NAS 를 쓰던 탭 ·
+      감시까지 모을 곳으로 바꿔, 그 NAS 의 장부 · 표시 없이 처음부터 다시 받았다). 이어 하기는 마지막 부분이 다시 걷는다 — 그때
+      빠진 곳은 다 합치지 못했으니 뺀다. did — 일지 전체로 잰 '모을 곳에 둔 것이 있나'."""
+    walked = plan.walked if plan is not None else (cfg.get('sources') or [])
+    info = {'sources': [s['path'] for s in walked], 'platforms': list(cfg.get('platforms') or []),
             'home': os.path.expanduser('~')}
+    if plan is not None:
+        seen = {s['path'] for s in walked}
+        info['skipped'] = [s['path'] for s in cfg.get('sources') or [] if s['path'] not in seen]
+    if jpath:
+        info['did'] = _journal_did(jpath)
+    return info
 
 
 def cmd_plan(cfg: dict) -> dict:
@@ -2199,7 +2242,7 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
     j.sync()
     # ★ 기록을 만든 바로 뒤에 알린다 — 앱이 끝나거나(도우미를 내림) 멈춤이 늦어 'done' 이 오지 않아도 화면이 이 판을 '멈춘 마지막 합치기'
     #   로 적어 둔다(검토 2026-12-11: 끊긴 판 대신 앞 판을 이어 하기 · 되돌리기 했다)
-    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode, **_run_info(cfg))
+    emit('start', runId=run_id, cmd='resume' if resume_path else 'run', target=t, mode=p.mode, **_run_info(cfg, p, jpath))
     if made_target:
         j.once('mkdir', dst=t)
     r = Runner(p, run_id, j, ents)
@@ -2252,11 +2295,11 @@ def cmd_run(cfg: dict, run_id: str = '', resume_path: str = '', pre_counts=None)
         return _finish(r.c['errors'] == 0, r.c, '' if not r.c['errors'] else '문제 %d개 — 로그를 보십시오' % r.c['errors'],
                        cmd='run', empty=True)
     if r.halt:
-        return _finish(False, r.c, r.halt, cmd='run', runId=run_id, stopped=True, **_run_info(cfg))
+        return _finish(False, r.c, r.halt, cmd='run', runId=run_id, stopped=True, **_run_info(cfg, p, jpath))
     if STOP.is_set():
-        return _finish(False, r.c, '중지했습니다 — 이어 하기로 끝낼 수 있습니다', cmd='run', runId=run_id, stopped=True, **_run_info(cfg))
+        return _finish(False, r.c, '중지했습니다 — 이어 하기로 끝낼 수 있습니다', cmd='run', runId=run_id, stopped=True, **_run_info(cfg, p, jpath))
     return _finish(r.c['errors'] == 0, r.c, '' if not r.c['errors'] else '문제 %d개 — 로그를 보십시오' % r.c['errors'],
-                   cmd='resume' if resume_path else 'run', runId=run_id, **_run_info(cfg))
+                   cmd='resume' if resume_path else 'run', runId=run_id, **_run_info(cfg, p, jpath))
 
 
 def _find_journal(target: str, run_id: str, want: str):
@@ -2313,9 +2356,13 @@ def cmd_resume(cfg: dict) -> dict:
             if op in ('copy', 'move'):
                 if dst and os.path.isfile(dst) and not os.path.islink(dst) and hc.hash(dst) == h:
                     trash = ''
+                    rec = e.get('trash') or ''   # 휴지통으로 보내기 전에 적어 둔 자리(보낸 뒤 끊겼을 수 있다)
                     if op == 'move' and e.get('how') == 'copy' and os.path.isfile(e['src']) and hc.hash(e['src']) == h \
                             and not same_file(e['src'], dst) and not contains(t, e['src']):
-                        trash = to_trash(e['src'])
+                        trash = to_trash(e['src'], lambda cand, s=seq: j.put(seq=s, trash=cand))
+                    elif op == 'move' and rec and not os.path.lexists(e.get('src', '')) and os.path.isfile(rec) \
+                            and not os.path.islink(rec) and hc.hash(rec) == h:
+                        trash = rec
                     j.put(seq=seq, state='done', trash=trash, resumed=True)
                     j.real += 1
                     fixed += 1
@@ -2331,6 +2378,17 @@ def cmd_resume(cfg: dict) -> dict:
                     j.real += 1
                     fixed += 1
                 else:
+                    j.void(seq, resumed=True)
+            elif op == 'trash':
+                # ★ 받은 곳의 파일을 휴지통으로 보내다 끊겼다 — start 에 적어 둔 자리(dst)에 같은 지문으로 있고 받은 곳에 없으면 보낸 것이다.
+                #   '끝남' 으로 그 자리를 적어 되돌리기가 돌려놓게 한다(검토 6회차: 버려서 그 파일이 휴지통에만 남았다)
+                if dst and not os.path.lexists(e.get('src', '')) and os.path.isfile(dst) and not os.path.islink(dst) and hc.hash(dst) == h:
+                    j.put(seq=seq, state='done', dst=dst, resumed=True)
+                    j.real += 1
+                    fixed += 1
+                else:
+                    if not os.path.lexists(e.get('src', '')):
+                        log('휴지통으로 보내다 끊긴 파일을 받은 곳에서도, 적어 둔 휴지통 자리에서도 찾지 못했습니다 — %s' % e.get('src', ''), 'warning')
                     j.void(seq, resumed=True)
             elif op == 'mark':
                 # 걸음 표시를 이 판 폴더로 옮기다 끊겼다 — 옮겨졌으면 끝난 것으로(되돌리기가 돌려놓게)
@@ -2516,8 +2574,37 @@ def cmd_undo(cfg: dict) -> dict:
                 jf.close()
                 return _finish(False, c, '다른 합치기가 같은 곳을 쓰고 있습니다 — 끝난 뒤 다시 하십시오', cmd='undo')
     restored_dst = set()
+    tried_trash = set()   # 이 되돌리기가 이미 본 'trash' 일(장부 사슬을 보기 전에 먼저 돌려놓은 것 포함)
     mkdirs, lockfiles, marks = [], [], []
     stopped = False
+
+    def undo_trash(seq: int, e: dict) -> None:
+        """휴지통으로 보낸 받은 곳의 파일을 제자리로. OSError 는 부른 쪽이(잠깐의 문제)."""
+        tried_trash.add(seq)
+        src, dst, h = e.get('src', ''), e.get('dst', ''), e.get('hash', '')
+        if os.path.lexists(src) and same(src, h) and not (dst and os.path.lexists(dst)):
+            done_seq(seq)      # 이미 제자리(앞 되돌리기가 돌려놓고 끊겼다)
+        elif os.path.lexists(src):
+            conflict('받은 곳에 같은 이름이 생겼습니다', src)
+        elif dst and same(dst, h) and put_back(dst, src, h):
+            c['restored'] += 1
+            done_seq(seq)
+        else:
+            conflict('휴지통에서 찾지 못했습니다', dst or src)
+
+    def restore_copy(b: str, dst: str) -> bool:
+        """떠 둔 원본 b 를 비어 있는 dst 자리에 복사해 둔다(임시 파일 → 이름 달기 · 덮지 않는다)."""
+        tmp = os.path.join(os.path.dirname(dst), '%s%d.part' % (UNDO_TMP, os.getpid()))
+        _unlink_quiet(tmp)
+        try:
+            org.clone_or_copy(b, tmp)
+            if not org.publish(tmp, dst):
+                _unlink_quiet(tmp)
+                return False
+        except BaseException:
+            _unlink_quiet(tmp)
+            raise
+        return True
     try:
         for seq in sorted(live, reverse=True):
             # ★ 멈춤 — 일 하나마다 본다. 예전엔 보지 않아 큰 파일 복사가 InterruptedError 로 실패한 채 'undo done' 을 적어
@@ -2577,15 +2664,8 @@ def cmd_undo(cfg: dict) -> dict:
                     else:
                         conflict('합친 뒤 바뀌었거나 없어졌습니다', dst, dst)
                 elif op == 'trash':
-                    if os.path.lexists(src) and same(src, h) and not (dst and os.path.lexists(dst)):
-                        done_seq(seq)      # 이미 제자리(앞 되돌리기가 돌려놓고 끊겼다)
-                    elif os.path.lexists(src):
-                        conflict('받은 곳에 같은 이름이 생겼습니다', src)
-                    elif dst and same(dst, h) and put_back(dst, src, h):
-                        c['restored'] += 1
-                        done_seq(seq)
-                    else:
-                        conflict('휴지통에서 찾지 못했습니다', dst or src)
+                    if seq not in tried_trash:
+                        undo_trash(seq, e)
                 elif op in ('merge', 'union'):
                     gk = ukey(dst)
                     if gk in restored_dst:
@@ -2601,11 +2681,32 @@ def cmd_undo(cfg: dict) -> dict:
                     # ★ 합친 장부에는 받은 곳에서 온 줄이 들어 있다 — 받은 곳 것이 그대로(같은 지문) 있을 때만 원본으로 되돌린다.
                     #   (옮기기면 받은 곳 것은 휴지통에서 먼저 돌아와 있다 — 기록을 거꾸로 되돌린다.) 받은 곳 것이 없거나 바뀌었으면
                     #   합친 장부가 그 줄의 유일한 사본일 수 있다 — 두고 알린다
+                    # ★ 옮기기면 이 장부에 합친 받은 곳 장부들이 모두 휴지통에서 돌아와 있어야 한다 — 거꾸로 되돌리면 앞 받은 곳(A)의
+                    #   'trash' 는 seq 가 낮아 아직 돌려놓지 않았다. 사슬을 보기 전에 이 무리의 받은 곳 'trash' 를 먼저 돌려놓는다
+                    #   (검토 6회차: 두 받은 곳 이상을 합친 장부는 늘 '받은 곳 장부가 없음' 으로 남고 되돌리기는 끝남으로 적혔다)
+                    gsrcs = {_nfc(x.get('src', '')): x['seq'] for x in group if x.get('src')}
+                    for ts in sorted(live, reverse=True):
+                        y = live[ts]
+                        if y.get('op') == 'trash' and ts not in tried_trash and not y.get('undone') \
+                                and _nfc(y.get('src', '')) in gsrcs and ts > gsrcs[_nfc(y.get('src', ''))]:
+                            undo_trash(ts, y)
                     srcs_ok = all((not x.get('shash') and os.path.lexists(x.get('src', ''))) or same(x.get('src', ''), x.get('shash', ''))
                                   for x in group)
                     if broken:
                         conflict('합친 사이 장부가 다른 까닭으로 바뀌었습니다(멈춘 뒤 수집 등) — 원본으로 덮지 않고 지금 장부를 두었습니다'
                                  '(원본: %s)' % ' · '.join(dict.fromkeys(x.get('backup', '') for x in group if x.get('backup'))), dst, dst)
+                    elif not os.path.lexists(dst):
+                        # ★ 장부가 제자리에 없다 — 앞 되돌리기가 합친 장부를 휴지통으로 보낸 뒤 원본을 두기 전에 끊겼다(undoing 에 보낸 자리).
+                        #   떠 둔 원본이 그대로면 그것을 둔다(되돌리기를 마저). 아니면 휴지통의 합친 장부를 제자리로. 없는 장부를 '합친 뒤
+                        #   바뀌었다' 로 알리고 끝남으로 적지 않는다(검토 6회차: 수집기가 장부 없이 계정을 처음부터 다시 받았다)
+                        trashed = next((x.get('undoing') for x in reversed(group) if x.get('undoing')), '')
+                        if b and same(b, first.get('before', '')) and restore_copy(b, dst):
+                            c['restored'] += 1
+                            done_seq(*[x['seq'] for x in group])
+                        elif trashed and same(trashed, e.get('after', '')) and put_back(trashed, dst, e.get('after', '')):
+                            conflict('떠 둔 원본이 없거나 바뀌어 합친 장부를 휴지통에서 제자리로 돌려놓았습니다', dst, dst)
+                        else:
+                            conflict('장부가 제자리에 없고 떠 둔 원본 · 합친 장부도 찾지 못했습니다(원본: %s)' % b, dst, dst)
                     elif first.get('before') and same(dst, first.get('before', '')) and not same(dst, e.get('after', '')):
                         done_seq(*[x['seq'] for x in group])   # 이미 원본으로 돌아와 있다(앞 되돌리기가 돌려놓고 끊겼다)
                     elif not same(dst, e.get('after', '')):
@@ -2617,9 +2718,19 @@ def cmd_undo(cfg: dict) -> dict:
                     else:
                         tmp = os.path.join(os.path.dirname(dst), '%s%d.part' % (UNDO_TMP, os.getpid()))
                         _unlink_quiet(tmp)
+
+                        def note(cand: str, gseq=e['seq']) -> None:
+                            # ★ 합친 장부를 보낼 휴지통 자리를 보내기 전에 적고 디스크까지 내린다 — 보낸 뒤 원본을 두기 전에 끊기면 다음
+                            #   되돌리기가 이것으로 마저 한다(검토 6회차)
+                            jf.write(json.dumps({'seq': gseq, 'undoing': cand, 't': round(time.time(), 3)}, ensure_ascii=False) + '\n')
+                            jf.flush()
+                            try:
+                                os.fsync(jf.fileno())
+                            except OSError:
+                                pass
                         try:
                             org.clone_or_copy(b, tmp)   # ★ 멈춤(InterruptedError) · 디스크 문제여도 임시 파일을 남기지 않는다
-                            discard(dst)                # 합친 장부도 아주 지우지 않는다 — 휴지통으로
+                            to_trash(dst, note)         # 합친 장부도 아주 지우지 않는다 — 휴지통으로
                         except BaseException:
                             _unlink_quiet(tmp)
                             raise

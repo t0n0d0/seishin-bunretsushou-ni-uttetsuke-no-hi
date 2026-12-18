@@ -24259,12 +24259,17 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
                                                                          ? r.value("name").toString() : r.value("target").toString()), false);
     }
     // 화면이 함께 보낸 곳 — 지금 목록 · 모을 곳 · 아직 저장되지 않은 탭 경로(칸에 막 친 값)
-    for (const QJsonValue &v : QJsonDocument::fromJson(extraJson.toUtf8()).array()) {
+    //   ★ {req, extra:[…]} 로 오면 req 를 답에 그대로 돌려준다 — 잼은 스레드마다 따로 끝나 답의 차례가 부른 차례가 아니다. 화면은 이것으로
+    //     '앱이 아는 곳 불러오기' 의 답을 가린다(검토 6회차: 그 사이 다른 잼이 시작되면 불러오기의 답을 버렸다). 옛 꼴(배열)도 받는다
+    const QJsonDocument extraDoc = QJsonDocument::fromJson(extraJson.toUtf8());
+    const QJsonValue req = extraDoc.isObject() ? extraDoc.object().value("req") : QJsonValue();
+    const QJsonArray extraArr = extraDoc.isObject() ? extraDoc.object().value("extra").toArray() : extraDoc.array();
+    for (const QJsonValue &v : extraArr) {
         const QJsonObject o = v.toObject();
         // 화면이 기본값 그대로라고 한 탭 칸(default)은 '쓰는 곳' 으로 세지 않는다
         add(o.value("path").toString(), o.value("label").toString().left(80), o.value("tab").toBool() && !o.value("default").toBool());
     }
-    QThread *t = QThread::create([this, items]() {
+    QThread *t = QThread::create([this, items, req]() {
         QJsonArray roots;
         // 모을 곳 후보 — 진짜 정한 탭이 쓰는 저장 경로. 차례: 쓰는 탭 수 → 그 아래 <플랫폼>/ 에 실제로 받은 계정(폴더 · 파일) 수.
         //   ★ 둘 다 같으면(또는 정한 탭이 없으면) 갈리지 않는다(ambiguous) — 화면이 모을 곳을 저절로 고르지 않는다(검토 2026-12-11)
@@ -24341,7 +24346,8 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
         for (const Cand &c : cands) targets.append(c.o);
         const bool ambiguous = cands.isEmpty() || cands.first().uses == 0
             || (cands.size() > 1 && cands.at(1).uses == cands.first().uses && cands.at(1).data == cands.first().data);
-        const QJsonObject res{{"roots", roots}, {"targets", targets}, {"ambiguous", ambiguous}};
+        QJsonObject res{{"roots", roots}, {"targets", targets}, {"ambiguous", ambiguous}};
+        if (!req.isUndefined() && !req.isNull()) res["req"] = req;
         runJs(QStringLiteral("window.onConsolidateRoots && onConsolidateRoots(%1)")
                   .arg(Common::jsStringLiteral(QString::fromUtf8(QJsonDocument(res).toJson(QJsonDocument::Compact)))));
     });

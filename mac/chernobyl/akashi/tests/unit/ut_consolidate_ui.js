@@ -3,6 +3,8 @@
 // 검토 5회차(2026-12-17): 5 한 일 없는 판은 '저장 경로 바꾸기' 를 숨김 · 6 정리하기 받은 곳도 바꿈(되돌리면 예전으로) ·
 //   7 같은 곳 · 겹침은 글자 그대로 + 백엔드의 정체(id · chain) · 8 内閣会 기본 경로는 内閣会 플랫폼을 합쳤을 때만 ·
 //   9 内閣会 감시의 예전 경로는 실제로 받던 곳(빈 값이면 기본)으로 적고 되돌릴 때 도는 内閣会에도 넘김
+// 검토 6회차(2026-12-18): 10 걷지 않은(빠진 디스크) 받은 곳을 쓰던 탭 · 감시는 바꾸지 않음 · 11 'done' 전에 끊긴 판을 이어 하면
+//   did 는 도우미가 일지로 잰 것 · 12 '앱이 아는 곳 불러오기' 의 답을 다른 잼이 가로채지 않음(요청 번호)
 
 function check(name, ok, detail) {
     print((ok ? '  ✔ ' : '  ✘ ') + name + (ok || detail === undefined ? '' : '  — ' + JSON.stringify(detail)));
@@ -20,7 +22,11 @@ function reset() {
     el('cons-after').hidden = true;
 }
 function ev(o) { _consRunning = true; _consCmd = o.cmd; consolidateEvent(JSON.stringify(o)); }
-function roots(list, add) { _consWantAdd = !!add; onConsolidateRoots(JSON.stringify({ roots: list, targets: [], ambiguous: true })); }
+function roots(list, add) {   // 불러오기(add)의 답처럼 — 그 요청 번호를 달아 보낸다
+    let req;
+    if (add) { _consAddReq = ++_consReqSeq; req = _consAddReq; }
+    onConsolidateRoots(JSON.stringify({ roots: list, targets: [], ambiguous: true, req: req }));
+}
 
 // ── 7. 같은 곳 · 겹침 — 외장(대소문자 구분)의 Save · save 는 다른 두 폴더, 내장(구분 안 함)의 Save · save 는 백엔드가 같은 id 로
 reset();
@@ -121,4 +127,73 @@ naikakukaiWatches = [{ platform: 'niconico', target: '7', path: '/T' }];
 consConf.last = { runId: 'r8', target: '/T', home: '/H', undone: true, repath: { target: '/T', tabs: [], watches: [{ platform: 'niconico', target: '7', from: '' }] } };
 _consRepathRestore(consConf.last, 0);
 check('9 옛 기록(빈 값)도 실제로 받던 곳(니코동 탭 경로)으로', naikakukaiWatches[0].path === '/N', naikakukaiWatches);
+
+// ── 10. 걷지 않은 받은 곳(빠진 NAS) — 도우미가 sources 에서 빼고 skipped 로 보낸다. 그 곳을 쓰던 탭 · 감시는 바꾸지 않는다
+reset();
+el('twitter-path').value = '/A';
+el('bsky-path').value = '/Volumes/FakeNAS/DL';
+naikakukaiWatches = [{ platform: 'bluesky', target: 'bob', path: '/Volumes/FakeNAS/DL' }, { platform: 'twitter', target: 'al', path: '/A' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r10', target: '/T', mode: 'move', sources: ['/A'], skipped: ['/Volumes/FakeNAS/DL'], platforms: ['twitter', 'bluesky'], home: '/H' });
+ev({ ev: 'done', cmd: 'run', ok: true, runId: 'r10', counts: { placed: 1 }, sources: ['/A'], skipped: ['/Volumes/FakeNAS/DL'], platforms: ['twitter', 'bluesky'], home: '/H', did: true });
+CONFIRMS.length = 0;
+consolidateRepath();
+check('10 걷지 않은 받은 곳(빠진 NAS)을 쓰던 블루스카이 탭 · 内閣会 감시는 그대로 · 걸은 곳(/A)의 것만 모을 곳으로',
+      el('bsky-path').value === '/Volumes/FakeNAS/DL' && naikakukaiWatches[0].path === '/Volumes/FakeNAS/DL'
+      && el('twitter-path').value === '/T' && naikakukaiWatches[1].path === '/T' && !/FakeNAS/.test(CONFIRMS[0] || ''),
+      [el('bsky-path').value, naikakukaiWatches, CONFIRMS]);
+// 옛 꼴(sources 에 함께 든 채 skipped 로도 온 기록)도 빼고 본다
+consConf.last = { runId: 'r10b', target: '/T', mode: 'move', at: 1, stopped: false, undone: false, sources: ['/A', '/Volumes/FakeNAS/DL'],
+                  skipped: ['/Volumes/FakeNAS/DL'], platforms: ['twitter', 'bluesky'], home: '/H', did: true };
+el('bsky-path').value = '/Volumes/FakeNAS/DL';
+const p10 = _consRepathPlan();
+check('10 skipped 에 든 곳은 sources 에 있어도 바꾸지 않는다', !p10.tabs.some(x => x.id === 'bsky-path') && !p10.watches.some(w => w.target === 'bob'), p10);
+
+// ── 11. 'done' 전에 끊긴 판(start 만 옴) → 이어 하기 — 이번 숫자는 0 이지만 도우미가 일지로 잰 did 로 '저장 경로 바꾸기' 가 보인다
+reset();
+el('twitter-path').value = '/A';
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r11', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+_consRunning = false;   // 도우미가 'done' 없이 내려감
+check('11 (준비) start 만 온 판은 did=false', consConf.last.runId === 'r11' && consConf.last.did === false, consConf.last);
+ev({ ev: 'start', cmd: 'resume', runId: 'r11', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: true });
+check('11 이어 하기의 start 가 일지로 잰 did 를 적는다', consConf.last.did === true, consConf.last);
+ev({ ev: 'done', cmd: 'resume', ok: true, runId: 'r11', counts: { placed: 0, same: 3 }, sources: ['/A'], platforms: ['twitter'], home: '/H', did: true });
+CONFIRMS.length = 0;
+const vis11 = el('cons-after').hidden === false;
+consolidateRepath();
+check("11 이어 하기 끝 — 숫자는 0 이어도 '저장 경로 바꾸기' 가 보이고 바꾼다", vis11 && consConf.last.did === true && el('twitter-path').value === '/T',
+      [vis11, consConf.last, el('twitter-path').value, LOGS]);
+
+// ── 12. '앱이 아는 곳 불러오기' 의 답이 오기 전에 다른 잼(모을 곳 바꿈 · 탭 바꿈)이 시작돼도 그 답을 버리지 않는다
+reset();
+var SENT = [];
+backend = { consolidateSuggestRoots(j) { SENT.push(JSON.parse(j)); } };
+const R12 = [{ path: '/S1', label: '트위터', exists: true, present: true, id: '9:1', chain: ['9:1'] },
+             { path: '/S2', label: '유튜브', exists: true, present: true, id: '9:2', chain: ['9:2'] }];
+const reply = (req, list) => onConsolidateRoots(JSON.stringify({ roots: list || R12, targets: [], ambiguous: true, req: req }));
+consolidateLoadSuggest();
+consolidateSetTarget('/T');
+consolidateOnOpen();
+check('12 (준비) 요청마다 다른 번호를 붙여 보낸다', SENT.length === 3 && SENT.every(x => typeof x.req === 'number' && Array.isArray(x.extra))
+      && new Set(SENT.map(x => x.req)).size === 3, SENT);
+reply(SENT[2].req); reply(SENT[1].req);
+check('12 다른 잼의 답은 넣지 않는다', consConf.sources.length === 0, consConf.sources);
+reply(SENT[0].req);
+check('12 늦게 온 불러오기의 답은 넣는다(그 사이 다른 잼이 시작돼도)', consConf.sources.map(s => s.path).join(',') === '/S1,/S2'
+      && LOGS.some(l => l.indexOf('새로 넣은 곳 2곳') >= 0), [consConf.sources, LOGS]);
+reply(SENT[0].req);
+check('12 같은 답이 두 번 와도 한 번만', consConf.sources.length === 2, consConf.sources);
+// 차례대로 온 경우도
+reset(); SENT.length = 0;
+consolidateLoadSuggest(); consolidateSetTarget('/T');
+reply(SENT[0].req); reply(SENT[1].req);
+check('12 보낸 차례로 와도 넣는다', consConf.sources.length === 2, consConf.sources);
+// 늦게 온 옛 답이 새 답의 잰 값을 덮지 않는다
+reset(); SENT.length = 0;
+consolidateSetTarget('/T'); consolidateOnOpen();
+reply(SENT[1].req, [{ path: '/S1', exists: true, present: true, free: 200 }]);
+reply(SENT[0].req, [{ path: '/S1', exists: false, present: false, free: 0 }]);
+check('12 늦게 온 옛 잼의 답은 새 답의 잰 값(붙어 있나)을 덮지 않는다', _consInfo[_consKeyOf('/S1')].present === true, _consInfo);
+backend = null;
 print('END');
