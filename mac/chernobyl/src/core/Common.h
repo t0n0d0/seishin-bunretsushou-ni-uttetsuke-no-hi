@@ -397,7 +397,7 @@ private:
 // 플랫폼 이름을 합치기의 이름으로(x → twitter · bsky → bluesky · 'twitter#2' → twitter)
 QString consCanonPlatform(const QString &platform);
 // 합치기 'done'(도우미의 끝 신호 JSON)으로 보류 목록을 고친다 — run · resume(옮기기 · 둔 것이 있음): 그 판의 받은 곳을 보류(같은 판의 앞
-//   보류는 바꿈). undo(되돌린 것이 있음): 다 끝났으면 그 판의 보류를 거두고 done 의 repathed(앱이 단 값 — 그 판 뒤에 저장 경로를
+//   보류는 바꾸되 앞 보류의 뿌리 · 다시 켠 감시는 합친다 — 디스크가 빠진 채 이어 해도 빠진 받은 곳은 계속 쉰다 · 검토 12회차). undo(되돌린 것이 있음): 다 끝났으면 그 판의 보류를 거두고 done 의 repathed(앱이 단 값 — 그 판 뒤에 저장 경로를
 //   모을 곳으로 바꿨음)일 때만 모을 곳을 보류 · 멈춘(partial · stopped · failed) 되돌리기는 그 판의 옮기기 보류를 두고 모을 곳 보류를
 //   곁에 단다(검토 11회차). 그 밖(미리 보기 · 복사 · 한 일 없음)은 그대로.
 //   mode — 그 판의 방식(done 에 없을 때 · 앱이 보낸 요청의 값), target — 요청의 모을 곳(done 에 없을 때)

@@ -558,8 +558,8 @@ def regressions2(check, work: Path) -> None:
     # 판 안의 어떤 뜻밖의 예외도(일꾼 하나) 판을 죽이지 않는다 — 세고 · 받은 곳 그대로 · 다음 파일로 · 이어 하기도 마저
     X = R / 'catchall'
     A, T = X / 'A', X / 'T'
-    wb_write(A / 'pixiv' / 'p' / 'p.xlsx', ['ID', 'Title'], [['2', 'b']])
-    wb_write(T / 'pixiv' / 'p' / 'p.xlsx', ['ID', 'Title'], [['1', 'a']])
+    wb_write(A / 'pixiv' / '7_complete.xlsx', ['ID', 'Title'], [['2', 'b']])   # 수집기 장부의 자리(작가 폴더의 엑셀은 첨부 — 장부 아님)
+    wb_write(T / 'pixiv' / '7_complete.xlsx', ['ID', 'Title'], [['1', 'a']])
     mk(A / 'pixiv' / 'p' / 'x1.jpg', b'X1')
     mk(A / 'pixiv' / 'p' / 'x2.jpg', b'X2')
     real_merge = cons.Runner.merge
@@ -577,7 +577,7 @@ def regressions2(check, work: Path) -> None:
         cons.Runner.merge = real_merge
     check('1 판 안의 뜻밖의 예외 — done · 문제 1 · 받은 곳 장부 그대로(휴지통 아님) · 다른 파일은 옮김',
           not crashed and len(done_ev()) == 1 and done['counts']['errors'] == 1 and done['counts']['kept_source'] >= 1
-          and (A / 'pixiv' / 'p' / 'p.xlsx').exists() and 'p.xlsx' not in trashed()
+          and (A / 'pixiv' / '7_complete.xlsx').exists() and '7_complete.xlsx' not in trashed()
           and (T / 'pixiv' / 'p' / 'x1.jpg').exists() and (T / 'pixiv' / 'p' / 'x2.jpg').exists(), (crashed, done.get('counts')))
     check('1 뜻밖의 예외는 error 로그', any('처리하지 못해' in m and 'ValueError' in m for m in logs('error')), logs('error'))
     real_build = cons.build_plan
@@ -666,8 +666,8 @@ def regressions2(check, work: Path) -> None:
             ('both', ['ID', 'Tag', 'Tag'], ['1', 'x', 'y'], ['ID', 'Tag', 'Tag'], ['2', 'first', 'second']),
             ('src', ['ID', 'Title', 'Tag'], ['1', 'T1', 't'], ['ID', 'Title', 'Tag', 'tag '], ['2', 'T2', 'first-tag', 'second-tag'])):
         X = R / ('dup_' + name)
-        s = wb_write(X / 'A' / 'pixiv' / 'acc' / 'a.xlsx', shdr, [srow])
-        t = wb_write(X / 'T' / 'pixiv' / 'acc' / 'a.xlsx', thdr, [trow])
+        s = wb_write(X / 'A' / 'pixiv' / '9_complete.xlsx', shdr, [srow])
+        t = wb_write(X / 'T' / 'pixiv' / '9_complete.xlsx', thdr, [trow])
         sbytes, tbytes = s.read_bytes(), t.read_bytes()
         try:
             cons.merge_rows(str(s), str(t))
@@ -678,7 +678,7 @@ def regressions2(check, work: Path) -> None:
         done, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
         check('7 같은 이름의 칸(%s) — 옮기기여도 받은 곳 장부 그대로 · 모을 곳 그대로 · 옆에 (from A) · 휴지통 아님' % name,
               s.exists() and s.read_bytes() == sbytes and t.read_bytes() == tbytes
-              and (X / 'T' / 'pixiv' / 'acc' / 'a (from A).xlsx').read_bytes() == sbytes
+              and (X / 'T' / 'pixiv' / '9_complete (from A).xlsx').read_bytes() == sbytes
               and done['counts']['trashed'] == 0 and done['counts']['kept_source'] == 1, done['counts'])
     X = R / 'dup_cov'
     wb_write(X / 's.xlsx', ['id', 'Tag', 'Tag'], [['1', 'first', 'second']])
@@ -2637,6 +2637,77 @@ def regressions11(check, work: Path) -> None:
     check('11-4 앞 판도 되돌리면 처음 옆 기록 그대로(표시 없음)', d4['ok'] and json.loads(side.read_text()) == orig, json.loads(side.read_text()))
 
 
+def regressions12(check, work: Path) -> None:
+    """검토 12회차(2026-12-19) — 1 이름 끝이 .xlsx 이기만 하면 장부로 보고 줄로 합쳤다(fanbox 글의 첨부 price_list.xlsx 가 두 판의
+    섞임이 되고 '(2)' 도 없고, 옮기기면 받은 곳 것은 휴지통으로). 이제 수집기 장부의 자리 · 이름만 합치고 나머지는 보통 파일."""
+    R = work / 'regr12'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(rtrash)
+    # is_ledger — 실제 수집기의 저장 자리(그 플랫폼 폴더 아래의 폴더 · 이름)
+    yes = [('twitter', ['alice'], 'alice_complete.xlsx'), ('twitter', ['alice'], 'alice_likes.xlsx'),
+           ('twitter', ['alice', 'profiles', '20260323'], 'alice_profile.xlsx'),
+           ('twitter', ['alice', 'profiles', 'target', 'al2'], 'al2_profile.xlsx'),
+           ('bluesky', ['bob', 'excel'], 'bob_posts.xlsx'), ('bluesky', ['bob', 'excel'], 'blocks.xlsx'),
+           ('instagram', ['carol', 'excel'], 'carol_complete.xlsx'), ('tumblr', ['blog', 'excel'], 'blog_photo.xlsx'),
+           ('tumblr', ['blog'], 'blog.xlsx'), ('spinspin', ['t', 'excel'], 't_complete.xlsx'), ('asked', ['q', 'excel'], 'q_posts.xlsx'),
+           ('discord', ['srv', 'general_1', 'excel'], 'general_messages.xlsx'), ('discord', ['srv', 'general_1'], 'general_tmp.xlsx'),
+           ('pixiv', [], '123_complete.xlsx'), ('pixiv', [], '123_bookmarks_complete.xlsx'),
+           ('fanbox', ['creator'], 'creator_fanbox.xlsx'), ('youtube', ['excel'], 'youtube_video.xlsx'),
+           ('niconico', ['excel'], 'niconico_complete.xlsx'), ('twitter', ['Alice'], 'Alice_COMPLETE.XLSX')]
+    no = [('fanbox', ['creator', 'posts', '123'], 'price_list.xlsx'), ('fanbox', ['creator', 'media', '123'], 'price_list.xlsx'),
+          ('fanbox', ['creator'], 'price_list.xlsx'), ('pixiv', ['123_name'], '123_complete.xlsx'), ('pixiv', [], 'notes.xlsx'),
+          ('twitter', ['alice', 'media'], 'sheet.xlsx'), ('twitter', ['alice', 'complete'], 'a.xlsx'),
+          ('tumblr', ['blog', 'complete'], 'blog.xlsx'), ('discord', ['srv', 'general_1', 'messages'], 'report.xlsx'),
+          ('youtube', ['video'], 'x.xlsx'), ('bluesky', ['bob', 'excel', 'old'], 'bob_posts.xlsx'), ('twitter', ['alice'], 'a.xlsx.txt')]
+    bad = [c for c in yes if not cons.is_ledger(*c)] + [c for c in no if cons.is_ledger(*c)]
+    check('12-1 is_ledger — 수집기 장부의 자리 · 이름만 장부(첨부 · 받은 파일 · 작가 폴더의 엑셀은 아님)', not bad, bad)
+    # 12-2 쉬는 감시 알림(#cons-hold-note)이 '저장 경로 바꾸기 를 누르면' 이라 알린다 — 그 단추가 알림 안에 있어야 한다
+    import re as _re
+    html = (CHERNOBYL / 'resources' / 'html' / 'index.html').read_text(encoding='utf-8')
+    m = _re.search(r'<div class="cons-after" id="cons-hold-note" hidden>(.*?)</div>', html, _re.S)
+    check("12-2 쉬는 감시 알림 안에 '저장 경로 바꾸기' 단추(consolidateRepath)", bool(m) and _re.search(
+        r'<button[^>]*id="cons-hold-repath-btn"[^>]*onclick="consolidateRepath\(\)"', m.group(1)) is not None, m.group(1)[:300] if m else None)
+    if not XL:
+        return
+
+    def trashed():
+        return sorted(os.listdir(rtrash)) if rtrash.exists() else []
+    # fanbox 글의 첨부 — 같은 이름 · 다른 내용. 복사 · 옮기기 모두 줄로 섞지 않고 'price_list (2).xlsx'
+    for mode in ('copy', 'move'):
+        X = R / mode
+        A, T = X / 'A', X / 'T'
+        for sub in ('posts', 'media'):
+            ta = wb_write(T / 'fanbox' / 'creator' / sub / '123' / 'price_list.xlsx', ['ID', 'Item', 'Price'], [[1, 'A', 100], [2, 'B', 200]])
+            sa = wb_write(A / 'fanbox' / 'creator' / sub / '123' / 'price_list.xlsx', ['ID', 'Item', 'Price'], [[1, 'A', 90], [3, 'C', 300]])
+        tb, sb = ta.read_bytes(), sa.read_bytes()
+        # 진짜 장부는 그대로 줄로 합친다
+        wb_write(T / 'fanbox' / 'creator' / 'creator_fanbox.xlsx', ['ID', 'Title'], [['1', 'one']])
+        wb_write(A / 'fanbox' / 'creator' / 'creator_fanbox.xlsx', ['ID', 'Title'], [['2', 'two']])
+        done, _p = go('run', [(A, 'A')], T, mode=mode, platforms=['fanbox'])
+        okf = True
+        for sub in ('posts', 'media'):
+            d = T / 'fanbox' / 'creator' / sub / '123'
+            okf = okf and (d / 'price_list.xlsx').read_bytes() == tb and (d / 'price_list (2).xlsx').read_bytes() == sb
+        check('12-1 첨부 엑셀(%s) — 모을 곳 것 그대로 · 받은 곳 것은 price_list (2).xlsx(같은 바이트) · 줄을 섞지 않음' % mode,
+              done['ok'] and okf and done['counts']['conflict'] == 2 and done['counts']['merged'] == 1, done['counts'])
+        ids = sorted(str(r[0][0]) for r in wb_rows(T / 'fanbox' / 'creator' / 'creator_fanbox.xlsx'))
+        check('12-1 같은 판의 진짜 장부(<크리에이터>/<대상>_fanbox.xlsx)는 줄로 합친다(%s)' % mode, ids == ['1', '2'], ids)
+        if mode == 'move':
+            check('12-1 옮기기 — 첨부의 받은 곳 판은 휴지통이 아니라 (2) 로 옮겨졌다(내용 그대로)',
+                  not (A / 'fanbox' / 'creator' / 'posts' / '123' / 'price_list.xlsx').exists() and 'price_list.xlsx' not in trashed(),
+                  trashed())
+        # 같은 바이트의 첨부는 '같음'
+        X2 = R / (mode + '_same')
+        wb_write(X2 / 'T' / 'fanbox' / 'c' / 'posts' / '1' / 'p.xlsx', ['ID'], [[1]])
+        (X2 / 'A' / 'fanbox' / 'c' / 'posts' / '1').mkdir(parents=True)
+        shutil.copy2(X2 / 'T' / 'fanbox' / 'c' / 'posts' / '1' / 'p.xlsx', X2 / 'A' / 'fanbox' / 'c' / 'posts' / '1' / 'p.xlsx')
+        d2, _p = go('run', [(X2 / 'A', 'A')], X2 / 'T', mode=mode, platforms=['fanbox'])
+        check('12-1 같은 바이트의 첨부 엑셀(%s) — 같음 · (2) 없음' % mode,
+              d2['ok'] and d2['counts']['merged'] == 0 and not (X2 / 'T' / 'fanbox' / 'c' / 'posts' / '1' / 'p (2).xlsx').exists(),
+              d2['counts'])
+
+
 def regressions_ui(check, work: Path) -> None:
     """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
     import re
@@ -2974,6 +3045,7 @@ def main() -> int:
     regressions9(check, work)
     regressions10(check, work)
     regressions11(check, work)
+    regressions12(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

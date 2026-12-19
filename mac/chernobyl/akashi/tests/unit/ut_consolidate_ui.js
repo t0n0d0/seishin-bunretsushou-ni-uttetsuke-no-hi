@@ -457,4 +457,95 @@ _consRunning = false;
 check('23 되돌리기 요청 — 저장 경로를 바꿨던 판만 repathed(모르는 판 · 바꾸지 않은 판은 없음)', UNDO_REQ.length === 3 && UNDO_REQ[0].repathed === true
       && UNDO_REQ[0].runId === 'r23e' && !UNDO_REQ[1].repathed && UNDO_REQ[1].runId === 'r23f' && !UNDO_REQ[2].repathed && !UNDO_REQ[2].runId, UNDO_REQ);
 backend = null;
+
+// ── 24. 검토 12회차 — '저장 경로 바꾸기' 는 consConf.last 로 정한다: 다시 켠 뒤(설정 복원)에도 보이고, 막힌(busy) · 시작 전에
+//   실패한 다시 하기는 숨기지 않는다(백엔드가 받아들인 'start' 에서야 숨김). 쉬는 감시 알림 옆에도 그 단추
+reset();
+var RUN_REQ = [];
+backend = { consolidateRun(j) { RUN_REQ.push(JSON.parse(j)); }, consolidateResume(j) { RUN_REQ.push(JSON.parse(j)); },
+            consolidateHoldRelease() {}, consolidateHolds() {} };
+el('twitter-path').value = '/A';
+consConf.target = '/T';
+consConf.sources = [{ path: '/A', label: 'A', on: true }];
+ev({ ev: 'start', cmd: 'run', runId: 'r24', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: true, did: true, runId: 'r24', counts: { placed: 3, trashed: 3 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+check('24 (준비) 끝난 옮기기 — 저장 경로 바꾸기가 보인다', el('cons-after').hidden === false, consConf.last);
+// 다시 하기가 수집 중이라 막힘(busy)
+_consStart('run', _consRequest());
+check("24 시작을 누른 것만으로는 숨기지 않는다(백엔드가 받아들이기 전) · 도는 동안 단추는 꺼짐",
+      el('cons-after').hidden === false && el('cons-repath-btn').disabled === true && el('cons-hold-repath-btn').disabled === true && RUN_REQ.length === 1,
+      [el('cons-after').hidden, el('cons-repath-btn').disabled, RUN_REQ.length]);
+consolidateEvent(JSON.stringify({ ev: 'busy', why: '트위터 수집이 돌고 있습니다' }));
+check('24 막힘(busy) 뒤 — 저장 경로 바꾸기가 그대로 보이고 눌린다 · 마지막 합치기 그대로',
+      el('cons-after').hidden === false && el('cons-repath-btn').disabled === false && consConf.last.runId === 'r24' && !_consRunning,
+      [el('cons-after').hidden, el('cons-repath-btn').disabled, consConf.last]);
+// 'start' 전에 실패한 끝(runId 없음 — 미리 살피다 막힘)
+_consStart('run', _consRequest());
+consolidateEvent(JSON.stringify({ ev: 'plan', ok: false, why: '모을 곳의 빈 공간이 모자랍니다' }));
+consolidateEvent(JSON.stringify({ ev: 'done', ok: false, failed: true, why: '모을 곳의 빈 공간이 모자랍니다', counts: {} }));
+check("24 'start' 전에 실패한 다시 하기도 숨기지 않는다", el('cons-after').hidden === false && consConf.last.runId === 'r24', [el('cons-after').hidden, consConf.last]);
+// 백엔드가 받아들이면('start') 숨긴다
+_consStart('run', _consRequest());
+consolidateEvent(JSON.stringify({ ev: 'start', cmd: 'run', runId: 'r24b', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false }));
+check("24 'start' 가 오면 숨긴다(새 판이 돈다)", el('cons-after').hidden === true, el('cons-after').hidden);
+_consRunning = false;
+// 다시 켠 뒤 — 저장된 설정을 되살리면 마지막 합치기로 정한다
+function restoreLast(last) {
+    el('cons-after').hidden = true;   // HTML 의 기본
+    consolidateRestore({ consolidate: { target: '/T', mode: 'move', sources: [{ path: '/A', label: 'A', on: true }], platforms: ['twitter'], last: last } });
+    return el('cons-after').hidden === false;
+}
+const base24 = { runId: 'r24', target: '/T', mode: 'move', at: 1, stopped: false, undone: false, sources: ['/A'], platforms: ['twitter'], home: '/H', did: true };
+const shown24 = restoreLast(Object.assign({}, base24));
+check('24 다시 켠 뒤(설정 복원) — 둔 것이 있는 끝난 판이면 저장 경로 바꾸기가 보인다', shown24, consConf.last);
+CONFIRMS.length = 0;
+consolidateRepath();
+check('24 다시 켠 뒤에도 그 단추로 그 판의 경로를 바꾼다(기록 repath 포함)', el('twitter-path').value === '/T' && consConf.last.repath
+      && el('cons-after').hidden === true, [el('twitter-path').value, consConf.last]);
+const hid24 = [Object.assign({}, base24, { stopped: true }), Object.assign({}, base24, { undone: true }), Object.assign({}, base24, { did: false }),
+               Object.assign({}, base24, { repath: { target: '/T', tabs: [], watches: [] } }), Object.assign({}, base24, { undoPartial: true }), null]
+    .map(restoreLast);
+check('24 다시 켠 뒤 — 멈춘 판 · 되돌린 판 · 둔 것 없는 판 · 이미 경로를 바꾼 판 · 반쯤 되돌린 판 · 기록 없음은 숨김', hid24.every(v => !v), hid24);
+// 반쯤 되돌린 판은 그 자리에서 숨기고 기록한다 · 아무것도 되돌리지 않은 끝(needResume)은 그대로
+consolidateRestore({ consolidate: { target: '/T', mode: 'move', sources: [], platforms: ['twitter'], last: Object.assign({}, base24) } });
+ev({ ev: 'done', cmd: 'undo', ok: false, runId: 'r24', partial: true, needResume: true, counts: {}, why: 'x' });   // 도우미의 꼴(partial 과 함께)
+const keep24 = el('cons-after').hidden === false;
+ev({ ev: 'done', cmd: 'undo', ok: false, runId: 'r24', partial: true, stopped: true, counts: { restored: 2 }, conflicts: [] });
+check('24 아무것도 되돌리지 않은 되돌리기는 그대로 · 반쯤 되돌리면 숨기고 undoPartial 로 적는다(다시 켠 뒤에도 숨김)',
+      keep24 && el('cons-after').hidden === true && consConf.last.undoPartial === true && consConf.last.undone === false, [keep24, consConf.last]);
+backend = null;
+_consRunning = false;
+
+// ── 25. 검토 12회차 — 디스크가 빠진 채 이어 한 옮기기: 저장 경로 바꾸기가 그 판의 보류를 통째로 거두지 않는다(빠진 받은 곳은 반쯤 옮겨짐)
+reset();
+var REL25 = [];
+backend = { consolidateHoldRelease(j) { REL25.push(JSON.parse(j)); }, consolidateHolds() {} };
+el('twitter-path').value = '/S2';
+naikakukaiWatches = [{ platform: 'twitter', target: 'carol', path: '/S1' }, { platform: 'twitter', target: 'dave', path: '/S2' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'resume', runId: 'r25', target: '/T', mode: 'move', sources: ['/S2'], skipped: ['/S1'], platforms: ['twitter'], home: '/H', did: true });
+ev({ ev: 'done', cmd: 'resume', ok: true, did: true, runId: 'r25', counts: { placed: 2 }, sources: ['/S2'], skipped: ['/S1'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+onConsolidateHolds(JSON.stringify({ holds: [{ runId: 'r25', kind: 'move', roots: ['/S1', '/S2'], platforms: ['twitter'] }], held: ['twitter\ncarol', 'twitter\ndave'] }));
+CONFIRMS.length = 0;
+consolidateRepath();
+check('25 빠진 받은 곳(S1)이 그 판의 보류에 있으면 — S2 를 쓰던 탭 · 감시만 바꾸고 보류는 거두지 않는다(S1 감시는 계속 쉼)',
+      el('twitter-path').value === '/T' && naikakukaiWatches[1].path === '/T' && naikakukaiWatches[0].path === '/S1' && REL25.length === 0
+      && LOGS.some(l => l.indexOf('계속 쉽니다') >= 0), [REL25, naikakukaiWatches]);
+// 빠진 받은 곳이 보류에 없으면(처음부터 빠져 옮긴 것이 없음) 예전처럼 거둔다
+reset();
+REL25.length = 0;
+el('twitter-path').value = '/S2';
+naikakukaiWatches = [{ platform: 'twitter', target: 'dave', path: '/S2' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r25b', target: '/T', mode: 'move', sources: ['/S2'], skipped: ['/S1'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: true, did: true, runId: 'r25b', counts: { placed: 2 }, sources: ['/S2'], skipped: ['/S1'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+onConsolidateHolds(JSON.stringify({ holds: [{ runId: 'r25b', kind: 'move', roots: ['/S2'], platforms: ['twitter'] }], held: ['twitter\ndave'] }));
+consolidateRepath();
+check('25 빠진 받은 곳이 보류 뿌리에 없으면(옮긴 것 없음) 저장 경로 바꾸기가 그 판의 보류를 거둔다', REL25.length === 1 && REL25[0].runId === 'r25b', REL25);
+onConsolidateHolds(JSON.stringify({ holds: [], held: [] }));
+backend = null;
+_consRunning = false;
 print('END');

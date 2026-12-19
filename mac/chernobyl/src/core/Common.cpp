@@ -2628,9 +2628,12 @@ static QString consNormPath(const QString &p)
     return QDir::cleanPath(QFileInfo(x).absoluteFilePath()).normalized(QString::NormalizationForm_C);
 }
 
+// 보류의 뿌리와 같은 곳인가 — 정체(dev:ino)가 같거나(다른 철자 · 링크) 글자가 같으면. ★ 검토 12회차 — 정체가 달라도 글자가 같으면 같다:
+//   적어 둔 정체는 그때의 것이라 디스크를 뺐다 다시 붙이면 st_dev 가 바뀐다(붙인 차례로 매긴다). 예전엔 정체만 견줘, 다시 붙은 받은
+//   곳(같은 경로)을 보류가 아니라고 보았다. 보류는 감시를 쉬게 하는 쪽이라 넓게 잡는 편이 안전하다
 static bool consSamePath(const QString &a, const QString &idA, const QString &b, const QString &idB)
 {
-    if (!idA.isEmpty() && !idB.isEmpty()) return idA == idB;
+    if (!idA.isEmpty() && !idB.isEmpty() && idA == idB) return true;
     return !a.isEmpty() && consNormPath(a) == consNormPath(b);
 }
 
@@ -2670,20 +2673,53 @@ QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, 
         return holds;
     }
     QJsonArray out;
+    // ★ 검토 12회차 — 같은 판의 앞 옮기기 보류의 뿌리는 잃지 않는다(합친다). 이어 하기는 붙어 있는 받은 곳만 걷고(빠진 디스크는 skipped)
+    //   sources 에 그것만 적는다 — 예전엔 앞 보류를 그것으로 갈아 치워, 반쯤 옮긴 채 빠진 받은 곳(S1)의 보류가 사라졌다. 그 판의 일지는
+    //   'done' 으로 끝나 이어 하기로도 다시 오지 않으니, 다시 붙은 S1 을 内閣会가 진행 표시 · 장부 없이 처음부터 받았다.
+    //   받은 곳의 보류는 그 판을 되돌리거나(undo) 사용자가 거둘 때(저장 경로 바꾸기 · 다시 켜기)만 풀린다
+    QJsonArray prevRoots, prevIds, prevPlats, prevReleased;
+    bool prevAllPlats = false;
     for (const QJsonValue &v : holds) {
         const QJsonObject h = v.toObject();
-        if (h.value(QStringLiteral("runId")).toString() != rid) out.append(v);   // 같은 판의 앞 보류는 바꾼다
-        else if (partial && h.value(QStringLiteral("kind")).toString() == QLatin1String("move")) out.append(v);   // 멈춘 되돌리기 — 받은 곳은 그대로 쉰다
+        if (h.value(QStringLiteral("runId")).toString() != rid) { out.append(v); continue; }   // 같은 판의 앞 보류는 바꾼다
+        const bool hMove = h.value(QStringLiteral("kind")).toString() == QLatin1String("move");
+        if (partial && hMove) { out.append(v); continue; }   // 멈춘 되돌리기 — 받은 곳은 그대로 쉰다
+        if (kind == QLatin1String("move") && hMove) {
+            const QJsonArray hr = h.value(QStringLiteral("roots")).toArray(), hi = h.value(QStringLiteral("ids")).toArray();
+            for (int i = 0; i < hr.size(); ++i) {
+                prevRoots.append(hr.at(i));
+                prevIds.append(i < hi.size() ? hi.at(i).toString() : QString());
+            }
+            const QJsonArray hp = h.value(QStringLiteral("platforms")).toArray();
+            if (hp.isEmpty()) prevAllPlats = true;
+            for (const QJsonValue &p : hp) if (!prevPlats.contains(p)) prevPlats.append(p);
+            for (const QJsonValue &k : h.value(QStringLiteral("released")).toArray()) if (!prevReleased.contains(k)) prevReleased.append(k);
+        }
     }
-    if (roots.isEmpty()) return out;
-    QJsonArray ids, plats;
-    for (const QJsonValue &r : roots) ids.append(pathIdentity(consNormPath(r.toString())));
+    QJsonArray allRoots = prevRoots, ids = prevIds;
+    for (const QJsonValue &r : roots) {
+        const QString np = consNormPath(r.toString());
+        const QString id = pathIdentity(np);
+        bool dup = false;
+        for (int i = 0; i < allRoots.size() && !dup; ++i) {
+            if (!consSamePath(np, id, allRoots.at(i).toString(), ids.at(i).toString())) continue;
+            dup = true;
+            if (ids.at(i).toString().isEmpty() && !id.isEmpty()) ids.replace(i, id);   // 그때 빠져 있던 디스크 — 지금 잰 정체로
+        }
+        if (!dup) { allRoots.append(r); ids.append(id); }
+    }
+    if (allRoots.isEmpty()) return out;
+    QJsonArray plats;
     for (const QJsonValue &p : done.value(QStringLiteral("platforms")).toArray()) {
         const QString cp = consCanonPlatform(p.toString());
         if (!cp.isEmpty() && !plats.contains(cp)) plats.append(cp);
     }
-    out.append(QJsonObject{{"runId", rid}, {"kind", kind}, {"roots", roots}, {"ids", ids}, {"platforms", plats},
-                           {"released", QJsonArray()}, {"at", QDateTime::currentMSecsSinceEpoch()}});
+    if (!prevRoots.isEmpty()) {   // 앞 보류와 합친다 — 어느 쪽이든 '모든 플랫폼'(빈 목록)이면 모두
+        if (prevAllPlats || plats.isEmpty()) plats = QJsonArray();
+        else for (const QJsonValue &p : prevPlats) if (!plats.contains(p)) plats.append(p);
+    }
+    out.append(QJsonObject{{"runId", rid}, {"kind", kind}, {"roots", allRoots}, {"ids", ids}, {"platforms", plats},
+                           {"released", prevReleased}, {"at", QDateTime::currentMSecsSinceEpoch()}});
     return out;
 }
 

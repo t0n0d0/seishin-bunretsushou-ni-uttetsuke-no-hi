@@ -788,6 +788,46 @@ static void testConsHolds(const QString &base)
     failed["failed"] = true;
     check("보류 — 도우미가 끝을 적지 못한 되돌리기(failed)도 받은 곳 보류를 둔다", Common::consHoldMatches(Common::consHoldsAfterDone(h, failed, QString(), T), "twitter", A));
     check("보류 — 멈춘 뒤 마저 다 되돌리면 그 판의 보류를 모두 거둔다(경로를 바꾸지 않은 판)", Common::consHoldsAfterDone(hp2, undo, QString(), T).isEmpty());
+    // 검토 12회차 — 디스크가 빠진 채 이어 한 옮기기: 이어 하기의 start · done 은 붙어 있는 받은 곳(S2)만 sources 로 적는다(S1 은 skipped).
+    //   그 판의 앞 보류(S1 · S2)를 갈아 치우지 않고 합친다 — 반쯤 옮긴 S1 은 다시 붙어도(다른 st_dev) 계속 쉰다. 다시 켠 감시도 그대로
+    {
+        const QString S1 = R + "/S1", S2 = R + "/S2";
+        QDir().mkpath(S1 + "/twitter/carol");
+        QDir().mkpath(S2 + "/twitter/dave");
+        QJsonObject st5{{"ev", "start"}, {"cmd", "run"}, {"runId", "r5"}, {"mode", "move"}, {"did", true},
+                        {"sources", QJsonArray{S1, S2}}, {"platforms", QJsonArray{"twitter"}}};
+        QJsonArray h5 = Common::consHoldsAfterDone({}, st5, QString(), T);
+        h5 = Common::consHoldsRelease(h5, QString(), "twitter\nerin");   // 사용자가 다시 켠 감시 하나
+        const QString s1Id = Common::pathIdentity(S1);
+        QDir().rename(S1, R + "/S1-off");   // 멈춘 뒤 S1 이 빠짐
+        QJsonObject rs{{"ev", "start"}, {"cmd", "resume"}, {"runId", "r5"}, {"mode", "move"}, {"did", true},
+                       {"sources", QJsonArray{S2}}, {"skipped", QJsonArray{S1}}, {"platforms", QJsonArray{"twitter"}}};
+        h5 = Common::consHoldsAfterDone(h5, rs, QString(), T);
+        QJsonObject rd{{"cmd", "resume"}, {"runId", "r5"}, {"mode", "move"}, {"did", true}, {"ok", true},
+                       {"sources", QJsonArray{S2}}, {"skipped", QJsonArray{S1}}, {"platforms", QJsonArray{"twitter"}},
+                       {"counts", QJsonObject{{"placed", 2}, {"trashed", 2}}}};
+        h5 = Common::consHoldsAfterDone(h5, rd, "move", T);
+        const QJsonObject o5 = h5.size() == 1 ? h5[0].toObject() : QJsonObject();
+        check("보류 — 디스크가 빠진 채 이어 한 옮기기: 그 판의 보류 하나에 빠진 S1 · 이어 한 S2 모두(S1 이 빠져 있는 동안에도)",
+              h5.size() == 1 && o5["roots"].toArray().size() == 2 && Common::consHoldMatches(h5, "twitter", S1, "twitter\ncarol")
+              && Common::consHoldMatches(h5, "twitter", S2, "twitter\ndave"), QString::fromUtf8(QJsonDocument(h5).toJson(QJsonDocument::Compact)));
+        check("보류 — 이어 하기가 앞 보류의 '다시 켠 감시' 와 적어 둔 정체를 잃지 않는다",
+              o5["released"].toArray().contains("twitter\nerin") && !Common::consHoldMatches(h5, "twitter", S2, "twitter\nerin")
+              && !s1Id.isEmpty() && o5["ids"].toArray().contains(s1Id));
+        QDir().mkpath(S1 + "/twitter/carol");   // 다시 붙음 — 새 정체(다른 inode · 실제 디스크면 다른 st_dev)
+        check("보류 — 다시 붙은 S1(정체가 바뀜)도 같은 경로면 계속 쉰다", Common::pathIdentity(S1) != s1Id
+              && Common::consHoldMatches(h5, "twitter", S1, "twitter\ncarol") && Common::consDeliveryHeld(h5, S1 + "/twitter/carol/captures/c.html"));
+        QJsonObject u5{{"cmd", "undo"}, {"runId", "r5"}, {"ok", true}, {"target", T}, {"mode", "move"}, {"platforms", QJsonArray{"twitter"}},
+                       {"counts", QJsonObject{{"restored", 4}}}};
+        check("보류 — 그 판을 다 되돌리면 S1 · S2 보류 모두 거둔다", Common::consHoldsAfterDone(h5, u5, QString(), T).isEmpty()
+              && Common::consHoldsRelease(h5, "r5").isEmpty());
+        // 다른 판의 보류 · 다른 판의 이어 하기는 서로 합치지 않는다
+        QJsonObject other = rd;
+        other["runId"] = "r6";
+        const QJsonArray h6 = Common::consHoldsAfterDone(h5, other, "move", T);
+        check("보류 — 다른 판(r6)의 끝은 r5 보류에 손대지 않고 제 보류(S2 만)를 단다", h6.size() == 2
+              && h6[0].toObject()["roots"].toArray().size() == 2 && h6[1].toObject()["roots"].toArray() == QJsonArray{S2});
+    }
     // 5. '새 트윗 확인' — 기억한 계정 폴더가 지금 트위터 저장 경로 안인가
     check("새 트윗 확인 — 지금 경로 안의 계정 폴더면 된다(링크 철자 · 끝 '/' 도)", Common::consTwitterDirCurrent(A + "/twitter/alice", A)
           && Common::consTwitterDirCurrent(A + "/twitter/alice", L + "/"));

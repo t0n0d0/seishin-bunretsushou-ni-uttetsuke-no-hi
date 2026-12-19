@@ -142,6 +142,39 @@ def name_class(fn: str) -> str:
     return 'file'
 
 
+# 수집기가 쓰는 장부의 자리 — 그 밖의 .xlsx(첨부 · 받은 파일 — fanbox media/<글>/ · 디스코드 messages/ · pixiv 작가 폴더 · 손으로 넣은 것)는
+#   보통 파일이다: 같은 바이트면 같음, 다르면 'name (2).xlsx'. 줄로 섞으면 어느 원본과도 다른 파일이 되고, fanbox 처럼 있는 파일을 건너뛰는
+#   수집기는 다시 받지도 않는다(검토 2026-12-19). 자리(플랫폼 폴더 아래의 폴더들) + 이름으로 고른다:
+#   트위터 <대상>/<대상>_<종류>.xlsx(TwitterCollector · 댓글 크롤) · <대상>/profiles/…/<대상>_profile.xlsx ·
+#   블루스카이 · 인스타그램 · tumblr · spinspin · asked <계정>/excel/*.xlsx(옛 판의 <계정>/*.xlsx 도) ·
+#   디스코드 <서버>/<채널>/excel/*.xlsx · <서버>/<채널>/<채널>_<임시>.xlsx ·
+#   pixiv 플랫폼 폴더의 <ID>_complete.xlsx · <ID>_bookmarks_complete.xlsx · fanbox <크리에이터>/<대상>_fanbox.xlsx ·
+#   유튜브 · 니코동 excel/<플랫폼>_<종류>.xlsx
+_PX_LEDGER = re.compile(r'^\d+(?:_bookmarks)?_complete\.xlsx$')
+
+
+def is_ledger(plat: str, parts, fn: str) -> bool:
+    """plat(바른 이름) 폴더 아래 parts(폴더들) 에 있는 fn 이 수집기 장부인가 — 장부만 줄로 합친다."""
+    low = _nfc(fn).lower()
+    if not low.endswith('.xlsx'):
+        return False
+    p = [_nfc(x).lower() for x in parts]
+    n = len(p)
+    if plat == 'pixiv':
+        return n == 0 and bool(_PX_LEDGER.match(low))
+    if plat == 'fanbox':
+        return n == 1 and low.endswith('_fanbox.xlsx')
+    if plat in ('youtube', 'niconico'):
+        return n == 0 or p == ['excel']
+    if plat == 'discord':
+        return n == 2 or (n == 3 and p[2] == 'excel')
+    if plat == 'twitter' and n >= 3 and p[1] == 'profiles':
+        return 'profile' in low   # <대상>_profile.xlsx(옛 판의 _profile_<날짜>.xlsx 도 — 보기 도구가 *profile*.xlsx 로 읽는다)
+    if plat in ('twitter', 'bluesky', 'instagram', 'tumblr', 'spinspin', 'asked'):
+        return n == 1 or (n == 2 and p[1] == 'excel')
+    return False
+
+
 # ── 모을 곳의 걸음 표시(끊김 없이 다 봤다) ──────────────────────────────────────────────────────────────────────
 # Common::walkMarkPath — <dir>/.hanishiki_walk_<kind>.json. 수집기마다 dir:
 #   트위터 <뿌리>/twitter/<대상>(tw_likes · tw_bookmarks · tw_reposts · tw_tweets_ · 목록) · 인스타그램 instagram/<사용자>(ig_posts · ig_reels) ·
@@ -2426,6 +2459,8 @@ class Plan:
                     self.count(plat, acc, 'skipped')
                     continue
                 cls = name_class(fn)
+                if cls == 'xlsx' and not is_ledger(plat, parts, fn):
+                    cls = 'file'   # 장부가 아닌 엑셀(첨부 등) — 줄로 섞지 않고 보통 파일처럼(같음 · 'name (2).xlsx')
                 if cls == 'skip':
                     self.count(plat, acc, 'skipped')
                     continue

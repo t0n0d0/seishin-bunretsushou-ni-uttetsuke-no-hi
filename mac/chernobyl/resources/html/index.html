@@ -2915,6 +2915,7 @@
                         </div>
                         <div class="cons-after" id="cons-hold-note" hidden>
                             ⏸ 内閣会 감시 <b id="cons-hold-count">0</b>개가 합치기로 옮긴 곳을 받는 감시라 쉬고 있습니다 — <b>저장 경로 바꾸기</b> 를 누르면 모을 곳으로 이어 받습니다.
+                            <button class="btn btn-secondary btn-sm" id="cons-hold-repath-btn" onclick="consolidateRepath()">저장 경로 바꾸기</button>
                             <button class="btn btn-secondary btn-sm" id="cons-hold-dismiss-btn" onclick="consolidateHoldDismiss()">경로 그대로 다시 켜기</button>
                         </div>
                         <div class="section fx-log" style="margin-top:16px;">
@@ -7736,7 +7737,18 @@
             if (!consConf.last || typeof consConf.last !== 'object') consConf.last = null;
             if (!consConf.pending || typeof consConf.pending !== 'object' || !consConf.pending.runId) consConf.pending = null;
             _consRender();
+            _consAfterSync();
         };
+        // '저장 경로 바꾸기' 를 보일 판인가 — 마지막 합치기가 모을 곳에 무엇을 두고 끝났고(멈춤 · 되돌림 · 반쯤 되돌림 아님) 아직 경로를
+        //   바꾸지 않았다. ★ 살아 있는 'done' 만 보고 정하면 앱을 다시 켠 뒤(설정 복원)에는 HTML 의 기본(숨김) 그대로라, 옮기기의 보류가
+        //   남아 '저장 경로 바꾸기 를 누르면…' 이라 알리면서 그 단추를 누를 수 없었다(검토 12회차)
+        function _consAfterWanted(L) {
+            return !!(L && L.runId && L.did && !L.undone && !L.stopped && !L.repath && !L.undoPartial);
+        }
+        function _consAfterSync() {
+            const e = document.getElementById('cons-after');
+            if (e) e.hidden = !_consAfterWanted(consConf.last);
+        }
         // 미리 보기 · 합치기에 넘길 것 — 모을 곳과 같은 받은 곳은 뺀다(겹침으로 막히지 않게. 그 자리의 것은 이미 모을 곳에 있다)
         function _consRequest() {
             const target = _consNorm(consConf.target);
@@ -7765,6 +7777,8 @@
             set('cons-add-btn', _consRunning);
             set('cons-suggest-btn', _consRunning);
             set('cons-target-btn', _consRunning);
+            set('cons-repath-btn', _consRunning);        // 도는 동안은 누르지 않게(숨기지는 않는다 — 'start' 가 오기 전에 막힐 수 있다)
+            set('cons-hold-repath-btn', _consRunning);
             const last = consConf.last;
             // 마지막 합치기를 모르면(설정이 없음 · 옛 판) 도우미에게 맡긴다 — runId 없이 보내면 가장 새 '끝나지 않은' · '되돌리지 않은' 기록을 고른다
             const unknown = !(last && last.runId) && !!_consNorm(consConf.target);
@@ -7965,7 +7979,8 @@
             if (cmd !== 'plan') {
                 document.getElementById('cons-progress-fill').style.width = '0%';
                 document.getElementById('cons-eta').textContent = '';
-                document.getElementById('cons-after').hidden = true;
+                // ★ '저장 경로 바꾸기' 는 여기서 숨기지 않는다 — 백엔드가 받아들인 뒤('start')에야 숨긴다. 예전엔 여기서 숨겨, 수집 중이라
+                //   막히면(busy) · 시작하지 못하면 앞 판의 보류가 남았는데도 단추가 사라졌다(검토 12회차)
                 ['placed', 'same', 'conflict', 'merged', 'trashed', 'errors'].forEach(k => { const e = document.getElementById('cons-kv-' + k); if (e) e.textContent = '0'; });
             }
             backend[fn](JSON.stringify(req));
@@ -8166,7 +8181,7 @@
             if (!plan.tabs.length && !plan.watches.length && !plan.orgs.length) {
                 appendLog('바꿀 저장 경로가 없습니다 — 이번에 합친 받은 곳을 쓰는 탭 · 内閣会 감시 · 정리하기 받은 곳이 없습니다', 'info', 'consolidate');
                 document.getElementById('cons-after').hidden = true;
-                if (consConf.last && consConf.last.runId) _consHoldRelease({ runId: consConf.last.runId });   // 쉬게 할 감시가 없다
+                _consRepathRelease(consConf.last);   // 쉬게 할 감시가 없다
                 return;
             }
             const lines = plan.tabs.map(x => '· ' + x.label + ': ' + x.from)
@@ -8201,8 +8216,23 @@
             appendLog('저장 경로를 모을 곳으로 바꿨습니다 — ' + lines.length + '곳 → ' + _orgEsc(t) + ' (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
             document.getElementById('cons-after').hidden = true;
             // ★ 감시는 이제 모을 곳을 받는다 — 그 판의 보류를 거둔다(검토 10회차)
-            if (last && last.runId) _consHoldRelease({ runId: last.runId });
+            _consRepathRelease(last);
             consolidateHoldsRefresh();
+        }
+        // 저장 경로 바꾸기 뒤 그 판의 보류를 거둔다 — ★ 단, 그 판의 보류 뿌리에 이번에 걷지 못한(빠진 디스크 · skipped) 받은 곳이 있으면 둔다.
+        //   그 받은 곳은 반쯤 옮겨졌고(멈춘 뒤 디스크가 빠진 채 이어 함) 저장 경로 바꾸기도 그 받은 곳의 탭 · 감시는 바꾸지 않는다 — 거두면
+        //   다시 붙었을 때 内閣会가 진행 표시 · 장부가 옮겨 간 자리에 처음부터 받는다(검토 12회차)
+        function _consRepathRelease(last) {
+            if (!(last && last.runId)) return;
+            const sk = (Array.isArray(last.skipped) ? last.skipped : []).filter(x => x);
+            const keep = sk.filter(x => _consHoldState.holds.some(h => h && h.runId === last.runId && h.kind === 'move'
+                && (Array.isArray(h.roots) ? h.roots : []).some(r => _consSame(r, x))));
+            if (keep.length) {
+                appendLog('빠져 있던 받은 곳(' + _orgEsc(keep.join(' · ')) + ')은 다 옮기지 못해 그곳을 받는 内閣会 감시는 계속 쉽니다 — '
+                    + '디스크를 붙인 뒤 다시 합치거나, 그대로 받으려면 <경로 그대로 다시 켜기> 를 누르십시오', 'warning', 'consolidate');
+                return;
+            }
+            _consHoldRelease({ runId: last.runId });
         }
         // 되돌린 판이 '저장 경로 바꾸기' 를 했으면 — 그때의 값으로 되돌릴지 묻는다(누를 때만 · 설정을 바꾸는 일이다).
         //   지금도 모을 곳을 가리키는 것만(그 사이 사용자가 바꾼 칸은 그대로 둔다)
@@ -8325,6 +8355,7 @@
                 _consSetRunning(false);
                 meta.textContent = '대기 중';
             } else if (ev.ev === 'start') {
+                if (_consCmd !== 'plan') { const ca = document.getElementById('cons-after'); if (ca) ca.hidden = true; }   // 이제 새 판이 돈다
                 // ★ 도우미가 기록을 만들었다 — 'done' 이 오지 않아도(앱이 끝남 · 멈춤이 늦어 내림 · 도우미가 죽음) 이 판을 '멈춘 마지막
                 //   합치기' 로 바로 적어 둔다. 끝나면 done 이 stopped 를 고친다(한 일이 없는 판이면 앞의 것으로 되돌린다)
                 if (ev.runId && (_consCmd === 'run' || _consCmd === 'resume')) {
@@ -8400,9 +8431,13 @@
                     let undoneLast = null;
                     if (ev.runId && consConf.last && consConf.last.runId === ev.runId) {
                         if (!partial) { consConf.last.undone = true; undoneLast = consConf.last; }
+                        // ★ 반쯤 되돌린 판 — 다시 켠 뒤에도 '저장 경로 바꾸기' 를 내밀지 않는다(_consAfterWanted). 다 되돌리면 undone 이 대신한다
+                        else if (c.restored || c.removed) consConf.last.undoPartial = true;
                     } else if (ev.runId && !(consConf.last && consConf.last.runId)) {   // 모르던 판을 도우미가 골라 되돌렸다 — 그 판으로 적는다
                         consConf.last = { runId: ev.runId, target: _consNorm(consConf.target), mode: ev.mode === 'move' || ev.mode === 'copy' ? ev.mode : '', at: Date.now(), stopped: false, undone: !partial };
                     }
+                    // 되돌린(또는 반쯤 되돌린) 판의 경로로 바꾸지 않게 — 아무것도 되돌리지 않은 끝(needResume · 시작 전의 실패)은 그대로
+                    if (!ev.needResume && (!partial || c.restored || c.removed)) { const ca = document.getElementById('cons-after'); if (ca) ca.hidden = true; }
                     const sum = '제자리로 ' + (c.restored || 0) + '개 · 지운 사본 ' + (c.removed || 0) + '개' + (c.conflicts ? ' · 두고 알린 것 ' + c.conflicts + '개' : '');
                     if (ev.needResume) appendLog('되돌리지 않았습니다 — ' + _orgEsc(ev.why || '끊긴 합치기를 먼저 이어 하십시오'), 'warning', 'consolidate');
                     else if (partial && ev.stopped) appendLog('되돌리기를 멈췄습니다 — 다시 누르면 이어서 되돌립니다 (' + sum + ')', 'warning', 'consolidate');
