@@ -548,4 +548,99 @@ check('25 빠진 받은 곳이 보류 뿌리에 없으면(옮긴 것 없음) 저
 onConsolidateHolds(JSON.stringify({ holds: [], held: [] }));
 backend = null;
 _consRunning = false;
+// ── 26. 검토 13회차 — 쉬는 감시 알림의 '저장 경로 바꾸기' 는 그 감시를 쉬게 한 판(runId)으로 바꾼다: 옮기기 r1 이 감시를 쉬게 한 뒤
+//   복사 r2 를 해도 r1 의 받은 곳(/A) → r1 의 모을 곳(/T) · r1 의 보류를 거둔다(r2 의 받은 곳 /B 는 그대로). 다시 켠 뒤에도
+reset();
+var REL26 = [], SAVED26 = [];
+backend = { consolidateHoldRelease(j) { REL26.push(JSON.parse(j)); }, consolidateHolds() {}, saveConfig(j) { SAVED26.push(j); } };
+el('twitter-path').value = '/A';
+el('bsky-path').value = '/B';
+naikakukaiWatches = [{ platform: 'twitter', target: 'carol', path: '/A' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r26a', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: true, did: true, runId: 'r26a', counts: { placed: 3, trashed: 3 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+const holds26 = JSON.stringify({ holds: [{ runId: 'r26a', kind: 'move', roots: ['/A'], platforms: ['twitter'] }], held: ['twitter\ncarol'] });
+onConsolidateHolds(holds26);
+consConf.target = '/T2';
+ev({ ev: 'start', cmd: 'run', runId: 'r26b', target: '/T2', mode: 'copy', sources: ['/B'], platforms: ['bluesky'], home: '/H', did: false });
+ev({ ev: 'done', cmd: 'run', ok: true, did: true, runId: 'r26b', counts: { placed: 1 }, sources: ['/B'], platforms: ['bluesky'], home: '/H' });
+_consRunning = false;
+onConsolidateHolds(holds26);   // 복사는 보류를 바꾸지 않는다(Common::consHoldsAfterDone)
+check('26 (준비) 마지막 합치기는 복사 r2 · 쉬는 감시 알림이 보이고 단추가 켜져 있다',
+      consConf.last.runId === 'r26b' && el('cons-hold-note').hidden === false && el('cons-hold-repath-btn').disabled === false,
+      [consConf.last && consConf.last.runId, el('cons-hold-repath-btn').disabled, el('cons-hold-repath-btn').title]);
+// 다시 켠 뒤(설정 복원) — 저장된 기록(runs)으로
+const saved26 = JSON.parse(SAVED26[SAVED26.length - 1]);
+consolidateRestore(saved26);
+onConsolidateHolds(holds26);
+CONFIRMS.length = 0;
+consolidateHoldRepath();
+check('26 알림의 단추는 감시를 쉬게 한 r1 으로 — Twitter 탭 · carol 감시 /A → /T(r1 의 모을 곳) · Bluesky 탭(/B, r2)은 그대로',
+      el('twitter-path').value === '/T' && naikakukaiWatches[0].path === '/T' && el('bsky-path').value === '/B'
+      && CONFIRMS.length === 1 && CONFIRMS[0].indexOf('/A') >= 0 && CONFIRMS[0].indexOf('/B') < 0 && CONFIRMS[0].indexOf('/T2') < 0,
+      [el('twitter-path').value, naikakukaiWatches, el('bsky-path').value, CONFIRMS]);
+check('26 거두는 보류는 r1 의 것 · r1 의 기록에 저장 경로 기록(repath) · 마지막 합치기(r2)는 그대로',
+      REL26.length === 1 && REL26[0].runId === 'r26a' && consConf.last.runId === 'r26b' && !consConf.last.repath
+      && consConf.runs.r26a && consConf.runs.r26a.repath && consConf.runs.r26a.repath.target === '/T', [REL26, consConf.last, consConf.runs]);
+// 보류가 풀리면 그 판의 기록은 버린다(마지막 합치기 · 이어 할 판은 둔다)
+onConsolidateHolds(JSON.stringify({ holds: [], held: [] }));
+check('26 보류가 없어진 판의 기록은 버린다', !consConf.runs.r26a, Object.keys(consConf.runs));
+backend = null;
+_consRunning = false;
+
+// ── 27. 검토 13회차 — 멈춘 · 반쯤 되돌린 · 이어 하기가 먼저인 옮기기는 알림의 단추로도 저장 경로를 바꾸지 않는다(보류도 그대로) ·
+//   단추는 꺼지고 까닭을 보인다. 이어 하기로 끝내면 켜진다
+reset();
+var REL27 = [];
+backend = { consolidateHoldRelease(j) { REL27.push(JSON.parse(j)); }, consolidateHolds() {}, saveConfig() {} };
+el('twitter-path').value = '/A';
+naikakukaiWatches = [{ platform: 'twitter', target: 'carol', path: '/A' }];
+consConf.target = '/T';
+ev({ ev: 'start', cmd: 'run', runId: 'r27', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: false });
+const holds27 = JSON.stringify({ holds: [{ runId: 'r27', kind: 'move', roots: ['/A'], platforms: ['twitter'] }], held: ['twitter\ncarol'] });
+onConsolidateHolds(holds27);
+ev({ ev: 'done', cmd: 'run', ok: false, stopped: true, did: true, runId: 'r27', counts: { placed: 3 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+_consButtons();
+check('27 멈춘 옮기기 — 알림은 보이되 단추는 꺼지고 까닭(이어 하기)을 보인다',
+      el('cons-hold-note').hidden === false && el('cons-hold-repath-btn').disabled === true && el('cons-hold-why').hidden === false
+      && el('cons-hold-why').textContent.indexOf('이어 하기') >= 0 && el('cons-hold-repath-btn').title.indexOf('이어 하기') >= 0,
+      [el('cons-hold-repath-btn').disabled, el('cons-hold-why').textContent]);
+CONFIRMS.length = 0;
+LOGS.length = 0;
+consolidateHoldRepath();
+consolidateRepath();
+check('27 멈춘 옮기기 — 누르거나 불러도 탭 · 감시 그대로 · 보류 그대로 · 묻지도 않는다 · 까닭을 로그에',
+      el('twitter-path').value === '/A' && naikakukaiWatches[0].path === '/A' && REL27.length === 0 && CONFIRMS.length === 0
+      && LOGS.some(l => l.indexOf('이어 하기') >= 0) && !consConf.last.repath, [el('twitter-path').value, REL27, CONFIRMS, LOGS]);
+// 이어 하기가 먼저(needResume) · 반쯤 되돌림도 꺼짐
+consConf.last.stopped = false;
+consConf.last.needResume = true;
+_consHoldBtn();
+const nr27 = el('cons-hold-repath-btn').disabled;
+consConf.last.needResume = false;
+consConf.last.undoPartial = true;
+_consHoldBtn();
+const up27 = el('cons-hold-repath-btn').disabled && el('cons-hold-why').textContent.indexOf('되돌리기') >= 0;
+consConf.last.undoPartial = false;
+consConf.last.stopped = true;
+check('27 이어 하기가 먼저인 판(needResume) · 반쯤 되돌린 판도 단추가 꺼진다', nr27 && up27, [nr27, up27]);
+// 되돌리기가 needResume 으로 끝나면 그 판에 적는다
+ev({ ev: 'done', cmd: 'undo', ok: false, runId: 'r27', partial: true, needResume: true, counts: {}, why: 'x' });
+_consRunning = false;
+check('27 되돌리기의 needResume 을 그 판에 적는다(단추 꺼짐)', consConf.last.needResume === true && el('cons-hold-repath-btn').disabled === true, consConf.last);
+// 이어 하기로 끝내면 켜지고, 누르면 바꾸고 그 판의 보류를 거둔다
+ev({ ev: 'start', cmd: 'resume', runId: 'r27', target: '/T', mode: 'move', sources: ['/A'], platforms: ['twitter'], home: '/H', did: true });
+ev({ ev: 'done', cmd: 'resume', ok: true, did: true, runId: 'r27', counts: { placed: 1, trashed: 4 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+onConsolidateHolds(holds27);
+const on27 = el('cons-hold-repath-btn').disabled === false && el('cons-hold-why').hidden === true;
+consolidateHoldRepath();
+check('27 이어 하기로 끝낸 뒤 — 단추가 켜지고 눌러 바꾼다 · 그 판의 보류를 거둔다',
+      on27 && el('twitter-path').value === '/T' && naikakukaiWatches[0].path === '/T' && REL27.length === 1 && REL27[0].runId === 'r27',
+      [on27, el('twitter-path').value, REL27]);
+onConsolidateHolds(JSON.stringify({ holds: [], held: [] }));
+backend = null;
+_consRunning = false;
 print('END');

@@ -620,16 +620,28 @@ def regressions2(check, work: Path) -> None:
     check('2 xlsx_check — 항목/값 꼴이라 합치지 않는다고 미리 알린다', '항목/값' in why, why)
     done, plan = go('run', [(A, 'A')], T, mode='move')
     tdir = T / 'twitter' / 'al' / 'profiles' / 'target'
-    check('2 항목/값 시트(트위터 Field/Value · 같은 ID) — 모을 곳 그대로 · 받은 곳 그대로 · 옆에 (from A) 로 새 스냅숏',
-          tprof.read_bytes() == before_t[str(tprof)] and sprof.read_bytes() == sb[str(sprof)]
-          and (tdir / 'al' / 'al_profile (from A).xlsx').read_bytes() == sb[str(sprof)], (done['counts'], files(T)))
-    check('2 다른 ID 의 프로필도 칸을 늘리지 않고 옆에', sprof2.read_bytes() == sb[str(sprof2)]
-          and (tdir / 'al2' / 'al2_profile (from A).xlsx').read_bytes() == sb[str(sprof2)]
+    # ★ 13회차 — 트위터 profiles/… 의 프로필 · 블루스카이의 uri 칸 없는 엑셀은 '그때의 명단'(보통 파일): 모을 곳 그대로 · 받은 곳 것은 (2) 로
+    #   옮긴다(휴지통 아님 · 같은 바이트). 장부 자리의 항목/값 시트(트위터 <대상>/*.xlsx)는 예전처럼 옆에 (from A) · 받은 곳 그대로
+    check('2 트위터 프로필(Field/Value · 같은 ID) — 모을 곳 그대로 · 받은 곳 것은 (2) 로 새 스냅숏(그때의 명단 · 13회차)',
+          tprof.read_bytes() == before_t[str(tprof)] and not sprof.exists()
+          and (tdir / 'al' / 'al_profile (2).xlsx').read_bytes() == sb[str(sprof)], (done['counts'], files(T)))
+    check('2 다른 ID 의 프로필도 칸을 늘리지 않고 (2) 로', not sprof2.exists()
+          and (tdir / 'al2' / 'al2_profile (2).xlsx').read_bytes() == sb[str(sprof2)]
           and [c.value for c in openpyxl.load_workbook(tdir / 'al2' / 'al2_profile.xlsx').active[2]] == ['ID', '111'])
-    check('2 블루스카이 Item/Value(DID 가 5번 줄) — 옆에 · 받은 곳 그대로', tbs.read_bytes() == before_t[str(tbs)]
-          and sbs.read_bytes() == sb[str(sbs)] and (T / 'bluesky' / 'bo' / 'excel' / 'bo_profile (from A).xlsx').exists())
-    check('2 항목/값 시트는 휴지통으로 보내지 않는다(같은 바이트만 같음으로)', not {'al_profile.xlsx', 'al2_profile.xlsx', 'bo_profile.xlsx'} & set(trashed())
-          and 'same_profile.xlsx' in trashed() and done['counts']['kept_source'] >= 3, (trashed(), done['counts']))
+    check('2 블루스카이 Item/Value(DID 가 5번 줄 · uri 칸 없음) — 모을 곳 그대로 · 받은 곳 것은 (2)', tbs.read_bytes() == before_t[str(tbs)]
+          and not sbs.exists() and (T / 'bluesky' / 'bo' / 'excel' / 'bo_profile (2).xlsx').read_bytes() == sb[str(sbs)])
+    check('2 프로필은 휴지통으로 보내지 않는다(같은 바이트만 같음으로)', not {'al_profile.xlsx', 'al2_profile.xlsx', 'bo_profile.xlsx'} & set(trashed())
+          and 'same_profile.xlsx' in trashed() and done['counts']['conflict'] >= 3, (trashed(), done['counts']))
+    # 장부 자리(트위터 <대상>/*.xlsx)의 항목/값 시트 — 줄로 합치지 않고 옆에 · 받은 곳 그대로
+    X = R / 'kv2'
+    A, T = X / 'A', X / 'T'
+    tk = kv_write(T / 'twitter' / 'al' / 'al_info.xlsx', ['Field', 'Value'], [['ID', '111'], ['Bio', 'old']])
+    sk = kv_write(A / 'twitter' / 'al' / 'al_info.xlsx', ['Field', 'Value'], [['ID', '111'], ['Bio', 'new']])
+    bk, bsk = tk.read_bytes(), sk.read_bytes()
+    done, plan = go('run', [(A, 'A')], T, mode='move')
+    check('2 장부 자리의 항목/값 시트 — 모을 곳 그대로 · 받은 곳 그대로 · 옆에 (from A) · 휴지통 아님',
+          tk.read_bytes() == bk and sk.read_bytes() == bsk and (T / 'twitter' / 'al' / 'al_info (from A).xlsx').read_bytes() == bsk
+          and 'al_info.xlsx' not in trashed() and done['counts']['kept_source'] >= 1, (done['counts'], files(T)))
     # 머리가 1번 줄이 아니어도(맨 위가 빈 줄) 처음으로 값이 있는 줄이면 머리
     X = R / 'firstrow'
     p = X / 'f.xlsx'
@@ -2645,9 +2657,8 @@ def regressions12(check, work: Path) -> None:
     rtrash = R / 'trash'
     cons.trash_dir_for = lambda p: str(rtrash)
     # is_ledger — 실제 수집기의 저장 자리(그 플랫폼 폴더 아래의 폴더 · 이름)
+    # (트위터 profiles/…/<대상>_profile.xlsx 는 13회차부터 '그때의 명단' — 보통 파일. regressions13 의 13-1)
     yes = [('twitter', ['alice'], 'alice_complete.xlsx'), ('twitter', ['alice'], 'alice_likes.xlsx'),
-           ('twitter', ['alice', 'profiles', '20260323'], 'alice_profile.xlsx'),
-           ('twitter', ['alice', 'profiles', 'target', 'al2'], 'al2_profile.xlsx'),
            ('bluesky', ['bob', 'excel'], 'bob_posts.xlsx'), ('bluesky', ['bob', 'excel'], 'blocks.xlsx'),
            ('instagram', ['carol', 'excel'], 'carol_complete.xlsx'), ('tumblr', ['blog', 'excel'], 'blog_photo.xlsx'),
            ('tumblr', ['blog'], 'blog.xlsx'), ('spinspin', ['t', 'excel'], 't_complete.xlsx'), ('asked', ['q', 'excel'], 'q_posts.xlsx'),
@@ -2666,8 +2677,9 @@ def regressions12(check, work: Path) -> None:
     import re as _re
     html = (CHERNOBYL / 'resources' / 'html' / 'index.html').read_text(encoding='utf-8')
     m = _re.search(r'<div class="cons-after" id="cons-hold-note" hidden>(.*?)</div>', html, _re.S)
-    check("12-2 쉬는 감시 알림 안에 '저장 경로 바꾸기' 단추(consolidateRepath)", bool(m) and _re.search(
-        r'<button[^>]*id="cons-hold-repath-btn"[^>]*onclick="consolidateRepath\(\)"', m.group(1)) is not None, m.group(1)[:300] if m else None)
+    # ★ 13회차 — 그 단추는 감시를 쉬게 한 판으로 바꾸는 consolidateHoldRepath(마지막 합치기가 아니라)
+    check("12-2 쉬는 감시 알림 안에 '저장 경로 바꾸기' 단추(consolidateHoldRepath)", bool(m) and _re.search(
+        r'<button[^>]*id="cons-hold-repath-btn"[^>]*onclick="consolidateHoldRepath\(\)"', m.group(1)) is not None, m.group(1)[:300] if m else None)
     if not XL:
         return
 
@@ -2706,6 +2718,232 @@ def regressions12(check, work: Path) -> None:
         check('12-1 같은 바이트의 첨부 엑셀(%s) — 같음 · (2) 없음' % mode,
               d2['ok'] and d2['counts']['merged'] == 0 and not (X2 / 'T' / 'fanbox' / 'c' / 'posts' / '1' / 'p (2).xlsx').exists(),
               d2['counts'])
+
+
+def _add_part(p: Path, name: str, data: bytes, ctype: str = '') -> None:
+    """xlsx(zip)에 부분 하나를 더한다(내용 형식 표에도 — ctype 이 있으면)."""
+    import zipfile
+    items = []
+    with zipfile.ZipFile(p) as z:
+        for info in z.infolist():
+            items.append((info.filename, z.read(info.filename)))
+    with zipfile.ZipFile(p, 'w', zipfile.ZIP_DEFLATED) as z:
+        for fn, d in items:
+            if fn == '[Content_Types].xml' and ctype:
+                d = d.replace(b'</Types>', b'<Override PartName="/%s" ContentType="%s"/></Types>' % (name.encode(), ctype.encode()))
+            z.writestr(fn, d)
+        z.writestr(name, data)
+
+
+def _with_textbox(p: Path, note: str) -> None:
+    """장부의 첫 시트에 글상자(xdr:sp · txBody) 그림을 단다 — openpyxl 은 읽지 못하고 다시 쓰면 버린다."""
+    import zipfile
+    draw = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+            'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<xdr:twoCellAnchor><xdr:from><xdr:col>5</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+            '<xdr:to><xdr:col>8</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>5</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+            '<xdr:sp macro="" textlink=""><xdr:nvSpPr><xdr:cNvPr id="2" name="TextBox 1"/><xdr:cNvSpPr txBox="1"/></xdr:nvSpPr>'
+            '<xdr:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100" cy="100"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr>'
+            '<xdr:txBody><a:bodyPr/><a:p><a:r><a:t>%s</a:t></a:r></a:p></xdr:txBody></xdr:sp><xdr:clientData/></xdr:twoCellAnchor>'
+            '</xdr:wsDr>' % note).encode()
+    _add_part(p, 'xl/drawings/drawing1.xml', draw, 'application/vnd.openxmlformats-officedocument.drawing+xml')
+    rels = (b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Id="rIdDr1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" '
+            b'Target="../drawings/drawing1.xml"/></Relationships>')
+    with zipfile.ZipFile(p) as z:
+        has_rels = 'xl/worksheets/_rels/sheet1.xml.rels' in z.namelist()
+    if has_rels:
+        _rewrite_member(p, 'xl/worksheets/_rels/sheet1.xml.rels', lambda d: d.replace(b'</Relationships>', rels.split(b'relationships">', 1)[1]))
+    else:
+        _add_part(p, 'xl/worksheets/_rels/sheet1.xml.rels', rels)
+
+    def sheet(d: bytes) -> bytes:
+        if b'xmlns:r=' not in d.split(b'>', 2)[1]:
+            d = d.replace(b'<worksheet ', b'<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ', 1)
+        return d.replace(b'</worksheet>', b'<drawing r:id="rIdDr1"/></worksheet>')
+    _rewrite_member(p, 'xl/worksheets/sheet1.xml', sheet)
+
+
+def _zip_text(p: Path) -> bytes:
+    import zipfile
+    with zipfile.ZipFile(p) as z:
+        return b''.join(z.read(n) for n in z.namelist())
+
+
+def _cell_xml(p: Path, ref: str) -> str:
+    """시트 XML 의 그 칸(<c r="ref" …>…</c>) — QXlsx 가 읽는 그대로의 꼴(t= 가 없으면 수, t="s"/"inlineStr"/"str" 이면 글)."""
+    import re as _re
+    import zipfile
+    with zipfile.ZipFile(p) as z:
+        x = z.read('xl/worksheets/sheet1.xml').decode('utf-8')
+    m = _re.search(r'<c r="%s"[^>]*?(?:/>|>.*?</c>)' % ref, x, _re.S)
+    return m.group(0) if m else ''
+
+
+def _is_num_cell(xml: str, v: str) -> bool:
+    import re as _re
+    t = _re.search(r'\bt="([^"]*)"', xml.split('>', 1)[0])
+    return bool(xml) and (t is None or t.group(1) == 'n') and ('<v>%s</v>' % v) in xml
+
+
+def regressions13(check, work: Path) -> None:
+    """검토 13회차(2026-12-19) — 1 팔로워 · 팔로잉 · 차단 같은 '그때의 명단'(블루스카이의 uri 칸 없는 엑셀 · 트위터 <대상>_followers 등)을
+    줄로 합쳐 모을 곳의 옛 값이 이기고 옮기기면 새 명단을 휴지통으로 보냈다 → 보통 파일. 장부의 같은 ID 에 다른 값(블루스카이는 새 것이
+    이기는 수집기)은 담기지 않은 것으로. 붙인 줄의 수는 수로. 4 통째로 다시 쓰기(openpyxl)가 버리는 부분(글상자 · 그림 · extLst)이
+    있는 장부는 다시 쓰지 않고 옆에 둔다."""
+    R = work / 'regr13'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = R / 'trash'
+    cons.trash_dir_for = lambda p: str(rtrash)
+    # 13-1 is_ledger — 트위터의 그때의 명단(팔로워 · 팔로잉 · 좋아요한/리트윗한 사람 · 날짜별 프로필)은 장부가 아니다
+    no = [('twitter', ['alice'], 'alice_followers.xlsx'), ('twitter', ['alice'], 'alice_following.xlsx'),
+          ('twitter', ['alice'], 'alice_favoriters_1234567890.xlsx'), ('twitter', ['alice'], 'alice_retweeters_1234567890.xlsx'),
+          ('twitter', ['alice', 'profiles', '20260323'], 'alice_profile.xlsx'), ('twitter', ['alice', 'profiles', 'target', 'al2'], 'al2_profile.xlsx'),
+          ('twitter', ['Alice'], 'Alice_FOLLOWERS.xlsx')]
+    yes = [('twitter', ['alice'], 'alice_complete.xlsx'), ('twitter', ['alice'], 'alice_likes.xlsx'), ('twitter', ['alice'], 'alice_list_123.xlsx'),
+           ('twitter', ['followers'], 'followers_complete.xlsx'), ('bluesky', ['bob', 'excel'], 'bob_followers.xlsx')]
+    bad = [c for c in yes if not cons.is_ledger(*c)] + [c for c in no if cons.is_ledger(*c)]
+    check('13-1 is_ledger — 트위터의 그때의 명단(followers · following · favoriters_<글> · retweeters_<글> · 프로필)은 장부가 아니다', not bad, bad)
+    if not XL:
+        return
+
+    def trashed():
+        return sorted(os.listdir(rtrash)) if rtrash.exists() else []
+    BF = ['DID', 'Handle', 'Name', 'Description', 'Followers']
+    TF = ['ID', 'Handle', 'Name', 'Profile URL', 'Bio', 'Followers']
+    for mode in ('copy', 'move'):
+        X = R / ('snap_' + mode)
+        A, T = X / 'A', X / 'T'
+        tb = wb_write(T / 'bluesky' / 'bob' / 'excel' / 'bob_followers.xlsx', BF, [['did:a', 'a.old', 'A', '', 10], ['did:b', 'b.old', 'B', 'old bio', 10]])
+        sb = wb_write(A / 'bluesky' / 'bob' / 'excel' / 'bob_followers.xlsx', BF, [['did:b', 'b.new', 'B', 'new bio', 50], ['did:c', 'c', 'C', '', 5]])
+        tk = wb_write(T / 'bluesky' / 'bob' / 'excel' / 'blocks.xlsx', ['DID', 'Handle', 'Name', 'Description', 'Avatar'], [['did:x', 'x', '', '', '']])
+        sk = wb_write(A / 'bluesky' / 'bob' / 'excel' / 'blocks.xlsx', ['DID', 'Handle', 'Name', 'Description', 'Avatar'], [['did:y', 'y', '', '', '']])
+        tn = wb_write(T / 'bluesky' / 'bob' / 'excel' / 'notifications.xlsx', ['URI', 'Reason', 'Read', 'Author Handle'], [['at://1', 'like', 'True', 'p']])
+        sn = wb_write(A / 'bluesky' / 'bob' / 'excel' / 'notifications.xlsx', ['URI', 'Reason', 'Read', 'Author Handle'], [['at://2', 'like', 'False', 'q']])
+        tt = wb_write(T / 'twitter' / 'al' / 'al_followers.xlsx', TF, [['1', 'one', 'One', '', 'old', '10']])
+        st = wb_write(A / 'twitter' / 'al' / 'al_followers.xlsx', TF, [['1', 'one_new', 'One', '', 'new', '99'], ['2', 'two', 'Two', '', '', '1']])
+        tp = wb_write(T / 'twitter' / 'al' / 'profiles' / '20261219' / 'al_profile.xlsx', ['screen_name', 'name', 'description'], [['al', 'Al', 'old']])
+        sp = wb_write(A / 'twitter' / 'al' / 'profiles' / '20261219' / 'al_profile.xlsx', ['screen_name', 'name', 'description'], [['al', 'Al', 'new']])
+        # 같은 바이트의 명단은 '같음'
+        same = wb_write(T / 'twitter' / 'al' / 'al_following.xlsx', TF, [['3', 'three', '', '', '', '0']])
+        (A / 'twitter' / 'al').mkdir(parents=True, exist_ok=True)
+        shutil.copy2(same, A / 'twitter' / 'al' / 'al_following.xlsx')
+        pairs = [(tb, sb), (tk, sk), (tn, sn), (tt, st), (tp, sp)]
+        before = [(t.read_bytes(), s.read_bytes()) for t, s in pairs]
+        d, plan = go('run', [(A, 'A')], T, mode=mode, platforms=['bluesky', 'twitter'])
+        ok = d['ok']
+        det = []
+        for (t, s), (tbytes, sbytes) in zip(pairs, before):
+            two = t.with_name(t.stem + ' (2)' + t.suffix)
+            good = t.read_bytes() == tbytes and two.exists() and two.read_bytes() == sbytes
+            if mode == 'move':
+                good = good and not s.exists() and s.name not in trashed()
+            else:
+                good = good and s.read_bytes() == sbytes
+            if not good:
+                det.append(str(t.relative_to(T)))
+        check('13-1 그때의 명단(%s) — 줄로 합치지 않고 모을 곳 것 그대로 · 받은 곳 것은 이름 (2)(같은 바이트)%s' % (mode, ' · 휴지통이 아니라 옮김' if mode == 'move' else ''),
+              ok and not det and d['counts']['merged'] == 0 and d['counts']['kept_as'] == 0, (det, d['counts'], trashed()))
+        check('13-1 같은 바이트의 명단(%s) — 같음 · (2) 없음' % mode,
+              not (T / 'twitter' / 'al' / 'al_following (2).xlsx').exists() and (mode == 'copy' or not (A / 'twitter' / 'al' / 'al_following.xlsx').exists()),
+              files(T / 'twitter'))
+        if mode == 'copy':
+            check('13-1 미리 보기 — 그때의 명단은 장부(xlsx) 갈래가 아니라 이름 겹침', plan and plan['totals']['xlsx'] == 0 and plan['totals']['conflict'] == 5,
+                  plan and plan['totals'])
+    # 13-1 장부의 같은 ID 에 다른 값 — 블루스카이(수집기는 새 값이 이긴다 — 어느 쪽이 새 것인지 모른다)는 담기지 않은 것으로(받은 곳 그대로 +
+    #   '(from A)'), 트위터(수집기도 있던 줄의 값을 두고 빈칸만 채운다)는 모을 곳 값이 이긴다(수집기와 같은 규칙)
+    X = R / 'differ'
+    A, T = X / 'A', X / 'T'
+    tbp = wb_write(T / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx', BS_HDR + ['like_count'],
+                   [['Post', 'at://1', 'u1', 'old text', 'ja', '2026-01-01', 1]])
+    wb_write(A / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx', BS_HDR + ['like_count'],
+             [['Post', 'at://1', 'u1', 'edited text', 'ja', '2026-01-01', 1], ['Post', 'at://2', 'u2', 'two', 'ja', '2026-01-02', 5]])
+    ttw = wb_write(T / 'twitter' / 'al' / 'al_likes.xlsx', TW_HDR, [['1', 'u1', 'one', '0', '2026-01-01'], ['2', 'u2', 'two', '3', '2026-01-02']])
+    wb_write(A / 'twitter' / 'al' / 'al_likes.xlsx', TW_HDR, [['1', 'u1', 'one', '7', '2026-01-01'], ['2', 'u2', 'two (edited)', '9', '2026-01-02'],
+                                                             ['3', 'u3', 'three', '1', '2026-01-03']])
+    d, _p = go('run', [(A, 'A')], T, mode='move', platforms=['bluesky', 'twitter'])
+    kept = [e for e in EVENTS if e['ev'] == 'xlsx' and e.get('kept_as')]
+    ids = sorted(str(r[1][0]) for r in wb_rows(tbp))
+    check('13-1 블루스카이 장부의 같은 ID 에 다른 값 — 새 줄은 합치되 받은 곳 장부는 휴지통이 아니라 그대로 · 옆에 (from A)',
+          d['ok'] and ids == ['at://1', 'at://2'] and (A / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx').exists()
+          and (T / 'bluesky' / 'bob' / 'excel' / 'bob_posts (from A).xlsx').exists()
+          and any('다른 값' in e.get('why', '') for e in kept), (ids, d['counts'], kept))
+    tw = {str(r[0][0]): [c[0] for c in r] for r in wb_rows(ttw)}
+    check('13-1 트위터 장부의 같은 ID 에 다른 값 — 모을 곳 값이 이긴다(수집기 규칙 · bookmark 0 은 빈칸) · 받은 곳은 휴지통',
+          sorted(tw) == ['1', '2', '3'] and tw['2'][2] == 'two' and str(tw['1'][3]) == '7' and not (A / 'twitter' / 'al' / 'al_likes.xlsx').exists(),
+          (tw, d['counts']))
+    # 13-1 붙인 줄 · 채운 칸의 수는 수로(QXlsx 처럼 시트 XML 을 읽어 — t= 없음 · <v>5</v>). 흘려 쓰기 · 통째로 쓰기 · 트위터 정렬 모두
+    X = R / 'types'
+    A, T = X / 'A', X / 'T'
+    hdr = ['uri', 'text', 'like_count', 'score']
+    t_s = wb_write(T / 'bluesky' / 'bob' / 'excel' / 'bob_likes.xlsx', hdr, [['at://1', 'one', None, 1.5]])
+    wb_write(A / 'bluesky' / 'bob' / 'excel' / 'bob_likes.xlsx', hdr, [['at://1', 'one', 7, 1.5], ['at://2', 'two', 5, 2.25]])
+    t_f = wb_write(T / 'bluesky' / 'cat' / 'excel' / 'cat_likes.xlsx', hdr, [['at://1', 'one', None, 1.5]])
+    wf = openpyxl.load_workbook(t_f)
+    wf.active.merge_cells('F1:G1')   # 합친 칸 — 흘려 쓰지 않고 통째로(known 부분뿐이라 다시 쓴다)
+    wf.save(t_f)
+    wb_write(A / 'bluesky' / 'cat' / 'excel' / 'cat_likes.xlsx', hdr, [['at://1', 'one', 7, 1.5], ['at://2', 'two', 5, 2.25]])
+    thdr = ['id', 'tweet_url', 'text', 'bookmark_count', 'created_at', 'view_count']
+    t_t = wb_write(T / 'twitter' / 'dd' / 'dd_likes.xlsx', thdr, [['2', 'u2', 'b', '0', '2026-01-02', None]])
+    wt_ = openpyxl.load_workbook(t_t)
+    wt_.active.merge_cells('H1:I1')
+    wt_.save(t_t)
+    wb_write(A / 'twitter' / 'dd' / 'dd_likes.xlsx', thdr, [['2', 'u2', 'b', '0', '2026-01-02', 40], ['3', 'u3', 'c', '0', '2026-01-03', 12]])
+    d, _p = go('run', [(A, 'A')], T, mode='copy', platforms=['bluesky', 'twitter'])
+    cs = {k: _cell_xml(t_s, k) for k in ('C2', 'C3', 'D3')}
+    cf = {k: _cell_xml(t_f, k) for k in ('C2', 'C3', 'D3')}
+    ct = {k: _cell_xml(t_t, k) for k in ('F2', 'F3')}
+    ok_s = _is_num_cell(cs['C2'], '7') and _is_num_cell(cs['C3'], '5') and _is_num_cell(cs['D3'], '2.25')
+    ok_f = _is_num_cell(cf['C2'], '7') and _is_num_cell(cf['C3'], '5') and _is_num_cell(cf['D3'], '2.25')
+    ok_t = _is_num_cell(ct['F2'], '12') and _is_num_cell(ct['F3'], '40')   # created_at 내림차순 — 3 이 위
+    check('13-1 붙인 줄 · 채운 빈칸의 수는 수 그대로(흘려 쓰기) — 받은 곳 5 → 5(글 "5" 아님)', d['ok'] and ok_s, cs)
+    check('13-1 붙인 줄 · 채운 빈칸의 수는 수 그대로(통째로 쓰기)', ok_f, cf)
+    check('13-1 붙인 줄 · 채운 빈칸의 수는 수 그대로(트위터 정렬 · 통째로)', ok_t, ct)
+    # '=…' 글은 여전히 글(수식이 되지 않는다)
+    X = R / 'formula'
+    A, T = X / 'A', X / 'T'
+    tq = wb_write(T / 'bluesky' / 'q' / 'excel' / 'q_likes.xlsx', hdr, [['at://1', 'one', 1, 1]])
+    wq = openpyxl.Workbook()
+    wq.active.append(hdr)
+    wq.active.append(['at://2', '=1+1', 2, 2])
+    wq.active['B2'].data_type = 's'
+    (A / 'bluesky' / 'q' / 'excel').mkdir(parents=True)
+    wq.save(A / 'bluesky' / 'q' / 'excel' / 'q_likes.xlsx')
+    go('run', [(A, 'A')], T, mode='copy', platforms=['bluesky'])
+    b3 = _cell_xml(tq, 'B3')
+    check("13-1 '=…' 글은 붙여도 글(수식 아님)", '<f>' not in b3 and '1+1' in b3, b3)
+
+    # 13-4 통째로 다시 쓰기가 버리는 부분이 있는 장부 — 글상자(drawing) · 시트 extLst: 다시 쓰지 않고 옆에 둔다(받은 곳 그대로)
+    X = R / 'parts'
+    A, T = X / 'A', X / 'T'
+    tx = wb_write(T / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx', BS_HDR, [['Post', 'at://1', 'u1', 'one', 'ja', '2026-01-01']])
+    _with_textbox(tx, 'MY IMPORTANT NOTE')
+    wb_write(A / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx', BS_HDR, [['Post', 'at://2', 'u2', 'two', 'ja', '2026-01-02']])
+    te = wb_write(T / 'tumblr' / 'blog' / 'excel' / 'blog_complete.xlsx', ['id', 'title'], [['1', 'one']])
+    _rewrite_member(te, 'xl/worksheets/sheet1.xml', lambda b: b.replace(
+        b'</worksheet>', b'<extLst><ext uri="{CCE6A557-97BC-4b89-ADB6-D9C93CAAB3DF}" '
+        b'xmlns:x14="http://schemas.microsoft.com/office/spreadsheetml/2009/9/main"><x14:dataValidations count="0"/></ext></extLst></worksheet>'))
+    wb_write(A / 'tumblr' / 'blog' / 'excel' / 'blog_complete.xlsx', ['id', 'title'], [['2', 'two']])
+    bx, be = tx.read_bytes(), te.read_bytes()
+    check('13-4 (준비) 글상자 · extLst 장부는 통째로 가는 꼴(_sheet_meta None) · openpyxl 은 글상자를 읽지 못한다',
+          cons._sheet_meta(str(tx), 'xl/worksheets/sheet1.xml') is None and cons._sheet_meta(str(te), 'xl/worksheets/sheet1.xml') is None
+          and b'MY IMPORTANT NOTE' in _zip_text(tx))
+    d, _p = go('run', [(A, 'A')], T, mode='move', platforms=['bluesky', 'tumblr'])
+    kept = [e for e in EVENTS if e['ev'] == 'xlsx' and e.get('kept_as')]
+    check('13-4 버려질 부분이 있는 장부 — 다시 쓰지 않는다(모을 곳 바이트 그대로 · 글상자 그대로) · 받은 곳 장부 그대로 · 옆에 (from A)',
+          tx.read_bytes() == bx and te.read_bytes() == be and b'MY IMPORTANT NOTE' in _zip_text(tx)
+          and (A / 'bluesky' / 'bob' / 'excel' / 'bob_posts.xlsx').exists() and (A / 'tumblr' / 'blog' / 'excel' / 'blog_complete.xlsx').exists()
+          and (T / 'bluesky' / 'bob' / 'excel' / 'bob_posts (from A).xlsx').exists() and (T / 'tumblr' / 'blog' / 'excel' / 'blog_complete (from A).xlsx').exists()
+          and len(kept) == 2 and d['counts']['merged'] == 0, (d['counts'], kept))
+    # 쓸 것(_Rebuild)을 직접 저장해도 버리지 않는다(MergeRefused)
+    job = cons.merge_rows(str(A / 'tumblr' / 'blog' / 'excel' / 'blog_complete.xlsx'), str(te))[0]
+    try:
+        job.save(str(X / 'direct.xlsx'))
+        refused = False
+    except cons.MergeRefused:
+        refused = True
+    check('13-4 _Rebuild.save 도 버려질 부분이 있으면 MergeRefused(쓰지 않음)', refused and not (X / 'direct.xlsx').exists(), refused)
 
 
 def regressions_ui(check, work: Path) -> None:
@@ -3046,6 +3284,7 @@ def main() -> int:
     regressions10(check, work)
     regressions11(check, work)
     regressions12(check, work)
+    regressions13(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash

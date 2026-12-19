@@ -150,7 +150,15 @@ def name_class(fn: str) -> str:
 #   디스코드 <서버>/<채널>/excel/*.xlsx · <서버>/<채널>/<채널>_<임시>.xlsx ·
 #   pixiv 플랫폼 폴더의 <ID>_complete.xlsx · <ID>_bookmarks_complete.xlsx · fanbox <크리에이터>/<대상>_fanbox.xlsx ·
 #   유튜브 · 니코동 excel/<플랫폼>_<종류>.xlsx
+# ★ '그때의 명단'(검토 13회차 2026-12-19)은 장부가 아니다 — 수집기가 판마다 통째로 새로 쓰는 시점의 목록이라, 줄로 섞으면 어느 날의
+#   명단도 아닌 것이 되고(언팔로한 사람이 남고 옛 핸들 · 소개 · 숫자가 이긴다) 옮기기면 새 명단을 휴지통으로 보냈다. 보통 파일로(같은
+#   바이트면 같음, 다르면 'name (2).xlsx'):
+#   트위터 <대상>_followers.xlsx · <대상>_following.xlsx(TwitterCollector — 끝까지 받은 판은 새로 씀) · <대상>_favoriters_<글>.xlsx ·
+#   <대상>_retweeters_<글>.xlsx(받을 때마다 새로 씀) · profiles/…/<대상>_profile.xlsx(saveProfileExcel — 날짜 폴더에 새로 씀)
+#   블루스카이 — 머리에 'uri' 칸이 없는 엑셀(followers · following · blocks · mutes · notifications(URI) · messages):
+#   bluesky_daemon.save_xlsx 가 'uri' 칸이 있을 때만 옛 줄과 합치고 나머지는 새로 쓴다. 자리 · 이름이 아니라 머리로 가른다(is_bs_snapshot)
 _PX_LEDGER = re.compile(r'^\d+(?:_bookmarks)?_complete\.xlsx$')
+_TW_SNAPSHOT = re.compile(r'_(?:followers|following|(?:favoriters|retweeters)_\d+)\.xlsx$')
 
 
 def is_ledger(plat: str, parts, fn: str) -> bool:
@@ -168,11 +176,41 @@ def is_ledger(plat: str, parts, fn: str) -> bool:
         return n == 0 or p == ['excel']
     if plat == 'discord':
         return n == 2 or (n == 3 and p[2] == 'excel')
-    if plat == 'twitter' and n >= 3 and p[1] == 'profiles':
-        return 'profile' in low   # <대상>_profile.xlsx(옛 판의 _profile_<날짜>.xlsx 도 — 보기 도구가 *profile*.xlsx 로 읽는다)
+    if plat == 'twitter' and _TW_SNAPSHOT.search(low):
+        return False   # 그때의 명단 — 위 설명(profiles/… 의 프로필은 아래 '폴더 하나 · excel' 에 들지 않아 보통 파일)
     if plat in ('twitter', 'bluesky', 'instagram', 'tumblr', 'spinspin', 'asked'):
         return n == 1 or (n == 2 and p[1] == 'excel')
     return False
+
+
+def is_bs_snapshot(path: str) -> bool:
+    """블루스카이 엑셀의 머리에 'uri' 칸이 없다 — bluesky_daemon.save_xlsx 가 합치지 않고 새로 쓰는 '그때의 명단'(위 설명).
+    수집기처럼 글자 그대로('uri' — 알림의 'URI' 는 아님) 본다. 읽지 못하면 False(장부 확인 xlsx_check 가 까닭을 알린다)."""
+    op = _openpyxl()
+    if op is None:
+        return False
+    try:
+        wb = load_ro(op, path)
+    except Exception:   # noqa: BLE001
+        return False
+    try:
+        for ws in wb.worksheets:
+            i, hdr = _first_row(ws)
+            if i:
+                return 'uri' not in hdr
+        return False
+    except Exception:   # noqa: BLE001
+        return False
+    finally:
+        wb.close()
+
+
+# 같은 ID 의 줄에 모을 곳과 다른 값이 있으면 '담기지 않음' 으로 보는 플랫폼 — 그 수집기는 같은 ID 를 다시 받으면 새 값이 이긴다
+#   (bluesky_daemon.save_xlsx: 이번 판의 줄을 먼저 두고 옛 줄은 없는 ID 만 덧붙인다). 두 장부 중 어느 쪽이 새 것인지 알 수 없으니
+#   모을 곳 값을 두되 받은 곳 장부는 휴지통으로 보내지 않고 옆에 '(from X)' 로 둔다(검토 13회차). 나머지 수집기(트위터
+#   saveExcelStreaming · 인스타그램 · pixiv · tumblr …)는 있던 줄을 두고 빈칸만 채운다 — 합치기도 같은 규칙(모을 곳 값이 이김)이라
+#   다른 값은 수집기가 다음 판에 하는 것과 같다(트위터의 숫자 칸처럼 판마다 달라지는 값으로 모든 장부가 옆에 남지 않게)
+NEWER_WINS = {'bluesky'}
 
 
 # ── 모을 곳의 걸음 표시(끊김 없이 다 봤다) ──────────────────────────────────────────────────────────────────────
@@ -850,11 +888,26 @@ class _Rebuild:
     def __init__(self, **kw):
         self.__dict__.update(kw)
 
+    def meta(self):
+        """흘려 쓰기에 쓸 시트의 나머지(_sheet_meta) — None 이면 통째로 고친다. 한 번만 잰다(refusal · save 가 함께 쓴다)."""
+        if '_meta' not in self.__dict__:
+            self._meta = _sheet_meta(self.dst, self.spath) if self.single else None
+        return self._meta
+
+    def refusal(self) -> str:
+        """다시 쓰면 잃는 것이 있어 합치지 않을 까닭 — '' 이면 쓸 수 있다. 통째로 고치는 길(openpyxl 읽고 쓰기)만 — 흘려 쓰기는 모르는
+        부분이 있으면 애초에 가지 않는다."""
+        return '' if self.meta() is not None else full_unsafe(self.dst)
+
     def save(self, path: str) -> None:
         op = _openpyxl()
-        meta = _sheet_meta(self.dst, self.spath) if self.single else None
+        meta = self.meta()
         if meta is None:
             # 시트가 여럿 · 이름 붙은 범위 · 합친 칸 · 조건부 서식 같은 것이 있는 장부 — 예전처럼 통째로 읽어 고친다(드물다 · 수집기는 쓰지 않는다)
+            # ★ 단, openpyxl 이 읽지 못해 다시 쓰면 버리는 부분(글상자 · 그림 · 주석 · 시트 extLst …)이 있으면 쓰지 않는다(검토 13회차)
+            why = full_unsafe(self.dst)
+            if why:
+                raise MergeRefused(why)
             _check('장부를 통째로 읽는 중 — %s' % os.path.basename(self.dst))
             wb = _apply_full(op, self)
             _check('저장하는 중 — %s' % os.path.basename(self.dst))
@@ -1007,8 +1060,8 @@ def merge_rows(src: str, dst: str):
                     vals = new_by_key[k]
                     for j, c in cmap.items():
                         ov = _cellstr(row[j]) if j < len(row) else ''
-                        if ov.strip() and not str(vals.get(c, '')).strip():
-                            vals[c] = ov
+                        if ov.strip() and not _cellstr(vals.get(c)).strip():
+                            vals[c] = row[j]   # ★ 받은 곳 칸의 값 그대로(수는 수 — 검토 13회차)
                     continue
                 if k in rows_t:
                     # ★ 같은 ID — 모을 곳의 줄이 이긴다. 빈칸만 채운다(트위터 수집기와 같은 규칙: bookmark_count 의 '0' 도 빈칸)
@@ -1031,14 +1084,16 @@ def merge_rows(src: str, dst: str):
                                     long_fill = '받은 곳 %d줄 %s' % (hrow_o + i, hdr_o[j] if j < len(hdr_o) else '칸 %d' % (j + 1))
                                 if f is None:
                                     f = fills[r] = {}
-                                f[c] = ov
+                                f[c] = row[j]   # ★ 값 그대로(수는 수 — 글 '5' 로 바꾸지 않는다)
                                 filled += 1
                     continue
                 vals = {}
                 for j, c in cmap.items():
-                    ov = _cellstr(row[j]) if j < len(row) else ''
-                    if ov != '':
-                        vals[c] = ov
+                    # ★ 받은 곳 칸의 값 그대로 — 수 · 참거짓 · 날짜는 그 갈래로, 글은 글로(쓸 때 '=…' 도 글). 예전엔 모두 글로 바꿔(_cellstr)
+                    #   블루스카이 Followers 5 가 글 '5' 가 되었다(검토 13회차 — QXlsx 는 inlineStr 로 읽는다)
+                    v = row[j] if j < len(row) else None
+                    if _cellstr(v) != '':
+                        vals[c] = v
                 new_rows.append(vals)
                 new_by_key[k] = vals
         except InterruptedError:
@@ -1090,9 +1145,7 @@ def _apply_full(op, job):
                 cell._style = copy(last_h._style)
     for r, f in job.fills.items():
         for c, v in f.items():
-            cell = ws.cell(row=r, column=c + 1)
-            cell.value = v
-            cell.data_type = 's'
+            _put(ws.cell(row=r, column=c + 1), v)
     if job.new_rows:
         ncol = max(job.ncol, ws.max_column or 0)
         if job.tw:
@@ -1100,10 +1153,77 @@ def _apply_full(op, job):
         else:
             for i, vals in enumerate(job.new_rows, job.last + 1):
                 for c, v in vals.items():
-                    cell = ws.cell(row=i, column=c + 1)
-                    cell.value = v
-                    cell.data_type = 's'   # ★ '=…' 글이 수식이 되지 않게
+                    _put(ws.cell(row=i, column=c + 1), v)
     return wb
+
+
+def _put(cell, v) -> None:
+    """받은 곳의 값을 칸에 — 글은 글(★ '=…' 글이 수식이 되지 않게), 수 · 참거짓 · 날짜는 그 갈래 그대로(검토 13회차)."""
+    cell.value = v
+    if isinstance(v, str):
+        cell.data_type = 's'
+
+
+# ★ 통째로 고치는 길(openpyxl load_workbook → save)이 지키는 부분 — _KNOWN_PARTS(수집기가 쓰는 것) + openpyxl 이 읽어 다시 쓰는 차트
+#   (차트 시트 · 차트만 담은 그림 · 차트 XML — 검토 9회차의 차트 시트 장부). 그 밖의 것(글상자 · 도형 · 그림(xl/media) · 주석 · 표 ·
+#   피벗 · 매크로 · 외부 연결 · 슬라이서 · 컨트롤 · 차트 꾸밈(style/colors) …)이 있거나 시트에 extLst(x14 자료 검사 · 스파크라인 · 조건부
+#   서식 확장)가 있으면 다시 쓰지 않는다 — openpyxl 이 말없이 버리고, 저장 뒤 확인(칸 · 머리 · 키 · 줄 · 시트 · 줄 꾸밈)은 그것을 보지
+#   않아 '합침' 으로 끝나고 옮기기면 받은 곳 장부를 휴지통으로 보냈다(검토 13회차). 부른 쪽이 MergeRefused 로 옆에 '(from X)' 로 둔다
+_FULL_EXTRA_PARTS = re.compile(r'^(xl/chartsheets/[^/]+\.xml|xl/chartsheets/_rels/[^/]+\.xml\.rels|xl/drawings/[^/]+\.xml|'
+                               r'xl/drawings/_rels/[^/]+\.xml\.rels|xl/charts/chart\d+\.xml)$')
+_XDR_NS = '{http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing}'
+_CHART_URI = 'http://schemas.openxmlformats.org/drawingml/2006/chart'
+_EXTLST = re.compile(rb'<(?:[\w.-]+:)?extLst\b')
+FULL_LOSS = '다시 쓰면 잃는 부분이 있어(%s) 줄을 합치지 않습니다 — 그림 · 글상자 · 주석 같은 것은 장부를 다시 쓰면 사라집니다'
+
+
+def full_unsafe(path: str) -> str:
+    """통째로 고치는 길로 다시 쓰면 잃는 부분 — 있으면 그 까닭(FULL_LOSS), 없으면 ''. 못 읽으면 까닭(쓰지 않는다)."""
+    import zipfile
+    import xml.etree.ElementTree as ET
+    try:
+        zf = zipfile.ZipFile(path)
+    except Exception as ex:   # noqa: BLE001
+        return FULL_LOSS % ('읽지 못함 — %s' % type(ex).__name__)
+    try:
+        names = [n for n in zf.namelist() if not n.endswith('/')]
+        odd = [n for n in names if not _KNOWN_PARTS.match(n) and not _FULL_EXTRA_PARTS.match(n)]
+        if odd:
+            return FULL_LOSS % ', '.join(odd[:4])
+        for n in names:
+            if n.startswith('xl/drawings/') and n.endswith('.xml') and '/_rels/' not in n:
+                # 차트만 담은 그림이어야 — 앵커마다 자리(from · to · pos · ext) · clientData 말고는 차트 graphicFrame 뿐
+                root = ET.fromstring(zf.read(n))
+                for anchor in root:
+                    for ch in anchor:
+                        tag = ch.tag[len(_XDR_NS):] if ch.tag.startswith(_XDR_NS) else ch.tag
+                        if tag in ('from', 'to', 'pos', 'ext', 'clientData'):
+                            continue
+                        if tag == 'graphicFrame' and any(g.get('uri') == _CHART_URI for g in ch.iter()
+                                                         if g.tag.endswith('}graphicData')):
+                            continue
+                        return FULL_LOSS % ('%s 의 %s' % (n, tag))
+            elif _WS_PART.match(n):
+                with zf.open(n) as f:
+                    carry, k = b'', 0
+                    while True:
+                        chunk = f.read(1 << 20)
+                        k += 1
+                        if k % 8 == 0:
+                            _check()
+                        if not chunk:
+                            break
+                        data = carry + chunk
+                        if _EXTLST.search(data):
+                            return FULL_LOSS % ('%s 의 extLst' % n)
+                        carry = data[-64:]
+    except InterruptedError:
+        raise
+    except Exception as ex:   # noqa: BLE001
+        return FULL_LOSS % ('읽지 못함 — %s' % type(ex).__name__)
+    finally:
+        zf.close()
+    return ''
 
 
 _SHEET_TAGS = {'sheetPr', 'dimension', 'sheetViews', 'sheetFormatPr', 'cols', 'sheetData', 'hyperlinks', 'pageMargins',
@@ -1388,7 +1508,8 @@ def _stream_rebuild(op, job, meta: dict, path: str) -> None:
             dt = getattr(rc, 'data_type', 'n')
             st = style_of(rc)
             if fill and c in fill:
-                v, dt = fill[c], 's'
+                v = fill[c]
+                dt = 's' if isinstance(v, str) else 'n'   # 채운 값의 갈래 그대로(수는 수 — 검토 13회차)
             hl = lk.get(c) if lk else None
             if st is None and hl is None and not (dt == 'e' or (dt == 's' and as_text(v))):
                 row[c] = v
@@ -1407,7 +1528,7 @@ def _stream_rebuild(op, job, meta: dict, path: str) -> None:
             if v is None and hl is None:
                 continue
             cell = WriteOnlyCell(nws, value=v)
-            if v is not None:
+            if isinstance(v, str):
                 cell.data_type = 's'
             if hl is not None:
                 link(cell, hl)
@@ -1820,7 +1941,11 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                         tcol[j] = thdr.index(hl)
                 need = {}   # 키 → 값이 있던 칸(받은 곳 칸 번호) 비트 — 같은 키의 줄이 여럿이면 줄마다(목록)
                 longs = {}  # 키 → [(받은 곳 칸, 글 길이)] — 32,767자를 넘는 칸은 길이까지 견준다(잘림 — 검토 9회차)
-                miss_rows = miss_cells = nokey = miss_long = 0
+                # ★ differ(NEWER_WINS — 새 값이 이기는 수집기의 장부): 키 → [(받은 곳 칸, 값)] — 같은 ID 의 줄에 모을 곳과 다른 값이 있으면
+                #   담기지 않은 것으로(검토 13회차). 그 장부에서만 값을 든다(다른 장부는 예전처럼 비트만)
+                differ = bool(want.get('differ'))
+                svals = {}
+                miss_rows = miss_cells = nokey = miss_long = diff_cells = 0
                 miss_cols = set()
                 for i, row in enumerate(so.iter_rows(values_only=True), 1):
                     if i % ROW_TICK == 0:
@@ -1857,6 +1982,8 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                             miss_cols.add(hdr_o[j].strip())
                             continue
                         m |= 1 << j
+                        if differ:
+                            svals.setdefault(k, []).append((j, v))
                     old = need.get(k)
                     if old is None:
                         need[k] = m
@@ -1885,6 +2012,10 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                             c = tcol.get(j)
                             if c is None or c >= len(tr) or len(tr[c]) < ln:
                                 miss_long += 1
+                        for j, v in svals.get(k, ()):
+                            c = tcol[j]
+                            if c < len(tr) and tr[c] and tr[c] != v:
+                                diff_cells += 1
                         ms = need[k]
                         for m in (ms if isinstance(ms, list) else (ms,)):
                             j = 0
@@ -1908,6 +2039,8 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
                     gaps.append('담기지 않은 칸 %d개' % miss_cells)
                 if miss_long:
                     gaps.append('엑셀 한도(32,767자)를 넘는 글이 다 담기지 않은(잘린) 칸 %d개' % miss_long)
+                if diff_cells:
+                    gaps.append(DIFFER % diff_cells)
                 for ws in wo.worksheets:
                     if ws.title == so.title:
                         continue
@@ -1937,6 +2070,10 @@ def _coverage(src: str, merged: str, want: dict, state) -> list:
     finally:
         wo.close()
     return gaps
+
+
+DIFFER = ('같은 ID 의 줄에 모을 곳과 다른 값이 있는 칸 %d개 — 이 수집기는 새 값을 두지만 어느 장부가 새 것인지 몰라 모을 곳 값을 두고, '
+          '받은 곳 장부는 그대로 둡니다')
 
 
 def _verify_pass(tws, want: dict, state) -> None:
@@ -1972,7 +2109,8 @@ def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list
         (seps if _is_sep(row_vals) else data).append(cells)
     from openpyxl.styles.cell_style import StyleArray
     for vals in new_rows:
-        data.append([(vals.get(c), 's', StyleArray(), None) for c in range(ncol)])   # 새 줄은 꾸밈 없이(자리를 내준 줄의 꾸밈이 남지 않게)
+        # 글만 's'(수식 · 오류로 바뀌지 않게) — 수 · 날짜는 openpyxl 이 값으로 정한 갈래 그대로(검토 13회차)
+        data.append([(vals.get(c), 's' if isinstance(vals.get(c), str) else None, StyleArray(), None) for c in range(ncol)])   # 새 줄은 꾸밈 없이(자리를 내준 줄의 꾸밈이 남지 않게)
     data.sort(key=lambda cells: _cellstr(cells[ccol][0]) if ccol < len(cells) else '', reverse=True)
     for i, cells in enumerate(data + seps, hrow + 1):
         rd = rdims.get(id(cells))
@@ -1983,7 +2121,7 @@ def _write_sorted(ws, hrow: int, last: int, ncol: int, ccol: int, new_rows: list
             cell = ws.cell(row=i, column=c)
             cell.hyperlink = hl or None    # 링크를 먼저 — 링크를 달면 빈 칸에 주소를 값으로 넣는다
             cell.value = v
-            if v is not None:
+            if v is not None and dt:
                 cell.data_type = dt        # ★ 값을 넣으면 '=…' 이 수식(f)으로 바뀐다 — 원래 갈래로 되돌린다
             cell._style = copy(style)
 
@@ -2374,6 +2512,8 @@ class Plan:
             else:
                 self.same_noop += 1
             return
+        if cls == 'xlsx' and plat == 'bluesky' and (is_bs_snapshot(path) or is_bs_snapshot(ref if w == 'disk' else ref[0])):
+            cls = 'file'   # 블루스카이의 '그때의 명단'(uri 칸 없음) — 줄로 섞지 않고 보통 파일처럼(아래 'name (2)')
         if cls == 'xlsx':
             op.update(act='merge', kind='xlsx', dst=ref if w == 'disk' else dst)
             self.count(plat, acc, 'xlsx')
@@ -3203,10 +3343,16 @@ class Runner:
         except MergeRefused as ex:
             self.keep_aside(op, str(ex))
             return
+        if op.get('plat') in NEWER_WINS:
+            want['differ'] = True   # 같은 ID 에 다른 값 — 담기지 않은 것으로(검토 13회차 · NEWER_WINS 설명)
         part = ''
         seq = 0
         if job is not None:
             _check()
+            why = job.refusal()   # ★ 다시 쓰면 잃는 부분(검토 13회차) — 백업 · 일지 전에
+            if why:
+                self.keep_aside(op, why)
+                return
             before = sha256_of(dst)
             backup = self.backup(dst, 'xlsx_backup', before)
             part = self.tmp_for(dst, '.xlsx')
@@ -3217,6 +3363,11 @@ class Runner:
                 # ★ 저장한 것을 다시 열어 본다(머리 · 키 · 줄 수) — 받은 곳의 '값이 있는 모든 칸' 이 담겼나와 한 번에 읽는다
                 _check('저장한 장부 확인하는 중 — %s' % os.path.basename(dst))
                 bad, gaps = coverage(src, part, want, check=True)
+            except MergeRefused as ex:   # 쓰는 사이에 바뀐 장부(refusal 뒤) — 쓰지 않고 옆에 둔다
+                _unlink_quiet(part)
+                self.j.void(seq, why=str(ex))
+                self.keep_aside(op, str(ex))
+                return
             except BaseException:
                 _unlink_quiet(part)
                 self.j.void(seq)

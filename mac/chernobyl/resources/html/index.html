@@ -2915,8 +2915,9 @@
                         </div>
                         <div class="cons-after" id="cons-hold-note" hidden>
                             ⏸ 内閣会 감시 <b id="cons-hold-count">0</b>개가 합치기로 옮긴 곳을 받는 감시라 쉬고 있습니다 — <b>저장 경로 바꾸기</b> 를 누르면 모을 곳으로 이어 받습니다.
-                            <button class="btn btn-secondary btn-sm" id="cons-hold-repath-btn" onclick="consolidateRepath()">저장 경로 바꾸기</button>
+                            <button class="btn btn-secondary btn-sm" id="cons-hold-repath-btn" onclick="consolidateHoldRepath()">저장 경로 바꾸기</button>
                             <button class="btn btn-secondary btn-sm" id="cons-hold-dismiss-btn" onclick="consolidateHoldDismiss()">경로 그대로 다시 켜기</button>
+                            <span class="org-help" id="cons-hold-why" hidden></span>
                         </div>
                         <div class="section fx-log" style="margin-top:16px;">
                             <div class="section-label">로그</div>
@@ -7642,7 +7643,10 @@
             ['fanbox-path', 'Fanbox 탭'], ['tumblr-path', 'Tumblr 탭'], ['spinspin-path', 'SpinSpin 탭'], ['asked-path', 'Asked 탭'],
             ['naikakukai-path', '内閣会 기본 경로']];
         // pending — 아무것도 두기 전에 멈춘 새 판(일지가 있어 이어 하기로 마저 할 수 있다). last 는 그대로 앞의 마지막 합치기(검토 9회차)
-        function _consBlank() { return { sources: [], target: '', platforms: CONS_PLATFORMS.map(p => p[0]), mode: 'copy', last: null, pending: null }; }
+        // runs — 옮기기 판의 기록(받은 곳 · 플랫폼 · 모을 곳 · 홈 · skipped · 멈춤 …)을 runId 로. 쉬는 감시 알림의 '저장 경로 바꾸기' 가
+        //   그 감시를 쉬게 한 판으로 바꾼다(검토 13회차 — 예전엔 consConf.last 만 보아, 옮기기 r1 뒤 복사 r2 를 하면 r2 의 받은 곳만 바꾸고
+        //   r2 의 보류를 거둬 r1 의 감시는 영영 쉬었다). 보류에 없는 판은 백엔드가 목록을 알릴 때 버린다(_consRunsSync)
+        function _consBlank() { return { sources: [], target: '', platforms: CONS_PLATFORMS.map(p => p[0]), mode: 'copy', last: null, pending: null, runs: {} }; }
         let consConf = _consBlank();
         let _consRunning = false, _consCmd = '', _consPlan = null, _consPlanKey = '';
         // 잼 요청 번호 — 답이 부른 차례로 오지 않는다(스레드마다 따로). 불러오기의 답은 그 번호로만 가린다(검토 6회차)
@@ -7723,7 +7727,33 @@
             return !_consSame(el.value, el.defaultValue || '');
         }
         function _consGB(n) { n = Number(n) || 0; return n >= 1073741824 ? (n / 1073741824).toFixed(1) + ' GB' : n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : n >= 1024 ? Math.round(n / 1024) + ' KB' : n + ' B'; }
+        let _consHoldsKnown = false;   // 백엔드가 보류 목록을 한 번이라도 알렸다 — 그 전에는 runs 를 버리지 않는다
+        function _consRunsSync() {
+            if (!consConf.runs || typeof consConf.runs !== 'object' || Array.isArray(consConf.runs)) consConf.runs = {};
+            const keep = r => r && typeof r === 'object' && r.runId && r.mode !== 'copy';
+            [consConf.last, consConf.last && consConf.last.fallback, consConf.pending].forEach(r => {
+                if (!keep(r)) return;
+                // 마지막 합치기 · 이어 할 판은 지금 것으로 덮는다(바뀐 멈춤 · 경로 기록). 앞 판(fallback)은 없을 때만
+                if (r === consConf.last || r === consConf.pending || !consConf.runs[r.runId]) consConf.runs[r.runId] = _consStrip(r);
+            });
+            if (!_consHoldsKnown) return;
+            const live = new Set(_consHoldState.holds.map(h => h && h.runId).filter(x => x));
+            [consConf.last, consConf.pending].forEach(r => { if (r && r.runId) live.add(r.runId); });
+            Object.keys(consConf.runs).forEach(k => { if (!live.has(k)) delete consConf.runs[k]; });
+        }
+        // 그 판의 기록 — 마지막 합치기 · 이어 할 판이면 그 객체 자체(고치면 그대로 남게), 아니면 runs 의 것
+        function _consRunRec(rid) {
+            if (!rid) return null;
+            const L = consConf.last, P = consConf.pending;
+            if (L && L.runId === rid) return L;
+            if (P && P.runId === rid) return P;
+            const r = consConf.runs && consConf.runs[rid];
+            if (r && typeof r === 'object') return r;
+            if (L && L.fallback && L.fallback.runId === rid) return L.fallback;
+            return null;
+        }
         function consolidateSave() {
+            _consRunsSync();
             if (!backend || !backend.saveConfig) return;
             backend.saveConfig(JSON.stringify({ consolidate: consConf }));
         }
@@ -7736,7 +7766,10 @@
             consConf.mode = consConf.mode === 'move' ? 'move' : 'copy';
             if (!consConf.last || typeof consConf.last !== 'object') consConf.last = null;
             if (!consConf.pending || typeof consConf.pending !== 'object' || !consConf.pending.runId) consConf.pending = null;
+            if (!consConf.runs || typeof consConf.runs !== 'object' || Array.isArray(consConf.runs)) consConf.runs = {};
+            _consRunsSync();
             _consRender();
+            _consHoldNote();
             _consAfterSync();
         };
         // '저장 경로 바꾸기' 를 보일 판인가 — 마지막 합치기가 모을 곳에 무엇을 두고 끝났고(멈춤 · 되돌림 · 반쯤 되돌림 아님) 아직 경로를
@@ -7778,7 +7811,7 @@
             set('cons-suggest-btn', _consRunning);
             set('cons-target-btn', _consRunning);
             set('cons-repath-btn', _consRunning);        // 도는 동안은 누르지 않게(숨기지는 않는다 — 'start' 가 오기 전에 막힐 수 있다)
-            set('cons-hold-repath-btn', _consRunning);
+            _consHoldBtn();
             const last = consConf.last;
             // 마지막 합치기를 모르면(설정이 없음 · 옛 판) 도우미에게 맡긴다 — runId 없이 보내면 가장 새 '끝나지 않은' · '되돌리지 않은' 기록을 고른다
             const unknown = !(last && last.runId) && !!_consNorm(consConf.target);
@@ -8043,6 +8076,8 @@
             let o;
             try { o = typeof raw === 'string' ? JSON.parse(raw) : raw; } catch (e) { return; }
             _consHoldState = { holds: Array.isArray(o && o.holds) ? o.holds : [], held: Array.isArray(o && o.held) ? o.held : [] };
+            _consHoldsKnown = true;
+            _consRunsSync();
             try { renderNaikakukaiList(); } catch (e) {}
             _consHoldNote();
         };
@@ -8060,6 +8095,46 @@
             if (e) e.hidden = !n;
             const c = document.getElementById('cons-hold-count');
             if (c) c.textContent = String(n);
+            _consHoldBtn();
+        }
+        // 쉬는 감시를 쉬게 한 옮기기 판들 — [{runId, rec, why}] (why: 그 판으로는 저장 경로를 바꾸지 않을 까닭 · '' 이면 바꿀 수 있다)
+        function _consHoldRuns() {
+            const out = [], seen = new Set();
+            _consHoldState.holds.forEach(h => {
+                if (!h || h.kind !== 'move' || !h.runId || seen.has(h.runId)) return;
+                seen.add(h.runId);
+                const rec = _consRunRec(h.runId);
+                out.push({ runId: h.runId, rec: rec, why: _consRepathBlock(rec) });
+            });
+            return out;
+        }
+        // 알림의 '저장 경로 바꾸기' — 바꿀 수 있는 판이 있을 때만 켠다. 없으면 끄고 까닭을 단추 옆 · 툴팁에(검토 13회차)
+        function _consHoldBtn() {
+            const b = document.getElementById('cons-hold-repath-btn');
+            const w = document.getElementById('cons-hold-why');
+            const runs = _consHoldRuns();
+            const ok = runs.filter(r => !r.why);
+            let why = '';
+            if (_consRunning) why = '';
+            else if (!runs.length) why = _consHoldState.held.length ? '되돌린 합치기의 모을 곳을 받는 감시입니다 — 되돌리기 뒤 물음에 답하거나 <경로 그대로 다시 켜기> 를 누르십시오' : '';
+            else if (!ok.length) why = runs[0].why;
+            if (b) {
+                b.disabled = _consRunning || !ok.length;
+                b.title = why;
+            }
+            if (w) { w.textContent = why; w.hidden = !why; }
+        }
+        // 알림의 '저장 경로 바꾸기' — 쉬는 감시를 쉬게 한 판(들)마다 그 판의 받은 곳 · 모을 곳으로 바꾸고 그 판의 보류를 거둔다.
+        //   멈춘 · 반쯤 되돌린 · 이어 하기가 먼저인 판은 바꾸지 않는다(보류는 그 판을 마저 끝낼 때까지 — 검토 13회차)
+        function consolidateHoldRepath() {
+            if (_consRunning) return;
+            const runs = _consHoldRuns();
+            if (!runs.length) { appendLog('쉬는 감시를 쉬게 한 옮기기를 찾지 못했습니다 — 탭에서 직접 바꾸거나 <경로 그대로 다시 켜기> 를 누르십시오', 'warning', 'consolidate'); return; }
+            runs.forEach(r => {
+                if (r.why) appendLog(_orgEsc(r.why) + ' (' + _orgEsc(r.runId) + ')', 'warning', 'consolidate');
+                else consolidateRepath(r.rec);
+            });
+            _consHoldBtn();
         }
         // 内閣会 목록의 '다시 켜기' — 그 감시만 지금 경로 그대로 받는다
         function consolidateHoldResume(i) {
@@ -8138,9 +8213,21 @@
             try { renderOrganizeRules(); } catch (e) {}
             try { renderOrganizeAccounts(); } catch (e) {}
         }
-        function _consRepathPlan() {
-            const L0 = consConf.last;
-            if (!L0 || !L0.runId || L0.undone || !Array.isArray(L0.sources) || !Array.isArray(L0.platforms)) return null;
+        // 그 판으로 저장 경로를 바꾸지 않을 까닭 — '' 이면 바꿀 수 있다. ★ 끝난 판만(_consAfterWanted 와 같은 문): 멈춘 · 이어 하기가 먼저인 ·
+        //   반쯤 되돌린 판은 받은 곳에 장부 · 진행 표시가 남아 있어, 바꾸면 内閣会가 반쯤 합친 모을 곳에 처음부터 다시 받았고 보류도
+        //   거둬졌다(검토 13회차 — 쉬는 감시 알림의 단추가 이 문을 거치지 않았다)
+        function _consRepathBlock(L) {
+            if (!L || !L.runId) return '그 합치기의 기록을 몰라 저장 경로를 바꾸지 않습니다 — 탭에서 직접 바꾸십시오';
+            if (L.undone) return '되돌린 합치기라 저장 경로를 바꾸지 않습니다';
+            if (L.undoPartial) return '반쯤 되돌린 합치기라 저장 경로를 바꾸지 않습니다 — <되돌리기> 를 마저 하십시오';
+            if (L.stopped || L.needResume) return '다 끝나지 않은(멈춘) 합치기라 저장 경로를 바꾸지 않습니다 — <이어 하기> 로 마저 끝낸 뒤 바꾸십시오';
+            if (!Array.isArray(L.sources) || !Array.isArray(L.platforms)) return '그 합치기의 받은 곳을 몰라 저장 경로를 바꾸지 않습니다 — 탭에서 직접 바꾸십시오';
+            if (L.did === false) return '그 합치기는 모을 곳에 둔 것이 없어 저장 경로를 바꾸지 않습니다';
+            return '';
+        }
+        function _consRepathPlan(rec) {
+            const L0 = rec || consConf.last;
+            if (_consRepathBlock(L0)) return null;
             // ★ 걸은 받은 곳만 — 도우미는 걸은 곳만 sources 로 보내고, 빠진 디스크 · 읽지 못한 곳은 skipped 로 따로 보낸다. 그런 곳을 쓰던
             //   탭 · 감시까지 모을 곳으로 바꾸면 합치지 않은 곳의 장부 · 표시를 두고 빈 모을 곳에 처음부터 다시 받았다(검토 6회차)
             const skip = Array.isArray(L0.skipped) ? L0.skipped : [];
@@ -8168,20 +8255,22 @@
             const orgs = _consOrgMoves(last, home);
             return { target: t, tabs: tabs, watches: watches, orgs: orgs };
         }
-        function consolidateRepath() {
-            const plan = _consRepathPlan();
+        // rec — 바꿀 판의 기록(없으면 마지막 합치기). 쉬는 감시 알림은 그 감시를 쉬게 한 판을 넘긴다(검토 13회차)
+        function consolidateRepath(rec) {
+            const L = rec || consConf.last;
+            const isLast = L === consConf.last;
+            const block = _consRepathBlock(L);
+            const plan = block ? null : _consRepathPlan(L);
             if (!plan || !plan.target) {
-                const l = consConf.last;
-                appendLog(l && l.runId && l.did === false ? '마지막 합치기는 모을 곳에 둔 것이 없어 저장 경로를 바꾸지 않습니다'
-                    : '마지막 합치기의 받은 곳을 몰라 저장 경로를 바꾸지 않습니다 — 탭에서 직접 바꾸십시오', 'warning', 'consolidate');
-                document.getElementById('cons-after').hidden = true;
+                appendLog(block || '그 합치기의 모을 곳을 몰라 저장 경로를 바꾸지 않습니다 — 탭에서 직접 바꾸십시오', 'warning', 'consolidate');
+                if (isLast) document.getElementById('cons-after').hidden = true;
                 return;
             }
             const t = plan.target;
             if (!plan.tabs.length && !plan.watches.length && !plan.orgs.length) {
                 appendLog('바꿀 저장 경로가 없습니다 — 이번에 합친 받은 곳을 쓰는 탭 · 内閣会 감시 · 정리하기 받은 곳이 없습니다', 'info', 'consolidate');
-                document.getElementById('cons-after').hidden = true;
-                _consRepathRelease(consConf.last);   // 쉬게 할 감시가 없다
+                if (isLast) document.getElementById('cons-after').hidden = true;
+                _consRepathRelease(L);   // 쉬게 할 감시가 없다
                 return;
             }
             const lines = plan.tabs.map(x => '· ' + x.label + ': ' + x.from)
@@ -8190,7 +8279,7 @@
             if (!confirm('이 저장 경로들을 ' + t + ' 로 바꿀까요?\n\n' + lines.join('\n') + '\n\n(이번에 합친 받은 곳을 쓰던 것만 — 다른 탭은 그대로)')) return;
             // ★ 바꾸기 전 값을 그 판의 기록(consConf.last.repath)에 — 그 판을 되돌리면 저장 경로도 예전으로 되돌릴지 묻는다. 예전엔 되돌린 뒤에도
             //   탭 · 内閣会 감시가 비워진 모을 곳을 가리켜, 다음 수집이 장부 없는 자리에 처음부터 다시 받았다(검토 3회차)
-            const last = consConf.last;
+            const last = L;
             if (last) {
                 const rp = last.repath && last.repath.target && _consSame(last.repath.target, t) ? last.repath : { target: t, tabs: [], watches: [] };
                 plan.tabs.forEach(x => { if (!rp.tabs.some(y => y.id === x.id)) rp.tabs.push({ id: x.id, label: x.label, from: x.from }); });
@@ -8214,7 +8303,7 @@
                 _consOrgRefresh();
             }
             appendLog('저장 경로를 모을 곳으로 바꿨습니다 — ' + lines.length + '곳 → ' + _orgEsc(t) + ' (' + _orgEsc(lines.map(l => l.slice(2).split(':')[0]).join(' · ')) + ')', 'success', 'consolidate');
-            document.getElementById('cons-after').hidden = true;
+            if (isLast) document.getElementById('cons-after').hidden = true;
             // ★ 감시는 이제 모을 곳을 받는다 — 그 판의 보류를 거둔다(검토 10회차)
             _consRepathRelease(last);
             consolidateHoldsRefresh();
@@ -8430,6 +8519,7 @@
                     meta.textContent = ev.needResume ? '이어 하기 먼저' : partial ? (ev.stopped ? '되돌리기 멈춤' : '일부만 되돌림') : ev.ok ? '되돌림' : '일부만 되돌림';
                     let undoneLast = null;
                     if (ev.runId && consConf.last && consConf.last.runId === ev.runId) {
+                        if (ev.needResume) consConf.last.needResume = true;   // 끊긴 판 — 이어 하기 전에는 저장 경로를 바꾸지 않는다(_consRepathBlock)
                         if (!partial) { consConf.last.undone = true; undoneLast = consConf.last; }
                         // ★ 반쯤 되돌린 판 — 다시 켠 뒤에도 '저장 경로 바꾸기' 를 내밀지 않는다(_consAfterWanted). 다 되돌리면 undone 이 대신한다
                         else if (c.restored || c.removed) consConf.last.undoPartial = true;
