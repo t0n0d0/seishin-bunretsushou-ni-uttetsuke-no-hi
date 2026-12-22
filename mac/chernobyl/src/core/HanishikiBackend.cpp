@@ -4728,6 +4728,7 @@ void HanishikiBackend::loadConfig()
             QString tw = m_config->formData().value(QStringLiteral("twitter-path")).toString();
             if (tw.startsWith(QLatin1Char('~'))) tw.replace(0, 1, QDir::homePath());
             const QString twRoot = tw.isEmpty() ? QString() : tw + QStringLiteral("/twitter");
+            consHoldsLoad();   // ★ 검토 14회차 — 지난 실행의 합치기 보류를 배달 전에 읽는다(늦게 읽어 보류를 못 보고 옮긴 받은 곳에 놓았다)
             QThread *t = QThread::create([this, twRoot]() { deliverStagedCaptures(twRoot); });
             connect(t, &QThread::finished, t, &QThread::deleteLater);
             t->start();
@@ -8127,6 +8128,7 @@ bool HanishikiBackend::deliverStagedFile(const QString &staged, const QString &d
     //   mkpath 로 옮겨 간 계정 폴더를 다시 만들어 캡쳐를 놓았다(카드는 모을 곳에). 합치기와 상관없이 없던 폴더는 예전처럼 만든다
     //   (검토 11회차). 쉬지 않는다 — 저장 경로를 바꾸거나 다시 받으면 바로 옮긴다
     {
+        consHoldsLoad();   // 어느 걸음이 먼저 오든 지난 실행의 보류를 본다(잠금 안에서 한 번만 읽는다)
         QJsonArray holds;
         {
             QMutexLocker lk(&m_consolidateMutex);
