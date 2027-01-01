@@ -3,7 +3,7 @@
 """배치 점검 — 창 폭을 몇 가지로 바꿔 가며 기능 화면 열넷과 설정 화면이 제대로 놓이는지 격리 사본에서 잰다.
 
     python3 akashi/iso.py start                                   # 먼저 격리 사본을 띄운다
-    python3 akashi/check_layout.py                                # 폭 1180 1000 800 600 420 × 기능 화면 + 설정
+    python3 akashi/check_layout.py                                # 폭 1180 1000 800 600 420 375 × 기능 화면 + 설정
     python3 akashi/check_layout.py --widths 1440 900 --tabs twitter,settings
     python3 akashi/check_layout.py --seed-targets 17              # 긴 대상 목록(sample_user_01…)에서 한 줄 높이
     python3 akashi/check_layout.py --shots "$TMPDIR/akashi-layout" # 폭·화면마다 그림 한 장
@@ -13,7 +13,8 @@
 폭(CSS px — 앱 배율을 거친 '화면 안쪽' 폭)마다, 화면마다 보는 것:
   모드       기능 화면의 data-fxmode(넓음·보통·좁음)가 실제 내용 폭과 맞나(≥860 넓음 · ≥560 보통)
   열         내용 판의 data-cols 와 실제로 그려진 격자 열 수가 같나 (설정은 격자 열 수를 알려 줌)
-  시작 단추  단추 줄의 첫 .btn-primary(넓음은 실행 기둥, 보통·좁음은 위 띠)가 맨 위 첫 화면 안에
+  시작 단추  단추 줄의 첫 .btn-primary(넓음은 실행 기둥, 보통·좁음은 위 띠)가 — 핸드폰 배치(560px
+             이하)에서는 그것을 대신 누르는 아래 엄지 단추(#we-go)가 — 맨 위 첫 화면 안에
              통째로 있고, 가운데·양 끝 세 점 모두에서 맨 위 요소가 바로 그 단추인가(가려지지 않았나)
   옆넘침     .scroll-area 의 scrollWidth − clientWidth > 1 — 오른쪽이 잘려 안 보이는 내용이 있다
   삐져나옴   오른쪽 끝이 화면 끝을 넘는데, 안쪽의 overflow:hidden/clip 조상이 잘라 주지 않는 요소
@@ -91,11 +92,14 @@ from lib.ws import WsError  # noqa: E402
 WIDE_MIN = 860                # W >= 860 넓음
 NARROW_MIN = 560              # 560 <= W < 860 보통, 그 아래 좁음
 
-DEFAULT_WIDTHS = (1180, 1000, 800, 600, 420)
+DEFAULT_WIDTHS = (1180, 1000, 800, 600, 420, 375)
 DEFAULT_HEIGHT = 760
 TOL = 1                       # px — 소수점 배치(배율)의 반올림 흔들림
 ROW_EXPECT = 33               # 대상 한 줄(.batch-target-item) — @container 규칙으로 한 줄에 든 높이
 ROW_MAX = 45                  # 이보다 크면 두 줄로 접힌 것
+PHONE_W = 560                 # 화면이 이 폭 아래면 엄지로 쓰는 배치(index.html 의 @media) — 칸이 40px 이라 한 줄이 높고,
+PHONE_ROW = 53                #   별명 · 계정을 정해 둔 대상만 아랫줄이 하나 더 있다(심는 대상은 셋에 하나가 별명을 쥔다)
+PHONE_ROW2 = 97
 SEED_PLAT = "twitter"         # 긴 목록을 심는 판(대상 목록이 있고 스키마가 가장 넓다)
 K_GROUP = "hanishiki.settingsGroup"
 SETTINGS_GROUP = "all"        # 설정은 묶음 여섯을 다 펼쳐 잰다(열 수가 의미 있는 것은 이때뿐)
@@ -106,7 +110,7 @@ MASK_CSS = ("input:not([type=checkbox]):not([type=radio]):not([type=range]):not(
             "{-webkit-text-security:disc !important}")
 
 MODE_KO = {"wide": "넓음", "mid": "보통", "narrow": "좁음", "": "(없음)"}
-WHERE_KO = {"bar": "위띠", "run": "기둥", "board": "판"}
+WHERE_KO = {"bar": "위띠", "run": "기둥", "board": "판", "dock": "아래"}
 
 
 # ── 화면 쪽 도우미 — 매번 함수 안에 넣어 돌린다(전역에 아무것도 남기지 않는다) ─────
@@ -341,7 +345,7 @@ byCutter.forEach(function (g) { out.cut.push(g); });
 // ── 시작 단추 ── 단추 줄은 넓음이면 실행 기둥, 보통·좁음이면 위 띠에 있다
 function startInfo(btn) {
   if (!btn) return { why: '없음' };
-  var nm = name(btn), where = btn.closest('.fx-bar') ? 'bar' : btn.closest('.fx-run') ? 'run' : 'board';
+  var nm = name(btn), where = btn.closest('#we-dock') ? 'dock' : btn.closest('.fx-bar') ? 'bar' : btn.closest('.fx-run') ? 'run' : 'board';
   var cs = getComputedStyle(btn);
   if (cs.display === 'none' || cs.visibility === 'hidden') return { why: '숨음', el: nm, where: where };
   var r = btn.getBoundingClientRect();
@@ -372,6 +376,9 @@ if (fx) {
          || T.querySelector(':scope > .fx-bar .fx-bar-btns > .btn-row .btn-primary');
   if (!btn) { var sb = document.getElementById(A.tab + '-start-btn'); if (sb && T.contains(sb)) btn = sb; }
   if (!btn) btn = T.querySelector('.btn-row .btn-primary');
+  // 핸드폰 배치 — 진짜 단추는 숨기고 아래 엄지 단추가 대신 누른다
+  var dockGo = document.getElementById('we-go');
+  if (dockGo && matchMedia('(max-width: 560px)').matches) btn = dockGo;
   out.start = startInfo(btn);
 }
 
@@ -578,6 +585,10 @@ def judge(m: dict, seed_n: int = 0) -> list:
     if rows is not None and seed_n:
         if rows["n"] != seed_n:
             probs.append(("대상 줄", "대상 줄이 %d개 보임 — 심은 %d개와 다름" % (rows["n"], seed_n)))
+        elif (m.get("vw") or 9999) <= PHONE_W:
+            if rows["med"] > PHONE_ROW or rows["max"] > PHONE_ROW2:
+                probs.append(("대상 줄", "대상 줄이 엄지 배치의 크기를 넘음 — 보통 %dpx(기준 ≤%d) · 가장 높은 %dpx(기준 ≤%d) · 목록 폭 %dpx"
+                              % (rows["med"], PHONE_ROW, rows["max"], PHONE_ROW2, rows["listW"])))
         elif rows["max"] > ROW_MAX:
             probs.append(("대상 줄", "대상 줄이 두 줄로 접힘 — 최대 %dpx (보통 %dpx · 기준 ≤%dpx · 목록 폭 %dpx)"
                           % (rows["max"], rows["med"], ROW_MAX, rows["listW"])))

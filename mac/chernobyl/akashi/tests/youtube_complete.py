@@ -52,8 +52,7 @@ def files_in(d: Path, suffixes=None):
 
 
 def where_from(p: Path) -> str:
-    out = subprocess.run(['/usr/bin/xattr', '-p', 'com.apple.metadata:kMDItemWhereFroms', str(p)], capture_output=True, text=True)
-    return out.stdout if out.returncode == 0 else ''
+    return C.source_url(p)
 
 
 def poke(p: Path, offset: int) -> None:
@@ -68,8 +67,8 @@ def poke(p: Path, offset: int) -> None:
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    ffmpeg = (app / 'Contents' / 'MacOS' / 'ffmpeg') if app else None
-    py = (app / 'Contents' / 'Resources' / 'python_env' / 'bin' / 'python3') if app else None
+    ffmpeg = (C.paths.programs(app) / 'ffmpeg') if app else None
+    py = (C.paths.resources(app) / 'python_env' / 'bin' / 'python3') if app else None
     if not ffmpeg or not ffmpeg.exists() or not py or not py.exists():
         print('번들 ffmpeg · 파이썬이 없습니다 — 빌드부터')
         return 2

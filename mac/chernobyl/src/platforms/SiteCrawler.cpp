@@ -23,6 +23,9 @@
 #include <QTimer>
 #include <QProcess>
 #include <QDateTime>
+#ifdef Q_OS_LINUX
+#include <QStandardPaths>
+#endif
 
 SiteCrawler::SiteCrawler(HanishikiBackend *backend, QWebEngineProfile *sharedProfile, QObject *parent)
     : QObject(parent)
@@ -72,7 +75,12 @@ void SiteCrawler::crawl(const QJsonObject &config)
 
     m_saveDir = config["path"].toString();
     m_saveDir.replace("~", QDir::homePath());
+#ifdef Q_OS_LINUX
+    // 한국어 우분투의 받는 폴더는 '~/다운로드' 다 — 이름을 박지 않고 물어본다
+    if (m_saveDir.isEmpty()) m_saveDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation) + "/Crawl";
+#else
     if (m_saveDir.isEmpty()) m_saveDir = QDir::homePath() + "/Downloads/Crawl";
+#endif
 
     m_maxDepth  = config["depth"].toInt(3);
     m_maxPages  = config["maxPages"].toInt(1000);
@@ -427,6 +435,8 @@ void SiteCrawler::processRenderedHtml(const QString &html, const QString &url, i
             QString("(\"%1\")").arg(QDateTime::currentDateTimeUtc().toString(Qt::ISODate)), fullPath});
         QProcess::execute("xattr", {"-w", "com.apple.metadata:kMDItemWhereFroms",
             url, fullPath});
+#elif defined(Q_OS_LINUX)
+        FileHelper::setDownloadMeta(fullPath, url);
 #endif
     }
 
@@ -654,6 +664,7 @@ QString SiteCrawler::urlToLocalPath(const QString &url)
         QString base = QFileInfo(filename).completeBaseName();
         base = FileHelper::sanitizeFilename(base, 150);   // NFC 정규화 + 금지문자만 치환 + 바이트 상한
         filename = ext.isEmpty() ? base : base + "." + ext;
+        filename = FileHelper::fitFileName(QString(), filename);   // 우분투만 — 한글 150자는 450바이트다(FileHelper.h 설명)
     }
 
     QString localPath = subdir.isEmpty() ? filename : (subdir + "/" + filename);
@@ -1751,7 +1762,7 @@ void SiteCrawler::savePageListExcel(const QString &saveDir)
     }
 
     QString excelPath = saveDir + "/crawl_pages.xlsx";
-    xl.save(excelPath);
+    if (!xl.save(excelPath)) return;   // 까닭은 저장 쪽이 기록에 적는다 — '저장' 이라 적지 않는다
 
 #ifdef Q_OS_MACOS
     QProcess::execute("xattr", {"-w", "com.apple.metadata:kMDItemDownloadedDate",

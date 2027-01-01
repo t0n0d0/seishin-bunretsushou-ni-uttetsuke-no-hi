@@ -46,11 +46,11 @@ def main() -> int:
 
     user_chrome = C.listen_pids(C.USER_CAPTURE_PORT)
     print('[사용자 앱 Chrome %d] %s' % (C.USER_CAPTURE_PORT, user_chrome or '없음'))
-    other = C.work_dir('other_copy_home') / 'Library' / 'Application Support' / 'Hanishiki'
+    other = C.paths.data_dir(C.work_dir('other_copy_home'))
     try:
         if not C.iso_start():
             return 2
-        own = Path(C.iso_state()['home']) / 'Library' / 'Application Support' / 'Hanishiki'
+        own = C.paths.data_dir(C.iso_state()['home'])
         print('   사본 데이터 폴더 끝:', '/'.join(own.parts[-4:]))
         check('사본 데이터 폴더가 생겼다', own.is_dir())
         C.iso_stop(wipe=False)                                    # 홈은 두고 끈다

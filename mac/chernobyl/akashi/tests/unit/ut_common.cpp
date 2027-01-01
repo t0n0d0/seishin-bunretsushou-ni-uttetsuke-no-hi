@@ -14,12 +14,15 @@
 #include <QTcpSocket>
 #include <QThread>
 #include <QTimeZone>
+#include <QProcess>
+#include <QXmlStreamReader>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <sys/resource.h>
 #include <QCryptographicHash>
 #include "core/Common.h"
+#include "core/RunTally.h"
 #include "utils/FileHelper.h"
 #include "utils/HttpClient.h"
 #include "utils/ExcelWriter.h"
@@ -27,6 +30,8 @@
 #include "xlsxdocument.h"
 #include "xlsxcellrange.h"
 #include <algorithm>
+#include <functional>
+#include <memory>
 
 static int g_fail = 0;
 static void check(const char *name, bool ok, const QString &detail = QString())
@@ -284,6 +289,10 @@ static void testRobustCopy(const QString &root)
     // 저장 디스크 판정 — 내장 디스크의 임시 폴더는 '밖' 이 아니고 늘 붙어 있다. 빠진 외장 디스크 자리는 붙어 있지 않다.
     check("디스크 판정 — 내장 디스크의 폴더는 임시 디스크를 거치지 않는다", !Common::isOffLocalPath(d + "/out/a/cap.html"));
     check("디스크 판정 — 내장 디스크는 붙어 있다", Common::saveVolumePresent(d + "/out/a/cap.html"));
+#ifdef Q_OS_LINUX
+    check("디스크 판정 — /media 아래(꽂은 디스크)는 임시 디스크를 거친다",
+          Common::isOffLocalPath("/media/" + qEnvironmentVariable("USER", "user") + "/hk-ut-no-such-disk/twitter/a/captures/x.html"));
+#else
     check("디스크 판정 — /Volumes 아래는 임시 디스크를 거친다", Common::isOffLocalPath("/Volumes/hk-ut-no-such-disk/twitter/a/captures/x.html"));
     // 끊긴 NAS 연결(Mountain Duck 자리에 연결 폴더가 없다) — 시험의 HOME 은 작업 폴더다(unit_common.py). /Volumes 는 건드리지 않는다
     const QString duck = QDir::homePath() + "/Mountain Duck/hk-ut-nas";
@@ -295,6 +304,7 @@ static void testRobustCopy(const QString &root)
     QDir(QDir::homePath() + "/Mountain Duck").removeRecursively();
     check("디스크 판정 — CloudStorage 연결 아래는 임시 디스크를 거친다",
           Common::isOffLocalPath(QDir::homePath() + "/Library/CloudStorage/hk-ut-nas/twitter/x.html"));
+#endif
 
     // 합성 카드 — 붙인 미디어 수 / 있어야 할 수를 끝에 적고, 빠진 것은 글로 알린다
     const QString cdir = d + "/user/captures";
@@ -401,6 +411,101 @@ static QStringList partLeftovers(const QString &dir)
     return QDir(dir).entryList({QStringLiteral(".xlsx_*.part")}, QDir::Files | QDir::Hidden);
 }
 
+static QByteArray zipPart(const QString &xlsx, const QString &part)
+{
+    QProcess p;
+    p.start("/usr/bin/unzip", {"-p", xlsx, part});
+    p.waitForFinished(10000);
+    return p.readAllStandardOutput();
+}
+
+// 글은 글 그대로(검토 16회차 2) — QXlsx 의 write() 는 'mailto:' · 'file://' 가 든 글과 주소로 시작하는 글을 통째로 주소로 보아 칸을 비우거나
+//   '%0A' 로 적고, '=' 로 시작하는 글을 수식으로 바꿨다. 옛 판이 적은 칸은 다시 받은 글과 견주어 고친다.
+static void testExcelText(const QString &root)
+{
+    const QString dir = root + "/xltext";
+    QDir().mkpath(dir);
+    const QStringList texts = {
+        "안녕하세요 mailto: 로 시작하는 주소를 눌러", "문의는 mailto:nobody@example.invalid 로", "file:// 로 여는 문서", "https://example.com 오늘의 글",
+        "https://example.com/a/b 첫 줄\n둘째 줄 100% 확실", "http://example.com/x?a=1&b=2%20c\nhttps://example.org/y", "=LOVE のライブ", "=1+1", "=)",
+        "https://example.com/a.jpg?format=jpg&name=orig\nhttps://example.com/b.jpg?format=jpg&name=orig", "https://example.com/one", "평범한 글",
+        "  앞뒤 빈칸  ", "탭\t과 줄\n바꿈", "https://예시.example/경로/글", "mailto:nobody@example.invalid", "ftp://example.com/a b", "https://example.com/a%20b",
+        "https://example.com/q?x=\"y\"", "", "0", "-1", "123456789012345678901"};
+    // 1) 새 판 — 적은 그대로 읽힌다(두 갈래의 writeRow · 머리줄)
+    const QString now = dir + "/now.xlsx";
+    {
+        ExcelWriter w;
+        w.writeHeader({"id", "=머리"});
+        int row = 2;
+        for (const QString &t : texts) w.writeRow(row++, {QString::number(row), t});
+        for (const QString &t : texts) w.writeRow(row++, {QString::number(row), t}, QColor("#ffeecc"));
+        w.save(now);
+    }
+    QStringList off;
+    {
+        QXlsx::Document d(now);
+        for (int k = 0; k < 2; ++k)
+            for (int i = 0; i < texts.size(); ++i) {
+                const QString got = d.read(2 + i + k * int(texts.size()), 2).toString();
+                if (got != texts[i]) off << texts[i] + " → " + got;
+            }
+        if (d.read(1, 2).toString() != QString("=머리")) off << "머리줄";
+        if (d.cellAt(8, 2) && d.cellAt(8, 2)->hasFormula()) off << "수식";
+    }
+    check("엑셀 글자 — 주소 · mailto: · file:// · '=' · 줄바꿈이 든 글이 적은 그대로 읽힌다", off.isEmpty(), off.join(" | "));
+    // 2) 주소 하나만 든 칸은 누르면 열린다 · 여럿이거나 글이 섞였으면 글자로만
+    {
+        const QByteArray sheet = zipPart(now, "xl/worksheets/sheet1.xml"), rels = zipPart(now, "xl/worksheets/_rels/sheet1.xml.rels");
+        const int links = int(sheet.count("<hyperlink "));
+        check("엑셀 글자 — 주소 하나만 든 칸만 링크", links == 6 && rels.contains("Target=\"https://example.com/one\"") && !rels.contains("%0A") && !rels.contains("a.jpg")
+                  && !sheet.contains("<f>"), QString("링크 %1개(6 이어야 한다: /one · 예시.example · 따옴표가 든 주소가 두 번씩)").arg(links));
+    }
+    // 3) 엑셀 파일이 담지 못하는 글자 — 빼고 적는다(파일이 깨지지 않는다)
+    {
+        const QString bad = QString("가") + QChar(0x0B) + "나" + QChar(0x00) + "다" + QChar(0xFFFF) + "라" + QChar(0xD83D) + "마" + QString::fromUcs4(U"\U0001F600") + QChar(0xDE00);
+        const QString want = QString("가나다라마") + QString::fromUcs4(U"\U0001F600");
+        const QString f = dir + "/ctl.xlsx";
+        ExcelWriter w;
+        w.writeHeader({"id", "text"});
+        w.writeRow(2, {"1", bad});
+        w.writeRow(3, {"2", "뒷줄"});
+        w.save(f);
+        QXmlStreamReader x(zipPart(f, "xl/sharedStrings.xml"));
+        while (!x.atEnd()) x.readNext();
+        QXlsx::Document d(f);
+        check("엑셀 글자 — 제어 문자 · U+FFFF · 짝 없는 서로게이트는 빼고 적는다(나머지 글 · 뒷줄 그대로)",
+              !x.hasError() && d.read(2, 2).toString() == want && d.read(3, 2).toString() == QString("뒷줄"), x.errorString() + " " + d.read(2, 2).toString());
+    }
+    // 4) 옛 판(QXlsx 의 write)이 적은 칸 — 다시 받은 글과 견주어 모두 되살린다. 정말 다른 글은 건드리지 않는다
+    {
+        const QString old = dir + "/old.xlsx";
+        QXlsx::Document w;
+        for (int i = 0; i < texts.size(); ++i) w.write(2 + i, 1, texts[i]);
+        w.saveAs(old);
+        QXlsx::Document d(old);
+        QStringList bad;
+        int hurt = 0;
+        for (int i = 0; i < texts.size(); ++i) {
+            QString cell = d.read(2 + i, 1).toString();
+            if (cell == texts[i]) continue;
+            ++hurt;
+            const QString was = cell;
+            if (!ExcelWriter::mendCell(cell, texts[i]) || cell != texts[i]) bad << texts[i] + " (옛 칸: " + was + ")";
+        }
+        QString kept = "예전에 받은 글", empty;
+        const bool safe = !ExcelWriter::mendCell(kept, "https://example.com 새 글") && kept == "예전에 받은 글" && !ExcelWriter::mendCell(empty, "평범한 새 글") && empty.isEmpty();
+        check("옛 엑셀 — 망가진 칸을 다시 받은 글로 고친다(정말 다른 글은 그대로)", hurt >= 6 && bad.isEmpty() && safe, QString("망가진 칸 %1 · 못 고친 칸 %2").arg(hurt).arg(bad.join(" | ")));
+        const QString list = d.read(2 + 9, 1).toString();
+        check("옛 엑셀 — '%0A' 로 이어진 주소 목록은 다시 받지 않아도 되돌린다(주소 안의 %0A 는 그대로)",
+              list.contains("%0Ahttps://") && ExcelWriter::mendLinkList(list) == texts[9]
+                  && ExcelWriter::mendLinkList("https://example.com/s?text=a%0Ab%0Ahttps%3A%2F%2Fexample.org") == QLatin1String("https://example.com/s?text=a%0Ab%0Ahttps%3A%2F%2Fexample.org"), list);
+        QString cut = QString(200, QChar(u'가'));
+        QString other = QString(200, QChar(u'나'));
+        check("옛 엑셀 — 앞부분만 적은 칸은 온전한 글로, 다른 글은 그대로", ExcelWriter::mendCut(cut, QString(300, QChar(u'가')), 200) && cut.size() == 300
+                  && !ExcelWriter::mendCut(other, QString(300, QChar(u'가')), 200));
+    }
+}
+
 static void testExcelSave(const QString &root)
 {
     QStringList hooked;
@@ -480,6 +585,37 @@ static void testExcelSave(const QString &root)
               QString("limited=%1 saved=%2 hooked=%3").arg(int(limited)).arg(int(savedBig)).arg(hooked.join(",")));
         const bool savedAfter = big.save(full);
         check("엑셀 저장 — 공간이 돌아오면 그 큰 문서도 저장된다", savedAfter && ExcelWriter::xlsxWrittenToEnd(full) && readAllOf(full).size() > 16 * 1024);
+    }
+
+    // 이어 쓸 옛 표 읽기 — 읽히면 줄을, 깨졌으면 옆 이름으로 옮긴다(예전엔 빈 표로 읽혀, 그 대상의 기록이 이번 판의 줄로 바뀌었다)
+    {
+        const QString old = dir + "/old.xlsx";
+        const auto rows = [](const ExcelWriter::OldTable &t) { QStringList l; for (const QStringList &r : t.rows) l << r.join("|"); return l.join(" / "); };
+        const auto none = ExcelWriter::takeOldTable(old, 3);
+        ExcelWriter ow;
+        ow.writeHeader({"id", "text", "more"});
+        ow.writeRow(2, {"a1", "첫 글", "x"});
+        ow.writeRow(3, {"", "첫 칸이 빈 줄", "y"});
+        ow.writeRow(4, {"═══ 구분 ═══"});
+        ow.writeRow(5, {"b2", "https://example.com/한 줄\n둘째", "넷째 칸은 없다"});
+        const bool wrote = ow.save(old);
+        const auto good = ExcelWriter::takeOldTable(old, 3);
+        check("옛 표 읽기 — 파일이 없으면 빈 표 · 있으면 머리줄과 첫 칸이 빈 줄만 빼고 그대로",
+              none.safe && none.rows.isEmpty() && none.setAside.isEmpty() && wrote && good.safe && good.setAside.isEmpty()
+                  && rows(good) == QString("a1|첫 글|x / ═══ 구분 ═══|| / b2|https://example.com/한 줄\n둘째|넷째 칸은 없다"), rows(good));
+        const QByteArray cut = readAllOf(old).left(700);
+        writeAllTo(old, cut);
+        const auto moved = ExcelWriter::takeOldTable(old, 3);
+        check("옛 표 읽기 — 깨진 파일은 옆 이름으로 옮기고 새로 만들게 한다(내용은 한 바이트도 안 바뀐다)",
+              moved.safe && moved.rows.isEmpty() && !QFile::exists(old) && QFileInfo(moved.setAside).fileName().startsWith("old (읽지 못한 표 ")
+                  && moved.setAside.endsWith(".xlsx") && readAllOf(moved.setAside) == cut, moved.setAside);
+        writeAllTo(old, cut);
+        QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::ExeOwner);
+        const auto stuck = ExcelWriter::takeOldTable(old, 3);
+        QFile::setPermissions(dir, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        check("옛 표 읽기 — 옮기지도 못하면 그 이름에 쓰지 말라고 한다", !stuck.safe && stuck.rows.isEmpty() && readAllOf(old) == cut);
+        QFile::remove(old);
+        QFile::remove(moved.setAside);
     }
 
     // 쓸 수 없는 폴더 — 실패를 알리고(훅) 원래 파일은 그대로
@@ -699,6 +835,25 @@ static void testCaptureDeliveryGuard()
           QString("both=%1 deliveries=%2 claims=%3").arg(both.load()).arg(deliveries.load()).arg(claims.load()));
 }
 
+// ── 창을 화면 안에 ────────────────────────────────────────────────────────────────────────────
+static void testFitWindow()
+{
+    const QRect mac(0, 25, 1680, 1025);          // 메뉴 막대를 뺀 작업 영역
+    const QSize min(360, 480);
+    auto s = [](const QRect &r) { return QString("%1,%2 %3x%4").arg(r.x()).arg(r.y()).arg(r.width()).arg(r.height()); };
+    const QRect in(652, 100, 375, 812);
+    check("창 — 화면 안에 있으면 그대로", Common::fitWindowRect(in, mac, min) == in);
+    const QRect wide = Common::fitWindowRect(QRect(652, 100, 1180, 820), mac, min);
+    check("창 — 오른쪽으로 나간 넓은 창은 안으로 민다(크기는 그대로)", wide == QRect(500, 100, 1180, 820), s(wide));
+    const QRect tl = Common::fitWindowRect(QRect(-300, -40, 1180, 820), mac, min);
+    check("창 — 왼쪽 · 위로 나간 것도", tl == QRect(0, 25, 1180, 820), s(tl));
+    const QRect big = Common::fitWindowRect(QRect(100, 60, 2400, 1400), mac, min);
+    check("창 — 작업 영역보다 크면 줄인다", big == mac, s(big));
+    const QRect ext(1680, -200, 1000, 400);      // 옆 화면(최소 높이보다 낮다)
+    const QRect low = Common::fitWindowRect(QRect(2600, 100, 375, 812), ext, min);
+    check("창 — 최소 크기 아래로는 줄이지 않고, 그래도 넘치면 위를 맞춘다", low == QRect(2305, -200, 375, 480), s(low));
+}
+
 // ── 합치기 뒤 보류 · 캡쳐 배달 · '새 트윗 확인'(검토 10회차) ─────────────────────────────────────────────────────────
 static void testConsHolds(const QString &base)
 {
@@ -718,6 +873,99 @@ static void testConsHolds(const QString &base)
     check("보류 — 다른 철자(링크) · 옛 이름(x) · 끝의 '/' 도 같은 곳", Common::consHoldMatches(h, "x", L + "/", "twitter\ncarol"));
     check("보류 — 다른 플랫폼 · 다른 곳 · 모을 곳은 보류가 아니다", !Common::consHoldMatches(h, "bluesky", A) && !Common::consHoldMatches(h, "twitter", R + "/B")
           && !Common::consHoldMatches(h, "twitter", T));
+    // 14회차 — 화면 스레드의 판정(consHoldState)은 디스크를 건드리지 않는다: 글자로 갈리면 묻지 않고, 물어야 하면 부른 쪽이 적어 둔 정체로
+    {
+        QStringList asked;
+        QHash<QString, QString> ids;       // 재어 둔 것 — 없으면 '아직 모름'
+        QStringList hung;                  // 답이 없는 뿌리(없는 곳으로 친다)
+        const Common::ConsIdOf idOf = [&](const QString &p, bool isRoot, bool *known) {
+            asked << p;
+            *known = ids.contains(p) || (isRoot && hung.contains(p));
+            return ids.value(p);
+        };
+        using H = Common::ConsHold;
+        const bool y = Common::consHoldState(h, "twitter", A + "/", "twitter\ncarol", idOf) == H::Yes;
+        check("보류(재지 않는 판정) — 글자가 같으면 바로 '보류' · 정체를 묻지 않는다", y && asked.isEmpty(), asked.join(" "));
+        const bool n = Common::consHoldState(h, "bluesky", "/nas/x", QString(), idOf) == H::No
+                       && Common::consHoldState({}, "twitter", "/nas/x", QString(), idOf) == H::No;
+        check("보류(재지 않는 판정) — 플랫폼이 다르거나 보류가 없으면 묻지 않고 '아님'", n && asked.isEmpty(), asked.join(" "));
+        const H u = Common::consHoldState(h, "twitter", L, "twitter\ncarol", idOf);
+        check("보류(재지 않는 판정) — 글자가 다른 경로는 정체를 묻고, 아직 모르면 '모름'(받지도 · 아니라고도 하지 않는다)",
+              u == H::Unknown && asked == QStringList{L}, asked.join(" "));
+        ids[L] = Common::pathHoldId(L);
+        check("보류(재지 않는 판정) — 잰 뒤엔 링크 철자도 '보류'", Common::consHoldState(h, "twitter", L, "twitter\ncarol", idOf) == H::Yes);
+        ids[R + "/B"] = Common::pathHoldId(R + "/B");
+        ids["/nas/gone"] = QString();
+        const H d1 = Common::consHoldState(h, "twitter", R + "/B", QString(), idOf);   // 받은 곳(A)을 아직 못 쟀다 — 지웠다 다시 만든 폴더일 수 있다
+        ids[A] = Common::pathHoldId(A);
+        const H d2 = Common::consHoldState(h, "twitter", R + "/B", QString(), idOf), d3 = Common::consHoldState(h, "twitter", "/nas/gone", QString(), idOf);
+        check("보류(재지 않는 판정) — 다른 폴더 · 지금 없는 경로는 '아님'(받은 곳을 재기 전엔 '모름')", d1 == H::Unknown && d2 == H::No && d3 == H::No,
+              QString("%1 %2 %3").arg(int(d1)).arg(int(d2)).arg(int(d3)));
+        // 보류를 달 때 빠져 있던 뿌리(정체 없음) — 그 뿌리를 아직 못 쟀으면 '모름', 답이 없는 디스크로 정해지면 '아님', 재어 같으면 '보류'
+        QJsonArray hr{QJsonObject{{"runId", "r0"}, {"kind", "move"}, {"roots", QJsonArray{"/nas/old"}}, {"ids", QJsonArray{""}},
+                                  {"platforms", QJsonArray{"twitter"}}}};
+        const H w1 = Common::consHoldState(hr, "twitter", R + "/B", QString(), idOf);
+        hung << "/nas/old";
+        const H w2 = Common::consHoldState(hr, "twitter", R + "/B", QString(), idOf);
+        ids["/nas/old"] = ids.value(R + "/B");
+        const H w3 = Common::consHoldState(hr, "twitter", R + "/B", QString(), idOf);
+        check("보류(재지 않는 판정) — 정체를 적지 못한 뿌리: 못 쟀으면 '모름' · 답 없는 디스크면 '아님'(다른 디스크의 감시를 세우지 않는다) · 같으면 '보류'",
+              w1 == H::Unknown && w2 == H::No && w3 == H::Yes, QString("%1 %2 %3").arg(int(w1)).arg(int(w2)).arg(int(w3)));
+        // 옛 판이 장치 번호(dev:ino)로 적은 보류 — 디스크를 다시 꽂거나 맥을 다시 켜면 그 번호는 낡는다. 받은 곳(A)을 지금 다시 재어 견준다
+        QJsonArray hs{QJsonObject{{"runId", "r0"}, {"kind", "move"}, {"roots", QJsonArray{A}}, {"ids", QJsonArray{"999999:1"}},
+                                  {"platforms", QJsonArray{"twitter"}}}};
+        ids.remove(A);
+        const H s1 = Common::consHoldState(hs, "twitter", L, QString(), idOf);
+        ids[A] = Common::pathHoldId(A);
+        const H s2 = Common::consHoldState(hs, "twitter", L, QString(), idOf);
+        const H s3 = Common::consHoldState(hs, "twitter", R + "/B", QString(), idOf);
+        check("보류(재지 않는 판정) — 디스크를 다시 꽂아 정체가 바뀌어도 받은 곳을 다시 재어 링크 철자를 알아본다(재기 전엔 '모름' · 다른 폴더는 '아님')",
+              s1 == H::Unknown && s2 == H::Yes && s3 == H::No && Common::consHoldMatches(hs, "twitter", L), QString("%1 %2 %3").arg(int(s1)).arg(int(s2)).arg(int(s3)));
+        // 두 곳을 잰 때가 달라 그 사이 디스크를 갈았다 — 장치 번호 · inode 는 같고 볼륨은 다르다
+        QJsonArray hv{QJsonObject{{"runId", "r0"}, {"kind", "move"}, {"roots", QJsonArray{"/Volumes/akA"}}, {"ids", QJsonArray{""}},
+                                  {"platforms", QJsonArray{"twitter"}}}};
+        ids["/Volumes/akA"] = "5:2 uaaaa:2";
+        ids["/Volumes/akB"] = "5:2 ubbbb:2";
+        ids["/Volumes/akA2"] = "9:2 uaaaa:2";
+        ids["/Volumes/akC"] = "5:2 ";        // 고유 번호가 없는 볼륨 — 장치 번호로 견준다
+        const H v1 = Common::consHoldState(hv, "twitter", "/Volumes/akB", QString(), idOf);
+        const H v2 = Common::consHoldState(hv, "twitter", "/Volumes/akA2", QString(), idOf);
+        const H v3 = Common::consHoldState(hv, "twitter", "/Volumes/akC", QString(), idOf);
+        check("보류(재지 않는 판정) — 장치 번호가 같아도 볼륨이 다르면 '아님' · 번호가 달라도 같은 볼륨이면 '보류' · 고유 번호가 없으면 장치 번호로",
+              v1 == H::No && v2 == H::Yes && v3 == H::Yes, QString("%1 %2 %3").arg(int(v1)).arg(int(v2)).arg(int(v3)));
+    }
+    // 15회차 — 적어 두는 정체는 볼륨의 고유 번호:ino. 장치 번호는 디스크를 뺀 자리에 꽂은 다른 디스크가 물려받아, 그 디스크의 감시가 쉬고(또는
+    //   이어 한 옮기기에서 그 디스크의 보류가 사라지고) 말았다
+    {
+        const QString B = R + "/B", GA = "/Volumes/akashi-gone-A", idB = Common::pathStableId(B), idA = Common::pathStableId(A);
+        const auto one = [](const QString &root, const QString &id) {
+            return QJsonArray{QJsonObject{{"runId", "r0"}, {"kind", "move"}, {"roots", QJsonArray{root}}, {"ids", QJsonArray{id}},
+                                          {"platforms", QJsonArray{"twitter"}}}};
+        };
+        check("보류 — 적어 두는 정체는 볼륨의 고유 번호(장치 번호가 아니다) · 링크로 닿아도 같고 폴더가 다르면 다르다 · 없는 곳은 빈 것",
+              h[0].toObject()["ids"].toArray().at(0).toString() == idA && idA.startsWith('u') && idA == Common::pathStableId(L) && idA != idB
+              && !idA.contains(Common::pathIdentity(A)) && Common::pathStableId(R + "/nope").isEmpty(), idA);
+        const QJsonArray old = one(GA, Common::pathIdentity(B));   // A 는 빠졌고, 그때 A 의 장치 번호를 지금 B 가 쓴다
+        const QString cap = B + "/twitter/z/captures/z.html";
+        check("보류 — 빠진 디스크의 옛 정체(dev:ino)가 지금 다른 디스크의 것과 같아도 그 디스크의 감시 · 배달을 막지 않는다",
+              !Common::consHoldMatches(old, "twitter", B) && !Common::consDeliveryHeld(old, cap) && !Common::consCaptureOwnerMissing(cap, old, false));
+        const QJsonArray renamed = one(GA, idB);
+        check("보류 — 옮긴 디스크가 다른 이름으로 붙으면 고유 번호로 알아본다(감시 · 배달)", Common::consHoldMatches(renamed, "twitter", B)
+              && Common::consDeliveryHeld(renamed, cap));
+        const QJsonObject go{{"cmd", "resume"}, {"runId", "r0"}, {"mode", "move"}, {"did", true}, {"sources", QJsonArray{B}},
+                             {"platforms", QJsonArray{"twitter"}}};
+        const QJsonArray hb = Common::consHoldsAfterDone(old, go, "move", T);
+        const QJsonObject ob = hb.isEmpty() ? QJsonObject() : hb[0].toObject();
+        check("보류 — 이어 한 옮기기의 받은 곳(B)을 빠진 A 와 같은 곳이라며 버리지 않는다", hb.size() == 1 && ob["roots"].toArray() == QJsonArray({GA, B})
+              && ob["ids"].toArray().at(1).toString() == idB && Common::consHoldMatches(hb, "twitter", B),
+              QString::fromUtf8(QJsonDocument(hb).toJson(QJsonDocument::Compact)));
+        QJsonObject goL = go;
+        goL["sources"] = QJsonArray{L};
+        const QJsonArray hl = Common::consHoldsAfterDone(one(A, idA), goL, "move", T), hs = Common::consHoldsAfterDone(one(L, Common::pathIdentity(A)), goL, "move", T);
+        check("보류 — 다른 철자로 이어 하면 뿌리를 겹쳐 적지 않는다 · 같은 글자의 옛 정체는 지금 잰 고유 번호로 바꾼다",
+              hl[0].toObject()["roots"].toArray() == QJsonArray{A} && hs[0].toObject()["roots"].toArray() == QJsonArray{L}
+              && hs[0].toObject()["ids"].toArray().at(0).toString() == idA);
+    }
     // 복사 · 한 일 없음은 보류하지 않는다
     QJsonObject copyDone{{"cmd", "run"}, {"runId", "r2"}, {"mode", "copy"}, {"did", true}, {"sources", QJsonArray{R + "/B"}}, {"platforms", QJsonArray{"twitter"}}};
     QJsonObject emptyDone{{"cmd", "run"}, {"empty", true}, {"counts", QJsonObject()}};
@@ -798,7 +1046,7 @@ static void testConsHolds(const QString &base)
                         {"sources", QJsonArray{S1, S2}}, {"platforms", QJsonArray{"twitter"}}};
         QJsonArray h5 = Common::consHoldsAfterDone({}, st5, QString(), T);
         h5 = Common::consHoldsRelease(h5, QString(), "twitter\nerin");   // 사용자가 다시 켠 감시 하나
-        const QString s1Id = Common::pathIdentity(S1);
+        const QString s1Id = Common::pathStableId(S1);
         QDir().rename(S1, R + "/S1-off");   // 멈춘 뒤 S1 이 빠짐
         QJsonObject rs{{"ev", "start"}, {"cmd", "resume"}, {"runId", "r5"}, {"mode", "move"}, {"did", true},
                        {"sources", QJsonArray{S2}}, {"skipped", QJsonArray{S1}}, {"platforms", QJsonArray{"twitter"}}};
@@ -815,7 +1063,7 @@ static void testConsHolds(const QString &base)
               o5["released"].toArray().contains("twitter\nerin") && !Common::consHoldMatches(h5, "twitter", S2, "twitter\nerin")
               && !s1Id.isEmpty() && o5["ids"].toArray().contains(s1Id));
         QDir().mkpath(S1 + "/twitter/carol");   // 다시 붙음 — 새 정체(다른 inode · 실제 디스크면 다른 st_dev)
-        check("보류 — 다시 붙은 S1(정체가 바뀜)도 같은 경로면 계속 쉰다", Common::pathIdentity(S1) != s1Id
+        check("보류 — 다시 붙은 S1(정체가 바뀜)도 같은 경로면 계속 쉰다", Common::pathStableId(S1) != s1Id
               && Common::consHoldMatches(h5, "twitter", S1, "twitter\ncarol") && Common::consDeliveryHeld(h5, S1 + "/twitter/carol/captures/c.html"));
         QJsonObject u5{{"cmd", "undo"}, {"runId", "r5"}, {"ok", true}, {"target", T}, {"mode", "move"}, {"platforms", QJsonArray{"twitter"}},
                        {"counts", QJsonObject{{"restored", 4}}}};
@@ -834,6 +1082,12 @@ static void testConsHolds(const QString &base)
     check("새 트윗 확인 — 저장 경로가 바뀌었거나(모을 곳) · 계정 폴더가 없어졌거나 · 기억이 없으면 받지 않는다",
           !Common::consTwitterDirCurrent(A + "/twitter/alice", T) && !Common::consTwitterDirCurrent(A + "/twitter/gone", A)
           && !Common::consTwitterDirCurrent(QString(), A) && !Common::consTwitterDirCurrent(A + "/twitter", A));
+    // 14회차 — 견줄 경로는 마지막 수집이 실제로 저장한 곳: 보조 경로로 저장한 판 · 제 경로로 받은 内閣会 감시 뒤에도 '새 트윗 확인' 이 된다
+    check("새 트윗 확인 — 마지막 수집이 설정과 다른 곳(보조 경로 · 감시의 경로)에 저장했으면 그곳과 견준다",
+          Common::consTwitterDirCurrent(A + "/twitter/alice", Common::consTwitterCheckRoot(QJsonObject{{"path", A}}, T))
+          && !Common::consTwitterDirCurrent(A + "/twitter/alice", Common::consTwitterCheckRoot(QJsonObject{{"path", T}}, A)));
+    check("새 트윗 확인 — 마지막 경로가 비었으면(저장 경로를 비운 뒤) 지금 설정과 견준다",
+          Common::consTwitterCheckRoot(QJsonObject(), " " + A + " ") == A && Common::consTwitterCheckRoot(QJsonObject{{"path", ""}}, A) == A);
 }
 
 // ── 합치기가 쓴 장부를 수집기(QXlsx)로 — 검토 10회차 ─────────────────────────────────────────────────────────────
@@ -952,10 +1206,262 @@ static void testConsLedgerDimension()
     }
 }
 
+// unit_common.py 의 디스크 이미지 시험이 부른다 — ut_common --hold <보류의 뿌리> <적어 둔 정체> <감시 경로>
+static int holdProbe(const QStringList &a)
+{
+    const QString w = a.value(2);
+    const QJsonArray h{QJsonObject{{"runId", "r"}, {"kind", "move"}, {"roots", QJsonArray{a.value(0)}}, {"ids", QJsonArray{a.value(1)}},
+                                   {"platforms", QJsonArray{"twitter"}}}};
+    const QJsonObject o{{"watch", Common::consHoldMatches(h, "twitter", w)}, {"now", Common::pathIdentity(w)}, {"stable", Common::pathStableId(w)},
+                        {"delivery", Common::consDeliveryHeld(h, w + "/twitter/alice/captures/c.html")}};
+    std::printf("%s\n", QJsonDocument(o).toJson(QJsonDocument::Compact).constData());
+    return 0;
+}
+
+// 판의 셈(core/RunTally.h) — 수 · 하위 판의 묶음 · 끝 판정 · 이름 찾기 · 깃발 겹치기 · 스레드 둘
+static void testRunTally()
+{
+    using Flag = RunFlagScope::Flag;
+    const auto up = []() { return Flag(std::make_shared<std::atomic<bool>>(true)); };
+    const QString kRun = QStringLiteral("수집 중"), kDone = QStringLiteral("완료"), kError = QStringLiteral("오류");
+    const auto pair = [](const RunTally &r) { return QString("%1 · %2").arg(r.posts()).arg(r.media()); };
+
+    // ── 판 밖 ──
+    {
+        NestedRun lone("tweets");
+        lone.forgive();
+        check("판의 셈 — 판 밖(메인 스레드)에서 연 하위 판은 아무 일도 하지 않는다", !RunTally::here() && !lone.failed() && !lone.succeeded());
+    }
+    // ── 수 ──
+    {
+        RunTally r("twitter", "twitter#3", up());
+        r.note(0, 0, kRun);
+        const QString none = pair(r);
+        r.note(5, 2, kRun);
+        r.note(0, 0, QStringLiteral("차례 기다리는 중"));
+        r.note(0, 0, kDone);
+        r.note(0, 0, kError);
+        check("판의 셈 — 하위 판이 없으면 알린 수 그대로이고, 0 · 0 은 어떤 상태와 와도 지우지 않는다", none == "0 · 0" && pair(r) == "5 · 2", none + " / " + pair(r));
+        r.note(7, 0, kRun);
+        const QString text = pair(r);
+        r.note(0, 4, kRun);
+        check("판의 셈 — 한쪽만 0 이면 둘 다 새 수다(글만 · 미디어만 받는 판)", text == "7 · 0" && pair(r) == "0 · 4", text + " / " + pair(r));
+    }
+    // ── 묶음 ──
+    {
+        RunTally r("twitter", "twitter", up());
+        { NestedRun n("tweets"); r.note(10, 3, kDone); }
+        { NestedRun n("tweets"); r.note(14, 2, kDone); }
+        const QString same = pair(r);
+        { NestedRun n("likes"); r.note(6, 1, kDone); }
+        const QString other = pair(r);
+        { NestedRun n; r.note(500, 9, kDone); }                    // 팔로워 목록 — 글이 아니다
+        const QString people = pair(r);
+        { NestedRun n("bookmarks"); r.note(0, 0, kDone); }          // 하나도 없던 묶음
+        check("판의 셈 — 같은 묶음은 글은 큰 쪽 · 미디어는 합", same == "14 · 5", same);
+        check("판의 셈 — 다른 묶음은 더하고, 이름 없는 하위 판은 세지 않는다", other == "20 · 6" && people == other && pair(r) == other, other + " / " + people);
+    }
+    {
+        RunTally r("discord", "discord", up());
+        for (const QString server : {QStringLiteral("s1"), QStringLiteral("s2")}) {
+            NestedRun a(server);
+            for (int i = 1; i <= 2; ++i) { NestedRun b("general"); r.note(10 * i, i, kDone); }
+            r.note(99, 99, kDone);                                  // 안에서 나눠 센 칸이 스스로 말한 수
+        }
+        const QString two = pair(r);
+        { NestedRun a; NestedRun b("general"); r.note(70, 7, kDone); }
+        check("판의 셈 — 두 겹: 바깥이 다르면 안쪽 이름이 같아도 다른 묶음이고, 바깥 칸이 말한 합은 두 번 세지 않는다", two == "40 · 6", two);
+        check("판의 셈 — 세지 않는 하위 판의 안쪽도 세지 않는다", pair(r) == two, pair(r));
+    }
+    // ── 도는 동안 수가 줄지 않는다(열고 닫는 순간에도) ──
+    {
+        RunTally r("twitter", "twitter", up());
+        int p = 0, m = 0, looks = 0;
+        QStringList drops;
+        const auto look = [&](const QString &when) {
+            if (r.posts() < p || r.media() < m) drops << QString("%1: %2 · %3 → %4").arg(when).arg(p).arg(m).arg(pair(r));
+            p = r.posts(); m = r.media(); ++looks;
+        };
+        const auto fill = [&](const QString &when, int posts) {
+            r.note(0, 0, kRun); look(when);
+            for (int i = 1; i <= 3; ++i) { r.note(posts * i, i, kRun); look(when); }
+            r.note(0, 0, kDone); look(when);
+        };
+        r.note(0, 0, kRun);
+        QString before, after;
+        for (const char *group : {"tweets", "tweets", "", "likes"}) {
+            const QString g = QString::fromLatin1(group);
+            { NestedRun n(g); look(g + " 열기"); fill(g, g == "likes" ? 2 : 5); before = pair(r); }
+            after = pair(r);
+            if (before != after) drops << g + " 닫기: " + before + " → " + after;
+            look(g + " 닫기");
+        }
+        {
+            NestedRun n("lists"); look("lists 열기");
+            for (const char *in : {"a", "b", "a"}) { { NestedRun k(QString::fromLatin1(in)); look("안쪽 열기"); fill("안쪽", 4); } look("안쪽 닫기"); }
+        }
+        look("lists 닫기");
+        check("판의 셈 — 하위 판을 열고 닫는 동안 수가 한 번도 줄지 않는다", drops.isEmpty() && looks > 40, drops.join(" / ").left(300));
+        check("판의 셈 — 그 끝의 수", pair(r) == "45 · 18", pair(r));
+    }
+    // ── 끝 판정 ──
+    {
+        struct End { bool failed; int fatal; };
+        const auto end = [&](const std::function<void(RunTally &)> &body) { RunTally r("twitter", "twitter", up()); body(r); return End{r.failed(), r.fatal()}; };
+        const auto good = [](const End &e) { return !e.failed && e.fatal == 0; };
+
+        check("판의 끝 — 아무 말 없이 돌아오면 실패가 아니고, 오류 줄만 남기고 돌아오면 실패다",
+              good(end([](RunTally &) {})) && end([](RunTally &r) { r.noteError(); }).failed);
+        check("판의 끝 — '완료' 면 오류 줄이 있어도 실패가 아니다", good(end([&](RunTally &r) { r.noteError(); r.note(3, 0, kDone); })));
+        check("판의 끝 — '오류' 는 실패다(수가 있어도, 영어로 말해도). 마지막 말이 이긴다",
+              end([&](RunTally &r) { r.note(3, 1, kError); }).failed && end([](RunTally &r) { r.note(0, 0, QStringLiteral("Error")); }).failed
+              && end([&](RunTally &r) { r.note(0, 0, kDone); r.note(0, 0, kError); }).failed
+              && good(end([&](RunTally &r) { r.note(0, 0, kError); r.note(0, 0, kDone); })));
+        check("판의 끝 — 통째로 실패했다고 적으면 '완료' 라 해도 실패다", end([&](RunTally &r) { r.noteFatal(); r.note(3, 0, kDone); }).failed);
+        check("판의 끝 — '중단됨' 은 셈의 끝이 아니다(멈춤은 깃발이 안다)", good(end([](RunTally &r) { r.note(3, 0, QStringLiteral("중단됨")); })));
+
+        const End sub = end([&](RunTally &r) { { NestedRun n("tweets"); r.note(0, 0, kError); } r.note(3, 0, kDone); });
+        const End twice = end([&](RunTally &r) { { NestedRun n("tweets"); r.noteFatal(); r.note(0, 0, kError); } r.note(3, 0, kDone); });
+        const End deep = end([&](RunTally &r) { { NestedRun a("s1"); { NestedRun b("c1"); r.note(0, 0, kError); } r.note(0, 0, kError); } r.note(3, 0, kDone); });
+        const End two = end([&](RunTally &r) { for (int i = 0; i < 2; ++i) { NestedRun n("tweets"); r.note(0, 0, kError); } r.note(3, 0, kDone); });
+        check("판의 끝 — 하위 판의 '오류' 는 판의 실패로 한 번만 센다(수집기가 이미 적었어도, 두 겹이어도)",
+              sub.failed && sub.fatal == 1 && twice.failed && twice.fatal == 1 && deep.failed && deep.fatal == 1 && two.fatal == 2,
+              QString("%1 %2 %3 %4").arg(sub.fatal).arg(twice.fatal).arg(deep.fatal).arg(two.fatal));
+        check("판의 끝 — 하위 판의 '완료' 는 판의 끝이 아니다", end([&](RunTally &r) { { NestedRun n("tweets"); r.note(3, 0, kDone); } r.noteError(); }).failed);
+        check("판의 끝 — 하위 판이 오류 줄만 남겼고 판이 '완료' 면 실패가 아니다",
+              good(end([&](RunTally &r) { { NestedRun n("tweets"); r.noteError(); } r.note(3, 0, kDone); })));
+
+        check("판의 끝 — 봐준 하위 판의 실패는 세지 않는다(안쪽의 실패도)",
+              good(end([&](RunTally &r) { { NestedRun n("c1"); n.forgive(); r.noteFatal(); r.note(0, 0, kError); } r.note(3, 0, kDone); }))
+              && good(end([&](RunTally &r) { { NestedRun a("s1"); a.forgive(); { NestedRun b("c1"); r.note(0, 0, kError); } } r.note(3, 0, kDone); }))
+              && good(end([&](RunTally &r) { { NestedRun a("s1"); { NestedRun b("c1"); b.forgive(); r.note(0, 0, kError); } } r.note(3, 0, kDone); })));
+        const End around = end([&](RunTally &r) {
+            { NestedRun n("tweets"); r.note(0, 0, kError); }
+            { NestedRun n("c1"); n.forgive(); r.note(0, 0, kError); }
+            r.note(3, 0, kDone);
+        });
+        check("판의 끝 — 봐주어도 그 앞의 실패는 남는다", around.failed && around.fatal == 1, QString::number(around.fatal));
+
+        // 수집기 안에서 스스로 봐주기(보이지 않는 채널) — 열려 있는 가장 안쪽 하위 판만 봐주고, 부른 쪽은 forgiven() 으로 안다
+        QStringList knows;
+        const End within = end([&](RunTally &r) {
+            { NestedRun n("c1"); knows << QString::number(int(n.forgiven())); RunTally::here()->forgive(); r.note(0, 0, kError);
+              knows << QString::number(int(n.forgiven())) + QString::number(int(n.failed())); }
+            { NestedRun a("s1"); { NestedRun b("c1"); RunTally::here()->forgive(); r.note(0, 0, kError); }
+              knows << QString::number(int(a.forgiven())) + QString::number(int(a.failed())); }
+            r.note(3, 0, kDone);
+        });
+        const End top = end([&](RunTally &r) { r.forgive(); r.noteFatal(); r.note(3, 0, kDone); });
+        check("판의 끝 — 수집기가 안에서 봐줘도 같다: 그 하위 판만 · 판 자체는 봐줄 수 없다",
+              good(within) && knows.join(' ') == "0 11 00" && top.failed && top.fatal == 1, knows.join(' ') + QString(" %1 %2").arg(within.fatal).arg(top.fatal));
+
+        QStringList said;
+        end([&](RunTally &r) {
+            const auto tell = [&](const NestedRun &n) { said << QString("%1%2").arg(n.failed() ? "F" : "-", n.succeeded() ? "S" : "-"); };
+            { NestedRun n("a"); tell(n); r.note(1, 0, kDone); tell(n); r.noteFatal(); tell(n); }
+            { NestedRun n("b"); tell(n); r.note(0, 0, kError); tell(n); }
+            { NestedRun n("c"); { NestedRun k("d"); r.note(0, 0, kError); } r.note(2, 0, kDone); tell(n); }
+            { NestedRun n("e"); r.noteError(); tell(n); }
+        });
+        check("하위 판 — 실패했나 · '완료' 로 끝났나를 닫기 전에 안다(앞 하위 판의 실패는 제 것이 아니다)", said.join(' ') == "-- -S F- -- F- F- --", said.join(' '));
+    }
+    {
+        RunTally r("asked", "asked#1", up());
+        const bool fresh = !r.neverStarted() && !r.nested();
+        r.noteNeverStarted();
+        bool in = false;
+        { NestedRun n("x"); in = r.nested(); }
+        check("판의 셈 — 시작하지 못한 판은 그렇게만 적히고 실패가 아니다 · 하위 판 안인지 안다", fresh && r.neverStarted() && !r.failed() && in && !r.nested());
+    }
+    // ── 이름 찾기 · 깃발 겹치기 ──
+    {
+        const Flag a = up(), b = up(), c = up();
+        const bool before = !RunTally::here() && RunFlagScope::nameHere().isEmpty() && !RunFlagScope::stoppedHere();
+        bool outer, middle, inner, back, end;
+        {
+            RunTally r("twitter", "twitter#3", a);
+            outer = RunTally::here() == &r && RunFlagScope::nameHere() == "twitter#3" && r.platform == "twitter" && r.wanted();
+            {
+                RunFlagScope s("youtube", b);                       // 판이 아닌 일 — 이름과 깃발만 바뀐다
+                middle = RunFlagScope::nameHere() == "youtube" && RunTally::here() == &r && s.up() && !RunFlagScope::stoppedHere();
+                b->store(false);
+                middle = middle && RunFlagScope::stoppedHere() && !s.up() && r.wanted();
+                {
+                    RunTally q("bluesky", "bluesky", c);            // 판 안의 판
+                    NestedRun n("posts");
+                    q.note(4, 1, kRun);
+                    inner = RunTally::here() == &q && RunFlagScope::nameHere() == "bluesky" && !RunFlagScope::stoppedHere() && q.nested() && !r.nested();
+                    a->store(false);                                // 바깥 판을 멈춰도 안쪽은 제 깃발만 본다
+                    inner = inner && !RunFlagScope::stoppedHere() && q.wanted() && !r.wanted() && r.posts() == 0 && q.posts() == 4;
+                    a->store(true);
+                }
+                back = RunTally::here() == &r && RunFlagScope::nameHere() == "youtube" && RunFlagScope::stoppedHere();
+            }
+            back = back && RunFlagScope::nameHere() == "twitter#3" && !RunFlagScope::stoppedHere();
+            a->store(false);
+            end = RunFlagScope::stoppedHere() && !r.wanted();
+        }
+        end = end && !RunTally::here() && RunFlagScope::nameHere().isEmpty() && !RunFlagScope::stoppedHere();
+        RunFlagScope bare("crawl", nullptr);
+        check("판의 이름 — 겹치면 안쪽 것이 잡히고, 닫히면 바깥 것으로 돌아온다", before && outer && inner && back && end,
+              QString("%1%2%3%4%5").arg(before).arg(outer).arg(inner).arg(back).arg(end));
+        check("실행 깃발 — 겹치면 안쪽 깃발만 본다 · 깃발이 없는 일은 멈춘 것이 아니다", middle && inner && bare.up() && !RunFlagScope::stoppedHere());
+    }
+    {
+        const char *const ends[] = {"완료", "Done", "오류", "Error", "중단됨", "중지됨", "Stopped"};
+        const char *const going[] = {"", "수집 중", "마무리 중", "차례 기다리는 중", "다운로드 3/7", "오류 3개", "완료 직전"};
+        QStringList wrong;
+        for (const char *s : ends) if (!RunTally::isEndStatus(QString::fromUtf8(s))) wrong << QString::fromUtf8(s);
+        for (const char *s : going) if (RunTally::isEndStatus(QString::fromUtf8(s))) wrong << QString::fromUtf8(s);
+        check("판의 끝 — 끝 상태의 글 일곱만 끝으로 본다", wrong.isEmpty(), wrong.join(", "));
+    }
+    // ── 스레드 둘 — 서로의 수 · 이름 · 깃발이 섞이지 않는다 ──
+    {
+        struct Side { QString key; int posts; Flag flag; bool own = false, stopped = false, failed = false; QString sum; };
+        Side side[2] = {{"twitter#0", 10, up()}, {"twitter#1", 7, up()}};
+        QSemaphore ready, half, go;
+        QList<QThread *> threads;
+        for (Side &s : side) {
+            Side *me = &s;
+            threads << QThread::create([me, &ready, &half, &go, &kRun, &kError, &pair]() {
+                const bool clean = !RunTally::here();
+                RunTally r("twitter", me->key, me->flag);
+                ready.release();
+                go.acquire();                                       // 둘이 함께 떠난다
+                bool own = clean;
+                for (int i = 0; i < 4000; ++i) {
+                    NestedRun n(i % 2 ? "tweets" : "likes");
+                    r.note(me->posts, 1, kRun);
+                    own = own && RunTally::here() == &r && RunFlagScope::nameHere() == me->key && !RunFlagScope::stoppedHere();
+                }
+                if (me->posts == 7) r.note(0, 0, kError);
+                half.release();
+                go.acquire();                                       // 그 사이 한쪽만 멈춘다
+                me->own = own;
+                me->stopped = RunFlagScope::stoppedHere() && !r.wanted();
+                me->failed = r.failed();
+                me->sum = pair(r);
+            });
+        }
+        for (QThread *t : threads) t->start();
+        ready.acquire(2);
+        go.release(2);
+        half.acquire(2);
+        side[0].flag->store(false);
+        const bool apart = !RunTally::here() && !RunFlagScope::stoppedHere();
+        go.release(2);
+        for (QThread *t : threads) { t->wait(); delete t; }
+        check("판 둘이 함께 돌아도 수 · 이름이 섞이지 않는다", apart && side[0].own && side[1].own && side[0].sum == "20 · 4000" && side[1].sum == "14 · 4000",
+              side[0].sum + " / " + side[1].sum);
+        check("판 둘이 함께 돌아도 멈춤 · 실패는 그 판만의 것이다", side[0].stopped && !side[1].stopped && !side[0].failed && side[1].failed);
+    }
+}
+
 int main(int argc, char **argv)
 {
     qputenv("PYTHONDONTWRITEBYTECODE", "1");   // 앱과 같다(main.cpp) — 시험이 부르는 파이썬도 .pyc 를 남기지 않게
     QCoreApplication app(argc, argv);
+    if (app.arguments().value(1) == "--hold") return holdProbe(app.arguments().mid(2));
     QTemporaryDir td;
     testWalkMarks(td.path());
     testNames(td.path());
@@ -968,13 +1474,16 @@ int main(int argc, char **argv)
     testPickPython();
     testOverrides(td.path());
     testExcelSave(td.path());
+    testExcelText(td.path());
     testCarryOver(td.path());
     testUa();
     testConsPaths(td.path());
     testConsAliases(td.path());
     testCaptureDeliveryGuard();
     testConsLedgerDimension();
+    testFitWindow();
     testConsHolds(td.path());
+    testRunTally();
     std::printf("%s\n", g_fail ? "실패" : "통과");
     return g_fail ? 1 : 0;
 }

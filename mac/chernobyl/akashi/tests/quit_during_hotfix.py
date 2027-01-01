@@ -61,6 +61,24 @@ class Slow(http.server.BaseHTTPRequestHandler):
 
 
 def crash_report_for(pid: int, since: float):
+    if C.paths.LINUX:
+        # 우분투 — 죽은 프로그램의 흔적이 가는 곳은 kernel.core_pattern 이 정한다: 파일이면 그 폴더, '|' 로 시작하면 apport(/var/crash)
+        try:
+            pat = Path('/proc/sys/kernel/core_pattern').read_text().strip()
+        except OSError:
+            pat = ''
+        d = Path('/var/crash') if pat.startswith('|') else Path(pat).parent if pat.startswith('/') else None
+        if d is None or not d.is_dir():
+            return '볼 수 없음 — core_pattern 이 %r 이라 죽은 흔적이 남는 곳을 모른다' % pat
+        for f in sorted(d.iterdir()):
+            try:
+                if f.stat().st_mtime < since:
+                    continue
+                if '.%d.' % pid in f.name or (f.suffix == '.crash' and b'\nPid: %d\n' % pid in f.read_bytes()[:200000]) or f.name == 'core.%d' % pid:
+                    return f.name
+            except OSError:
+                continue
+        return None
     d = Path.home() / 'Library' / 'Logs' / 'DiagnosticReports'
     for f in sorted(d.glob('Hanishiki-*.ips')):
         try:

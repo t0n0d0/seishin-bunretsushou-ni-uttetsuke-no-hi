@@ -6,6 +6,9 @@
 #include <QUrl>
 #include <QThread>
 #include <QDir>
+#ifdef Q_OS_LINUX
+#include <QStandardPaths>
+#endif
 
 WebDavUploader::WebDavUploader(QObject *parent)
     : QObject(parent)
@@ -189,15 +192,35 @@ QString WebDavUploader::ensureSftpConf()
     QString obscured;
     if (!useKey && !pass.isEmpty()) {
         QProcess obs;
+#ifdef Q_OS_LINUX
+        // 우분투의 /proc 은 다른 사용자에게도 명령줄을 보여 준다 — 비밀번호는 표준 입력으로 준다('-')
+        obs.start(rc, {"obscure", "-"});
+        obs.write(pass.toUtf8() + '\n');
+        obs.closeWriteChannel();
+#else
         obs.start(rc, {"obscure", pass});
+#endif
         obs.waitForFinished(5000);
         obscured = QString::fromUtf8(obs.readAllStandardOutput()).trimmed();
         if (obscured.isEmpty()) return QString();
     }
 
+#ifdef Q_OS_LINUX
+    // ★ 우분투의 /tmp 는 모든 사용자가 함께 쓰는 폴더다(맥의 임시 폴더는 사용자마다 따로) — 되돌릴 수 있는 비밀번호가 든 파일을 뻔한
+    //   이름으로 거기 두지 않는다. 나만 들어가는 실행용 폴더(/run/user/<번호> — 로그아웃하면 사라진다)에, 처음부터 나만 읽게 만든다.
+    QString confDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (confDir.isEmpty()) {
+        confDir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        QDir().mkpath(confDir);
+    }
+    const QString path = confDir + "/" + QStringLiteral(APP_NAME_ASCII).toLower() + "_sftp.conf";
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate, QFile::ReadOwner | QFile::WriteOwner)) return QString();
+#else
     const QString path = QDir::tempPath() + "/" + QStringLiteral(APP_NAME_ASCII).toLower() + "_sftp.conf";
     QFile f(path);
     if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return QString();
+#endif
     QString conf = QString("[nas_sftp]\ntype = sftp\nhost = %1\nport = %2\nuser = %3\n")
                        .arg(host).arg(port).arg(user);
     if (useKey)                   conf += "key_file = " + key + "\n";

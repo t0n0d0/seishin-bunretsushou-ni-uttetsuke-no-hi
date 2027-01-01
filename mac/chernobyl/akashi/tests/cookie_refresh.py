@@ -61,10 +61,22 @@ def fake_check_output(args, **kw):
 
 
 td.subprocess.check_output = fake_check_output
-KEY = hashlib.pbkdf2_hmac("sha1", PW, b"saltysalt", 1003, dklen=16)
+
+# 우분투 — 쿠키의 자리 · 열쇠(되풀이 1번) · 값의 표시(v11) · 묻는 곳(로그인 키링)만 다르다. 누구의 쿠키를 받는가는 같다
+LINUX = sys.platform.startswith("linux")
+CHROME = (".config", "google-chrome") if LINUX else ("Library", "Application Support", "Google", "Chrome")
+if LINUX:
+    for k in ("XDG_CONFIG_HOME", "CHROME_CONFIG_HOME"):
+        os.environ.pop(k, None)
+
+    def fake_ring(timeout):
+        CALLS.append(timeout)
+        return (None, "로그인 키링이 %d초 안에 답이 없어 열지 못했습니다" % timeout) if MODE["m"] == "timeout" else (PW, "")
+    td._linux_keyring_password = fake_ring
+KEY = hashlib.pbkdf2_hmac("sha1", PW, b"saltysalt", 1 if LINUX else 1003, dklen=16)
 
 
-def enc(value, host, v24=False, prefix=b"v10"):
+def enc(value, host, v24=False, prefix=b"v11" if LINUX else b"v10"):
     plain = value.encode()
     if v24:
         plain = hashlib.sha256(host.encode()).digest() + plain
@@ -83,7 +95,7 @@ PAST = int((2001 - 1601) * 365.25 * 86400 * 1e6)
 
 def db(home, profile, rows, meta=None, rel="Network/Cookies", mtime=None):
     """rows: (host, name, value | bytes, {expires, partition, v24, prefix})"""
-    path = os.path.join(home, "Library", "Application Support", "Google", "Chrome", profile, rel)
+    path = os.path.join(home, *CHROME, profile, rel)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     c = sqlite3.connect(path)
     if meta is not None:
@@ -93,7 +105,7 @@ def db(home, profile, rows, meta=None, rel="Network/Cookies", mtime=None):
     for i, row in enumerate(rows):
         host, name, val = row[:3]
         o = row[3] if len(row) > 3 else {}
-        ev = val if isinstance(val, bytes) else enc(val, host, o.get("v24", False), o.get("prefix", b"v10"))
+        ev = val if isinstance(val, bytes) else enc(val, host, o.get("v24", False), *([o["prefix"]] if "prefix" in o else []))
         c.execute("INSERT INTO cookies(creation_utc, host_key, top_frame_site_key, name, encrypted_value, expires_utc, has_expires) "
                   "VALUES(?,?,?,?,?,?,?)", (i + 1, host, o.get("partition", ""), name, ev, o.get("expires", FUTURE), 1))
     c.commit()
@@ -159,7 +171,7 @@ case("site_pairing", lambda h: db(h, "Default", [(".x.com", "auth_token", B_AUTH
 case("v20", lambda h: db(h, "Default", x_login(A_NEW, CT_A2, "111", prefix=b"v20")), current_auth=A_OLD, expected_uid="111")
 # 11) 읽지 못한 DB 는 까닭을 알린다
 def _corrupt(h):
-    p = os.path.join(h, "Library", "Application Support", "Google", "Chrome", "Default", "Network", "Cookies")
+    p = os.path.join(h, *CHROME, "Default", "Network", "Cookies")
     os.makedirs(os.path.dirname(p), exist_ok=True)
     open(p, "wb").write(b"this is not sqlite" * 64)
 case("db_error", _corrupt, current_auth=A_OLD, expected_uid="111")
@@ -193,8 +205,8 @@ def main() -> int:
     app = C.test_app()
     py = daemon = None
     if app:
-        cand = Path(app) / "Contents" / "Resources" / "python_env" / "bin" / "python3"
-        dm = Path(app) / "Contents" / "Resources" / "tools" / "twitter_daemon.py"
+        cand = C.paths.resources(app) / "python_env" / "bin" / "python3"
+        dm = C.paths.resources(app) / "tools" / "twitter_daemon.py"
         if cand.exists() and dm.exists():
             py, daemon = cand, dm
     if py is None:

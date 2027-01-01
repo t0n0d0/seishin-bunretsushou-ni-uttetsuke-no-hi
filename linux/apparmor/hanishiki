@@ -1,0 +1,29 @@
+# ハンイシキ — 크로미움 샌드박스가 쓰는 '사용자 이름공간'(userns)을 허용한다.
+#
+# 우분투 24.04 는 이름이 등록되지 않은 프로그램의 userns 를 막는다. 그러면 화면을 그리는 웹 엔진과 캡처용 Chrome 이
+# 'No usable sandbox' 로 시작하자마자 죽는다. 우분투가 chrome · firefox 에 쓰는 것과 같은 꼴이다 — 프로그램에 이름만 붙이고
+# 그 밖에는 아무것도 막거나 풀지 않는다(flags=(unconfined)). 샌드박스를 끄는 것이 아니라 켤 수 있게 하는 파일이다.
+#
+# 셋을 따로 적는 까닭: userns 를 여는 것은 앱 자신(웹 엔진의 브라우저 쪽) · 그 딸린 프로세스 · 캡처용 Chrome 이다.
+# 이 컴퓨터에서만 고칠 것이 있으면 /etc/apparmor.d/local/hanishiki 에 적는다.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile hanishiki /opt/hanishiki/bin/Hanishiki flags=(unconfined) {
+  userns,
+
+  include if exists <local/hanishiki>
+}
+
+profile hanishiki-webengine /opt/hanishiki/qt/libexec/QtWebEngineProcess flags=(unconfined) {
+  userns,
+
+  include if exists <local/hanishiki>
+}
+
+profile hanishiki-chrome /opt/hanishiki/Resources/chromium/chrome-linux64/chrome flags=(unconfined) {
+  userns,
+
+  include if exists <local/hanishiki>
+}

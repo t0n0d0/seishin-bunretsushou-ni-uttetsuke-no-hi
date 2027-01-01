@@ -1,0 +1,98 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Hanishiki
+Comment:
+ 이 꾸러미는 앱과, 앱이 쓰는 여러 프로그램을 한 벌로 담은 것이다. 담은 것은 배포처가 내놓은 그대로이며(정한 판과 확인값은
+ 소스의 linux/parts.txt), 저마다의 이용 허락을 따른다. 우분투에 들어 있는 전문은 /usr/share/common-licenses 를 가리킨다.
+ 파이썬 꾸러미마다의 허락은 /opt/hanishiki/Resources/python_env/lib/python3.14/site-packages/*.dist-info 에 있다.
+
+Files: *
+Copyright: ishikawa-Illusion
+License: personal-use
+ 개인 사용 목적으로 만든 소스와 프로그램이다. 받는 자료의 저작권과 각 서비스의 약관을 지키는 것은 쓰는 사람의 몫이다.
+
+Files: opt/hanishiki/qt/*
+Copyright: The Qt Company Ltd. and other contributors
+Source: https://download.qt.io/official_releases/qt/6.11/6.11.3/submodules/
+License: LGPL-3
+Comment:
+ Qt 6.11.3 의 공식 바이너리를 고치지 않고 나란히 둔 공유 라이브러리다(실행 파일이 ../qt/lib 에서 찾는다) — 같은 판의 다른 빌드로
+ 바꿔 끼울 수 있다. Qt WebEngine 은 Chromium(BSD-3-Clause 등)을 담고 있다: https://doc.qt.io/qt-6/qtwebengine-licensing.html
+ ICU 는 Unicode License V3 를 따른다.
+
+Files: opt/hanishiki/Resources/chromium/*
+Copyright: Google LLC
+Source: https://googlechromelabs.github.io/chrome-for-testing/
+License: chrome-for-testing
+ Chrome for Testing 152.0.7977.54. Chromium 의 부분은 BSD-3-Clause 등 여러 허락을 따르고(그 브라우저의 chrome://credits), Google 이 내놓은
+ 바이너리에는 Google Chrome 의 이용 약관이 붙는다: https://www.google.com/chrome/terms/
+
+Files: opt/hanishiki/ffmpeg/*
+Copyright: the FFmpeg developers and the authors of the bundled libraries
+Source: https://github.com/BtbN/FFmpeg-Builds (autobuild-2026-10-31-12-59) · https://github.com/FFmpeg/FFmpeg (7adfbe40dc)
+License: GPL-3
+Comment: 전문은 /opt/hanishiki/ffmpeg/LICENSE.txt 에도 있다.
+
+Files: opt/hanishiki/bin/deno
+Copyright: the Deno authors
+Source: https://github.com/denoland/deno (v2.9.3)
+License: MIT
+
+Files: opt/hanishiki/Resources/tools/rclone
+Copyright: Nick Craig-Wood and the rclone authors
+Source: https://github.com/rclone/rclone (v1.74.4)
+License: MIT
+
+Files: opt/hanishiki/Resources/tools/exiftool/*
+Copyright: Phil Harvey
+Source: https://github.com/exiftool/exiftool (13.59)
+License: GPL-1+ or Artistic
+
+Files: opt/hanishiki/Resources/tools/singlefile_extension/*
+Copyright: Gildas Lormeau
+Source: https://github.com/gildas-lormeau/SingleFile (1.28.1)
+License: AGPL-3+
+ GNU Affero General Public License version 3 or later. 전문: https://www.gnu.org/licenses/agpl-3.0.html
+ 소스는 위 주소와, 이 폴더에 든 자바스크립트 그대로다.
+
+Files: opt/hanishiki/Resources/python_env/*
+Copyright: Python Software Foundation and the authors of each package
+Source: https://github.com/astral-sh/python-build-standalone (20260320) · https://pypi.org
+License: PSF-2
+ Python Software Foundation License Version 2 — 전문은 /opt/hanishiki/Resources/python_env/lib/python3.14/LICENSE.txt
+ yt-dlp 는 Unlicense, twikit · httpx · atproto · discord.py 등은 저마다의 허락(dist-info)을 따른다.
+
+Files: opt/hanishiki/Resources/fonts/NanumGothic-*.ttf
+Copyright: 2011 NHN Corporation. Font designed by Sandoll Communications Inc.
+License: OFL-1.1
+ SIL Open Font License 1.1 — 전문: https://openfontlicense.org/open-font-license-official-text/
+
+Files: opt/hanishiki/bin/Hanishiki
+Copyright: ishikawa-Illusion; QXlsx: 2017- Jay Two and QtExcel, 2013-2014 Debao Zhang
+Source: https://github.com/QtExcel/QXlsx (v1.5.0)
+License: personal-use and MIT
+Comment: 엑셀 쓰기(QXlsx)가 정적으로 들어 있다.
+
+License: LGPL-3
+ /usr/share/common-licenses/LGPL-3
+
+License: GPL-3
+ /usr/share/common-licenses/GPL-3
+
+License: GPL-1+
+ /usr/share/common-licenses/GPL-1
+
+License: Artistic
+ /usr/share/common-licenses/Artistic
+
+License: MIT
+ Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files
+ (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge,
+ publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+ subject to the following conditions:
+ .
+ The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+ .
+ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+ MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE
+ FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

@@ -102,7 +102,8 @@ cmake -S . -B "$BDIR" \
     -DHANISHIKI_PYTHON_ARCH=x86_64
 
 echo "=== Building (x86_64) ==="
-cmake --build "$BDIR" --target Hanishiki --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+# CMake 안의 서명은 건너뛴다(맨 끝에서 한 번만 — codesign_app.sh 의 HANISHIKI_BUILD_SIGNS_LATER 설명)
+HANISHIKI_BUILD_SIGNS_LATER=1 cmake --build "$BDIR" --target Hanishiki --parallel "$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 
 APPDIR="${1:-$(ls -d "$BDIR"/*.app 2>/dev/null | head -1)}"
 if [ -z "$APPDIR" ] || [ ! -d "$APPDIR" ]; then

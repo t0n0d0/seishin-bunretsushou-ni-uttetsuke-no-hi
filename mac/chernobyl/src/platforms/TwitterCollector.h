@@ -27,7 +27,14 @@ public:
     ~TwitterCollector() override;
 
     void collect(const QJsonObject &config, const std::atomic<bool> &isRunning);
-    void checkNewPosts(const QJsonObject &config, const std::atomic<bool> &isRunning);
+    // '새 트윗 확인' 의 결과 — 백엔드가 끝 상태(완료 · 중단됨 · 오류)와 숫자를 이것으로 보인다(검토 15회차: X 가 거절해도 '완료' 였다)
+    struct NewCheck {
+        enum State { Done, Stopped, Failed };
+        State state = Failed;
+        int tweets = 0;
+        int media = 0;
+    };
+    NewCheck checkNewPosts(const QJsonObject &config, const std::atomic<bool> &isRunning);
     // 한 사람의 팔로잉 목록만(아무것도 받지 않는다) — 대상 목록 '팔로잉에서 가져오기' 용.
     //   돌려주는 것: [{handle, name, protected}]. maxCount 0 = 끝까지. 문제가 있으면 err 에 까닭.
     //   pidOut: 띄운 도우미의 PID — 그만 · 앱 끄기가 막힌 요청을 바로 끊을 수 있게(0 이면 없음)
@@ -45,8 +52,11 @@ public:
     QString newestTweetId() const { return m_newestTweetId; }
     // '새 트윗 확인' 이 받을 계정 폴더(마지막 수집의 <저장 경로>/twitter/<대상>) — 백엔드가 지금 설정과 견준다(검토 10회차)
     QString currentUserDir() const { return m_currentUserDir; }
+    // '새 트윗 확인' 이 이어 볼 대상 — 마지막 판이 그 계정의 글을 맨 위부터 본 때(트윗 · 미디어 · 전체)만, 아니면 빈 글.
+    //   수집 스레드가 돌지 않을 때만 읽는다(글자열을 그 스레드가 고친다)
+    QString checkTarget() const { return m_currentUserDir.isEmpty() || !m_checkSince ? QString() : m_currentTarget; }
     // 그 기억을 버린다(합치기로 옮김 · 저장 경로가 바뀜) — 다음 수집이 다시 정한다
-    void forgetLastTarget() { m_currentUserDir.clear(); m_newestTweetId.clear(); }
+    void forgetLastTarget() { m_currentUserDir.clear(); m_newestTweetId.clear(); setCheckSince(0); }
 
 private:
     // Twitter GraphQL API endpoints
@@ -80,6 +90,8 @@ private:
 
     // API calls
     QJsonObject getUserByScreenName(const QString &screenName);
+    // 그 찾기가 비었을 때의 까닭 한 줄(바로 뒤에 부른다) — 없는 계정 · 거절된 로그인 · 요청 한도 · 끊긴 회선은 할 일이 저마다 다르다
+    QString userLookupProblem(const QString &handle) const;
     // Returns {tweets, nextCursor}
     QPair<QJsonArray, QString> searchTweets(const QString &query, const QString &cursor = QString());
     QPair<QJsonArray, QString> getUserTweets(const QString &userId, const QString &cursor = QString());
@@ -105,7 +117,7 @@ private:
 
     // RT user profile/banner download (anipo style)
     void downloadUserProfileMedia(const QJsonObject &tweet, const QString &profileDir, const QString &category = "tweets");
-    void saveProfileExcel(const QString &saveDir, const QString &target);
+    bool saveProfileExcel(const QString &saveDir, const QString &target);   // 저장하지 못했으면 false
     QSet<QString> m_downloadedProfiles;  // track downloaded user profile pics
     DiskJsonBuffer *m_profileBuffer = nullptr;  // disk-based profile data (no RAM bloat)
 
@@ -172,6 +184,8 @@ private:
     //   데몬의 쿠키 자동 갱신은 이 번호와 같은 Chrome 로그인만 받는다 — 토큰과 짝이 맞을 때만 넘긴다(r54).
     QString m_expectedUid;
     QString m_expectedUidTok;
+    bool m_runCut = false;               // 하위 판이 끝까지 보지 못했다(받은 것은 있다) — '전체' 가 끝에 이름을 댄다
+    QString m_accountName;               // 그 계정의 화면 이름 — 거절된 로그인이 어느 계정의 것인지 말하려고
     // 수집 중 발견한 스페이스 카드 트윗의 status URL (전체수집 끝에 yt-dlp 로 일괄 다운로드)
     QSet<QString> m_spaceCardTweetUrls;
 
@@ -192,6 +206,11 @@ private:
 
     // 새트윗 확인용
     QString m_newestTweetId;
+    //   여기까지는 봤다(글 번호) — 이보다 새것만 '새 트윗' 이다. 지난번 자리까지 닿아 찾은 글을 모두 마친 확인만 이것을 올린다. 0 = 이어 볼 수 없다
+    qulonglong m_checkSince = 0;
+    QSet<qulonglong> m_checkDone;        // m_checkSince 위에서 이미 마친 글(중지 · 실패로 표시를 올리지 못한 확인) — 다시 받지 않는다
+    QHash<qulonglong, int> m_checkTries; // 미디어를 받지 못한 확인의 횟수 — 세 번이면 그만둔다(보통 수집이 다시 본다)
+    void setCheckSince(qulonglong id) { m_checkSince = id; m_checkDone.clear(); m_checkTries.clear(); }
     // 이번 판에 엑셀 저장이 실패했다 — 이어받기 표시를 앞으로 옮기지 않는다(다음 판이 그 구간을 다시 받아 엑셀에 채우게)
     bool m_excelSaveFailed = false;
     // ★ 이번 판에 마지막으로 쓴 엑셀 — 그 파일이 그대로면(경로 · 크기 · 시각) 다음 저장에서 다시 읽지 않는다. 예전엔 저장마다
@@ -204,8 +223,18 @@ private:
     QElapsedTimer m_xlSinceSave;      // 단조 시계 — 지난 저장부터(무효 = 이번 판에 아직 저장 안 함)
     qint64 m_xlLastSaveCostMs = 0;
     bool excelCheckpointDue() const;
-    // 지금 판의 중지 깃발(백엔드의 깃발 맵에 산다 — 지워지지 않는다). 데몬을 띄우는 곳에서 중지를 보려고
+    // 지금 판의 중지 깃발 — 데몬을 띄우는 곳에서 중지를 보려고. 그 판이 도는 동안에만 걸려 있다(FlagLease)
     const std::atomic<bool> *m_runFlag = nullptr;
+    // 이 일이 끝날 때까지만 깃발을 걸어 둔다(수집기와 HttpClient 에). 하위 판이 끝나면 바깥 것으로 돌아간다.
+    //   ★ 깃발은 판마다 다르다(2026-12-24). 예전에는 걸어 둔 채 돌아가, 다음 판까지 끝난 판의 깃발을 쥐고 있었다.
+    struct FlagLease {
+        FlagLease(TwitterCollector *c, const std::atomic<bool> &flag);
+        ~FlagLease();
+        FlagLease(const FlagLease &) = delete;
+        FlagLease &operator=(const FlagLease &) = delete;
+        TwitterCollector *const c;
+        const std::atomic<bool> *const prev;
+    };
     bool m_lastPageShaped = false;       // 마지막 타임라인 쪽(UserTweets · 좋아요 · 북마크)이 제 모양이었나(instructions 있고 errors 없음) —
                                          //   트윗 없는 쪽이 '목록 끝' 인지 '막힌 응답' 인지 가른다
     int m_mediaFailures = 0;             // 받지 못한 미디어 수 — 좋아요 · 북마크 · 리포스트 걸음의 '끊김 없이 다 봄' 판정
@@ -216,6 +245,8 @@ private:
     // ★ 대상 계정이 X 에 '없다' 고 확실히 답한 까닭(r58) — deleted(지워짐 · 없는 아이디) · suspended 등 UserUnavailable 의 reason.
     //   네트워크 · 데몬 · HTTP 오류로 못 찾은 것은 비워 둔다(그것은 '없음' 이 아니다). getUserByScreenName 이 채운다.
     QString m_lastUserGone;
+    int m_lastUserHttp = 0;              // 그 찾기의 답(HTTP). 0 = 답을 받지 못했다(도우미 · 회선)
+    QSet<int> m_lastUserCodes;           // 그 답에 든 X 오류 번호(64 정지 · 326 잠김 · 32 · 89 로그인 거절)
     bool m_subUserMissing = false;       // '전체' 의 하위 판이 사용자를 찾지 못했다 — '전체' 를 멈춘다(r56: 하위 판 사이의 다시 찾기를 뺐다)
     QSet<QString> m_allArmedLists;       // '전체' 판을 시작할 때 있던 tw_tweets_* 표시(search · timeline · replies) — 하위 판이 나눠 쓴다
     QString m_currentTarget;

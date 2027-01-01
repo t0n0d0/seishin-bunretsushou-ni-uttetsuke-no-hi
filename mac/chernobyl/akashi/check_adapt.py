@@ -3,13 +3,13 @@
 """자동 배치 점검 — 기능 화면이 폭·높이에 맞춰 스스로 바뀌는 움직임(fxAdapt)을 격리 사본에서 하나씩 대 본다.
 
     python3 akashi/iso.py start                      # 먼저 격리 사본을 띄운다
-    python3 akashi/check_adapt.py                    # 트위터 탭으로 아홉 가지
+    python3 akashi/check_adapt.py                    # 트위터 탭으로 열여섯 가지
     python3 akashi/check_adapt.py --tab fanbox -v    # 다른 탭 · 단계마다 잰 값까지
     python3 akashi/check_adapt.py --json             # 기계용 결과 한 덩어리
     python3 akashi/iso.py stop
 
-살피는 것 — 20dd34e 「기능 화면 자동 배치」 가 약속한 움직임:
-  1 좁음 420px   수집을 시작하면 실행 화면으로 넘어가고, [실행] 위에 진행 점이 켜진다
+살피는 것 — 20dd34e 「기능 화면 자동 배치」 와 새 디자인(핸드폰 크기 조작)이 약속한 움직임:
+  1 좁음 640px   수집을 시작하면 실행 화면으로 넘어가고, [실행] 위에 진행 점이 켜진다
   2 좁음         [설정] 을 눌러 돌아가도 진행 점은 그대로
   3 좁음         설정을 보는 중에 끝나면 초록 점(fx-done) · 위 띠에 마지막 줄
   4 좁음         [실행] 을 누르면 초록 점이 꺼진다(본 것으로 친다)
@@ -17,7 +17,16 @@
   6 보통         손잡이를 100px 위로 끌면 패널이 100px 커지고 비율(hanishiki.fxDockRatio)이 저장된다
   7 보통         창 높이를 760→560→900 으로 바꿔도 패널은 같은 비율(±3px)
   8 넓음 1700px  내용 3열 · 단추 줄은 오른쪽 실행 기둥 안
-  9 모든 단계    「시작」 단추가 맨 위에서도, 맨 아래까지 스크롤해서도 보이고 가려지지 않는다
+  9 핸드폰 375px 위 막대(☰ · +)와 아래 단추(실행 보기 · 중지 · 시작)가 48px 안팎으로 보이고, 끝까지
+                 스크롤하면 마지막 칸이 아래 단추에 가리지 않는다
+ 10 핸드폰       수집을 시작하면 실행 화면으로 · 아래 단추의 글자와 켜짐이 진짜 단추를 따라간다
+ 11 핸드폰       [설정 보기] 로 돌아가면 [실행 보기] 에 진행 점, 끝나면 초록 점, 누르면 꺼진다
+ 12 핸드폰       ☰ 를 누르면 채널 시트가 올라오고, 바깥 · Esc 를 누르거나 채널을 고르면 닫힌다 ·
+                 ☰ · + · 채널 · 어두운 막은 창 끌기 자리에서 빠져 있다(안 빠지면 누름이 창 끌기로 먹힌다)
+ 13 핸드폰       + 를 누르면 설정으로 와서 대상 칸에 커서가 간다
+ 14 핸드폰       아래 [시작] 이 거절되면 설정에 머물고, 받아들여지면 실행 화면으로 · 쉬는 trad 의 [중지] 는 꺼짐
+ 15 핸드폰       떠 있는 창 여덟(lib/windows.py)이 화면 안에 다 들고, 그 단추가 가려지거나 창 끌기에 먹히지 않는다
+ 16 모든 단계    「시작」 단추가 맨 위에서도, 맨 아래까지 스크롤해서도 보이고 가려지지 않는다
   끝나면 수집 표시·저장 값(fxDockRatio·fxDockMin)·패널 높이·보기·시험 로그 줄·탭·스크롤·창 크기·
   잠시 숨긴 안내창을 되돌리고, 되돌린 것을 다시 읽어 확인한다.
 
@@ -89,6 +98,7 @@ import iso  # noqa: E402  격리 사본 기록(state.json)을 iso.py 와 같은 
 from lib import cdp as cdplib  # noqa: E402
 from lib import paths, proc  # noqa: E402
 from lib.cdp import CdpError, JsError, Page  # noqa: E402
+from lib.windows import WINDOWS  # noqa: E402
 from lib.ws import WsError  # noqa: E402
 
 # ── 앱과 같은 수(index.html 의 fxAdapt) — 바뀌면 여기도 ─────────────────────────
@@ -100,7 +110,8 @@ DOCK_MAX_FRAC = 0.75          # setDock 의 위 한도(화면 높이의 3/4)
 AREA_MIN = 200                # areaH = max(200, H)
 
 # ── 점검에 쓰는 크기 (CSS px — 앱 배율을 거친 '화면 안쪽' 크기) ─────────────────
-NARROW = (420, 760)
+NARROW = (640, 760)           # 좁음이되 핸드폰 배치(560px 이하)는 아닌 폭 — 위 띠의 [설정|실행]
+PHONE = (375, 812)            # 앱이 처음 열리는 크기 — 아래 엄지 단추 · 채널 시트
 MID = (900, 760)
 WIDE = (1700, 900)
 HEIGHTS = (760, 560, 900)
@@ -116,7 +127,8 @@ DISMISSABLE = {"#disk-modal": "임시 저장 디스크 선택 안내창"}
 
 MODE_KO = {"wide": "넓음", "mid": "보통", "narrow": "좁음", "": "(없음)"}
 STATUS_KO = {"pass": "통과", "fail": "실패", "skip": "건너뜀"}
-VIS_KEYS = ("좁음·설정", "좁음·실행", "좁음·설정(실행 중)", "보통", "보통·접힘", "넓음")
+VIS_KEYS = ("좁음·설정", "좁음·실행", "좁음·설정(실행 중)", "보통", "보통·접힘", "넓음", "핸드폰·설정", "핸드폰·실행")
+TOUCH_MIN = 40                # 핸드폰 배치의 단추가 지켜야 할 가장 작은 변(px) — 아래 단추는 48
 
 
 # ── 화면 쪽 도우미 — 매번 함수 안에 넣어 돌린다(전역에 아무것도 남기지 않는다) ─────
@@ -159,11 +171,12 @@ function area() {
   return { H: S.clientHeight - (parseFloat(cs.paddingTop) || 0) - (parseFloat(cs.paddingBottom) || 0),
            W: S.getBoundingClientRect().width - (parseFloat(cs.paddingLeft) || 0) - (parseFloat(cs.paddingRight) || 0) };
 }
-// 색 변수의 실제 값 — 점 색을 '강조색/초록' 으로 가리는 데 쓴다(같은 층에서 재야 테마와 상관없다)
-function probe(v) {
+// 색 변수의 실제 값 — 점 색을 '강조색/초록' 으로 가리는 데 쓴다(같은 층에서 재야 테마와 상관없다).
+//   at — 그 점이 놓인 자리. 모래색 면 안에서는 글씨가 읽히게 토큰이 조금 진하다(index.html 의 '모래색 면 위의 글씨')
+function probe(v, at) {
   var s = document.createElement('span');
   s.style.cssText = 'position:absolute;left:0;top:0;width:1px;height:1px;pointer-events:none;background:var(' + v + ')';
-  T.appendChild(s); var c = getComputedStyle(s).backgroundColor; s.remove(); return c;
+  (at || T).appendChild(s); var c = getComputedStyle(s).backgroundColor; s.remove(); return c;
 }
 """
 
@@ -184,7 +197,7 @@ return {
   running: T.classList.contains('fx-running') || !!(stop && !stop.disabled),
   leftover: l ? l.querySelectorAll(':scope > [data-akashi]').length : 0,
   done: T.classList.contains('fx-done'), dockMin: T.classList.contains('fx-dock-min'), view: T.dataset.fxview || '',
-  lsRatio: lsGet(K1), lsMin: lsGet(K2), scroll: S.scrollTop,
+  lsRatio: lsGet(K1), lsMin: lsGet(K2), scroll: S.scrollTop, nav: document.querySelector('.app').classList.contains('nav-collapsed'),
   tabNow: (typeof currentTab !== 'undefined' && currentTab) ? String(currentTab) : (act ? act.id.replace(/^tab-/, '') : '')
 };
 """
@@ -232,7 +245,7 @@ return {
   mode: T.dataset.fxmode || '', view: T.dataset.fxview || '', active: T.classList.contains('active'),
   running: T.classList.contains('fx-running'), done: T.classList.contains('fx-done'), dockMin: T.classList.contains('fx-dock-min'),
   badge: bd ? { display: bcs.display, anim: bcs.animationName, bg: bcs.backgroundColor, hit: hit(bd) } : null,
-  accent: probe('--accent'), success: probe('--success'),
+  accent: probe('--accent'), success: probe('--success', T.querySelector(':scope > .fx-bar .fx-seg')),
   runH: run ? Math.round(run.getBoundingClientRect().height) : -1,
   runPos: run ? getComputedStyle(run).position : '',
   dockVar: T.style.getPropertyValue('--fx-dock-h').trim(),
@@ -287,13 +300,127 @@ return k.rec;
 
 # 「시작」 단추가 맨 위·맨 아래 스크롤에서 보이나 — 스크롤은 제자리로
 JS_START_VIS = """
-var btn = document.getElementById(A.tab + '-start-btn');
+var btn = document.getElementById(matchMedia('(max-width: 560px)').matches && document.getElementById('we-go') ? 'we-go' : A.tab + '-start-btn');
 var s0 = S.scrollTop, out = {};
 S.scrollTop = 0; out.top = hit(btn);
 S.scrollTop = S.scrollHeight; out.bottom = hit(btn);
 S.scrollTop = s0;
 return out;
 """
+
+# ── 핸드폰 배치 ──
+# 아래에 뜨는 알림(자가진단 띠)을 일부러 띄운 채 잰다 — 이 띠는 문제를 찾았을 때만 나와, 우연히 떠 있던 판에서야 아래 단추 셋을 통째로
+#   덮는 것을 알았다(2026-12-23). 글 길이도 진짜와 비슷하게. 끝나면 되돌린다
+JS_NOTICE_ON = """
+var b = document.getElementById('selfrepair-banner'), t = document.getElementById('selfrepair-banner-text');
+if (!b || !t) return false;
+if (!window.__akashiNotice) window.__akashiNotice = { d: b.style.display, t: t.textContent };
+t.textContent = '자가진단에서 문제를 찾았습니다 — 시험용 알림, 브라우저 쿠키 (설정 → 유지보수 → 자가진단에서 자세히)';
+b.style.display = 'flex';
+return true;
+"""
+JS_NOTICE_OFF = """
+var n = window.__akashiNotice; if (!n) return true;
+document.getElementById('selfrepair-banner').style.display = n.d; document.getElementById('selfrepair-banner-text').textContent = n.t;
+delete window.__akashiNotice;
+return true;
+"""
+# 로그인 대기 카드(인스타그램 · 픽시브)도 같은 자리에 뜬다 — 비어 있을 때만 잠깐 그려 자리를 잰다
+JS_LOGIN_CARD = """
+var f = document.getElementById('loginPauseFloat'); if (!f || f.children.length || f.classList.contains('show')) return null;
+f.innerHTML = '<div class="login-pause-card"><div class="icon"></div><div style="flex:1;min-width:0">시험용 로그인 대기 — 브라우저에서 로그인한 뒤 누르십시오</div><button type="button" class="btn btn-primary btn-sm">로그인 완료</button></div>';
+f.classList.add('show');
+var b = f.getBoundingClientRect(), r = [b.left, b.top, b.right, b.bottom].map(Math.round);
+f.classList.remove('show'); f.innerHTML = '';
+return r;
+"""
+JS_GO_BACK = ("var k = window.__akashiGo, b = document.getElementById(A.tab + '-start-btn');"
+              "if (k && b) b.onclick = k.f; delete window.__akashiGo; return true;")
+JS_PHONE = """
+function box(e) { if (!e) return null; var b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); }
+var go = document.getElementById('we-go'), st = document.getElementById('we-stop'), vw = document.getElementById('we-view');
+var dock = document.getElementById('we-dock'), app = document.querySelector('.app');
+var seg = T.querySelector(':scope > .fx-bar .fx-seg');
+var real = document.getElementById(A.tab + '-start-btn'), realStop = document.getElementById(A.tab + '-stop-btn');
+var dot = vw ? getComputedStyle(vw, '::before') : null;
+return {
+  has: !!(go && st && vw && dock && document.getElementById('we-new')),
+  dock: dock ? getComputedStyle(dock).display : '없음', dockBox: box(dock),
+  seg: seg ? getComputedStyle(seg).display : '없음',
+  go: { hit: hit(go), box: box(go), text: go ? go.textContent.trim() : '', off: !!(go && go.disabled) },
+  stop: { hit: hit(st), box: box(st), off: !!(st && st.disabled) },
+  view: { hit: hit(vw), box: box(vw), text: vw ? vw.textContent.trim() : '', mark: vw ? (vw.getAttribute('data-mark') || '') : '',
+          dotW: dot ? dot.width : '', dotBg: dot ? dot.backgroundColor : '', dotAnim: dot ? dot.animationName : '' },
+  menu: { hit: hit(document.getElementById('sidebar-toggle')), box: box(document.getElementById('sidebar-toggle')) },
+  plus: { hit: hit(document.getElementById('we-new')), box: box(document.getElementById('we-new')) },
+  // 대상 칸이 없는 탭(정리하기 · 크롤링)은 + 도 없다
+  target: !!(document.getElementById(A.tab + '-target') || T.querySelector('.target-toolbar input[type="text"]')),
+  notice: { box: box(document.getElementById('selfrepair-banner')), hit: hit(document.querySelector('#selfrepair-banner .btn-ghost')) },
+  real: { text: real ? real.textContent.trim() : '', off: !!(real && real.disabled), stopOff: !!(realStop && realStop.disabled) },
+  open: !!(app && app.classList.contains('nav-open-narrow')), fxview: T.dataset.fxview || '', vw: innerWidth, vh: innerHeight,
+  accent: probe('--accent', dock), success: probe('--success', dock), tab: String(currentTab || '')
+};
+"""
+
+# 끝까지 스크롤했을 때 마지막으로 보이는 칸이 아래 단추 위에서 끝나나
+JS_PHONE_END = """
+var s0 = S.scrollTop; S.scrollTop = S.scrollHeight;
+var d = document.getElementById('we-dock').getBoundingClientRect(), low = 0, who = '';
+[].slice.call(T.querySelectorAll('.fx-frame, .section')).forEach(function (e) {
+  var b = e.getBoundingClientRect(); if (b.height > 1 && b.bottom > low) { low = b.bottom; who = name(e); }
+});
+S.scrollTop = s0;
+return { low: Math.round(low), dock: Math.round(d.top), who: who };
+"""
+
+JS_SHEET = """
+var app = document.querySelector('.app'), sb = app.querySelector('.sidebar'), b = sb.getBoundingClientRect();
+var items = [].slice.call(sb.querySelectorAll('.nav-item')).filter(function (e) { return getComputedStyle(e).display !== 'none'; });
+var bad = [];
+items.forEach(function (e) {
+  var nav = e.closest('.sidebar-nav'); if (nav) e.scrollIntoView({ block: 'nearest' });
+  var why = hit(e), h = e.getBoundingClientRect().height;
+  if (why !== 'ok') bad.push(e.textContent.trim().slice(0, 14) + ': ' + why); else if (h < A.min) bad.push(e.textContent.trim().slice(0, 14) + ': 키 ' + Math.round(h) + 'px');
+});
+var nv = sb.querySelector('.sidebar-nav'); if (nv) nv.scrollTop = 0;
+return { open: app.classList.contains('nav-open-narrow'), box: [b.left, b.top, b.right, b.bottom].map(Math.round), n: items.length, bad: bad,
+         vw: innerWidth, vh: innerHeight, dock: getComputedStyle(document.getElementById('we-dock')).display };
+"""
+
+# 앱이 네이티브 쪽에 넘기는 '끌 자리' 를 한 번 가로채 본다 — 보내는 함수만 잠시 바꿔 끼우고 곧 되돌린다
+JS_REGIONS_ARM = """
+if (typeof backend === 'undefined' || !backend || !backend.setDragRegions) return false;
+window.__akashiRegions = { orig: backend.setDragRegions, hover: backend.setDragHover, json: '', on: 0 };
+backend.setDragRegions = function (k, j) { window.__akashiRegions.json = String(j); return window.__akashiRegions.orig.apply(this, arguments); };
+backend.setDragHover = function (v) { if (v) window.__akashiRegions.on++; return window.__akashiRegions.hover.apply(this, arguments); };
+return true;      // 앱은 자리가 바뀔 때만 보낸다 — 부른 쪽이 창 폭을 1px 바꿨다 되돌려 다시 보내게 한다
+"""
+JS_REGIONS_READ = "return (window.__akashiRegions && window.__akashiRegions.json) || '';"
+JS_REGIONS_OFF = """
+var k = window.__akashiRegions; if (!k) return 1;
+backend.setDragRegions = k.orig; backend.setDragHover = k.hover; delete window.__akashiRegions;
+return 1;
+"""
+JS_HOVER_COUNT = "var k = window.__akashiRegions, n = k ? k.on : -1; if (k) k.on = 0; return n;"
+# 시트에 지금 보이는 채널들의 가운데
+JS_NAV_POINTS = """
+var nv = document.querySelector('.app .sidebar .sidebar-nav'), v = nv.getBoundingClientRect(), out = [];
+document.querySelectorAll('.app .sidebar .nav-item').forEach(function (e) {
+  var b = e.getBoundingClientRect(), y = b.top + b.height / 2;
+  if (b.height > 1 && (!nv.contains(e) || (y > v.top + 2 && y < v.bottom - 2))) out.push([e.textContent.trim().slice(0, 14), Math.round(b.left + b.width / 2), Math.round(y)]);
+});
+return out;
+"""
+# 떠 있는 창 하나 — 상자가 화면 안인가, 단추(닫기 · 취소 · 저장 …)가 눌리는 자리인가
+JS_WINDOW = """
+var ov = document.querySelector(A.sel); if (!ov) return null;
+var box = [].slice.call(ov.children).filter(function (e) { return e.getBoundingClientRect().height > 1; })[0]; if (!box) return null;
+var r = function (e) { var b = e.getBoundingClientRect(); return [b.left, b.top, b.right, b.bottom].map(Math.round); };
+return { box: r(box), over: box.scrollWidth - box.clientWidth, vw: innerWidth, vh: innerHeight,
+  btns: [].slice.call(box.querySelectorAll('button, label.btn')).filter(function (e) { var b = e.getBoundingClientRect(); return b.width > 1 && b.height > 1 && !e.disabled; })
+    .map(function (e) { var b = r(e); return { t: e.textContent.trim().slice(0, 12), b: b, hit: hit(e), head: b[1] < 90 }; }) };
+"""
+JS_FOCUS = "var e = document.activeElement; return e ? { id: e.id || '', tag: e.tagName, view: T.dataset.fxview || '' } : null;"
 
 JS_LOG = """
 appendLog(A.msg, A.kind, A.tab);
@@ -383,6 +510,22 @@ def verdict(checks, good: str):
     return (True, good) if not bad else (False, " · ".join(bad))
 
 
+def px(v) -> float:
+    """'8px' → 8. 못 읽으면 -1."""
+    try:
+        return float(str(v).replace("px", ""))
+    except ValueError:
+        return -1.0
+
+
+def eaten(regions: dict, x: float, y: float) -> bool:
+    """맥의 창 끌기(MainWindow.cpp pointInDragZone)가 이 자리의 누름을 먹나 — 구멍 밖이면서 끄는 자리 안. CDP 로 누르면 그 거르개를
+    지나지 않아, 화면에서는 눌리는데 진짜 마우스로는 안 눌리는 단추를 놓친다."""
+    def has(q) -> bool:
+        return q[0] <= x <= q[0] + q[2] and q[1] <= y <= q[1] + q[3]
+    return not any(has(h) for h in regions.get("h", [])) and any(has(z) for z in regions.get("z", []))
+
+
 def num(v, default: int = -1) -> int:
     """화면이 null·글자를 돌려줘도 셈이 터지지 않게."""
     try:
@@ -437,7 +580,7 @@ class AdaptCheck:
         self.results: list = []
         self.vis: dict = {}
         self.orig = None
-        self.narrow_ok = self.mid_ok = False
+        self.narrow_ok = self.mid_ok = self.phone_ok = False
         self.saved_ratio = None
         self.pending_dialogs: list = []   # 떠 있던, 숨겨도 되는 안내창(prepare 가 찾는다)
         self.hidden_dialog = ""           # 실제로 잠시 숨긴 안내창의 선택자(없으면 빈 글)
@@ -624,7 +767,7 @@ class AdaptCheck:
         ], "view=run · fx-running · [실행] 위 진행 점(강조색·깜빡임) 보임")
 
     def s2(self):
-        self.need(self.narrow_ok, "좁음(420px)")
+        self.need(self.narrow_ok, "좁음(640px)")
         # 1번 결과와 상관없이 같은 출발점: 실행 중 · 실행 보기
         self.js(JS_START)
         self.js("fxSetView(T, 'run'); return 1;")
@@ -644,7 +787,7 @@ class AdaptCheck:
         ], "view=set · 실행 중 표시 그대로 · [실행] 위 진행 점 켜짐")
 
     def s3(self):
-        self.need(self.narrow_ok, "좁음(420px)")
+        self.need(self.narrow_ok, "좁음(640px)")
         self.js(JS_START)
         self.js("fxSetView(T, 'set'); return 1;")
         self.log_line(MARK_DONE, "success")
@@ -663,7 +806,7 @@ class AdaptCheck:
         ], "fx-done · [실행] 위 초록 점(멈춤) · 위 띠에 마지막 줄")
 
     def s4(self):
-        self.need(self.narrow_ok, "좁음(420px)")
+        self.need(self.narrow_ok, "좁음(640px)")
         self.js(JS_STOP)
         self.js("fxSetView(T, 'set'); return 1;")
         note = ""
@@ -823,7 +966,288 @@ class AdaptCheck:
             (s.get("runPos") == "sticky", "실행 기둥이 따라오지 않음(position=%s)" % s.get("runPos")),
         ], "내용 3열 · 단추 줄은 실행 기둥 안 · 기둥은 붙박이(sticky) · 내용 폭 %spx" % s.get("W"))
 
-    # ── 9 시작 단추 ──────────────────────────────────────────────────────
+    # ── 9~13 핸드폰 크기 ─────────────────────────────────────────────────
+    def phone(self) -> dict:
+        s = self.js(JS_PHONE) or {}
+        if self.a.verbose:
+            self.say("       · " + " ".join("%s=%s" % (k, s.get(k)) for k in ("dock", "dockBox", "go", "stop", "view", "menu", "plus", "fxview", "open")))
+        return s
+
+    def _phone_ready(self):
+        """핸드폰 폭 · 멈춤 · 설정 보기 · 시트 닫힘에서 출발한다. 안 되면 까닭 글."""
+        self.js(JS_STOP)
+        err = self.goto(PHONE, "narrow")
+        if err:
+            return err
+        self.js("document.querySelector('.app').classList.remove('nav-open-narrow'); return 1;")
+        self.js(JS_FRESH)
+        self.notice = self.js(JS_NOTICE_ON) is True
+        self.settle()
+        return None
+
+    def p1(self):
+        err = self._phone_ready()
+        if err:
+            return False, err
+        s = self.phone()
+        if not s.get("has"):
+            return False, "아래 엄지 단추(#we-dock)나 위 막대의 +(#we-new)가 없음 — 새 디자인 이전 화면"
+        self.phone_ok = True
+        self.check_start("핸드폰·설정")
+        checks = [(s.get("dock") not in ("none", "없음"), "아래 단추 줄이 안 보임(display=%s)" % s.get("dock")),
+                  (s.get("seg") == "none", "위 띠의 [설정|실행] 이 아래 단추와 겹쳐 보임")]
+        plus = (("plus", "+", TOUCH_MIN),) if s.get("target") else ()
+        if not plus:
+            checks.append(((s.get("plus") or {}).get("hit") != "ok", "대상 칸이 없는 탭인데 + 가 보임"))
+        for k, ko, least in (("view", "실행 보기", 48), ("stop", "중지", 48), ("go", "시작", 48), ("menu", "☰", TOUCH_MIN)) + plus:
+            b, h = (s.get(k) or {}).get("box") or [0, 0, 0, 0], (s.get(k) or {}).get("hit")
+            checks.append((h == "ok", "[%s] %s" % (ko, h)))
+            checks.append((b[3] - b[1] >= least and b[2] - b[0] >= TOUCH_MIN, "[%s] 이 작음(%dx%dpx · 기준 높이 %d)" % (ko, b[2] - b[0], b[3] - b[1], least)))
+        for k, ko in (("menu", "☰"),) + tuple(q[:2] for q in plus):
+            b = (s.get(k) or {}).get("box") or [0, 0, 0, 0]
+            checks.append((b[1] >= 28, "[%s] 이 신호등 단추 띠(위 28px)에 걸림(위 %dpx)" % (ko, b[1])))
+        real = s.get("real") or {}
+        checks.append(((s.get("go") or {}).get("text") == real.get("text"), "아래 시작 단추 글자가 진짜와 다름(%s ≠ %s)" % ((s.get("go") or {}).get("text"), real.get("text"))))
+        # 떠 있는 알림 둘 — 아래 단추 · 위 막대와 겹치지 않고, 알림의 단추도 누를 수 있어야 한다
+        dk = s.get("dockBox") or [0, 0, 0, 0]
+        n = s.get("notice") or {}
+        nb = n.get("box") or [0, 0, 0, 0]
+        checks.append((self.notice, "자가진단 알림 띠가 화면에 없음"))
+        checks.append((nb[3] > nb[1] and nb[3] <= dk[1], "자가진단 알림 띠가 아래 단추를 덮음(띠 끝 %dpx · 단추 위 %dpx)" % (nb[3], dk[1])))
+        checks.append((n.get("hit") == "ok", "알림 띠의 [닫기] %s" % n.get("hit")))
+        lc = self.js(JS_LOGIN_CARD)
+        if lc:
+            top = max((s.get(k) or {}).get("box", [0, 0, 0, 0])[3] for k in ("menu", "plus"))
+            checks.append((lc[1] >= top and lc[3] <= nb[1] and lc[0] >= 0 and lc[2] <= num(s.get("vw")),
+                           "로그인 대기 카드가 위 막대 · 알림 띠 · 화면 밖과 겹침(%s · 위 막대 끝 %dpx · 띠 위 %dpx)" % (lc, top, nb[1])))
+        e = self.js(JS_PHONE_END) or {}
+        checks.append((num(e.get("low")) <= num(e.get("dock")), "끝까지 스크롤해도 마지막 칸(%s)이 아래 단추에 가림(칸 끝 %spx · 단추 위 %spx)" % (e.get("who"), e.get("low"), e.get("dock"))))
+        d = s.get("dockBox") or [0, 0, 0, 0]
+        return verdict(checks, "아래 단추 셋 · ☰ · + 모두 보이고 누를 수 있음 · 단추 줄 %dpx · 마지막 칸이 가리지 않음 · 알림 띠 · 로그인 카드가 덮지 않음" % (d[3] - d[1]))
+
+    def p2(self):
+        self.need(self.phone_ok, "핸드폰(375px)")
+        err = self._phone_ready()
+        if err:
+            return False, err
+        self.log_line(MARK_RUN, "info")
+        self.js("setRunning(A.tab, true); return 1;")
+        self._wait_view("run")
+        self.settle()
+        s = self.phone()
+        self.check_start("핸드폰·실행")
+        real = s.get("real") or {}
+        return verdict([
+            (s.get("fxview") == "run", "보기가 실행으로 넘어가지 않음(%s)" % s.get("fxview")),
+            ((s.get("view") or {}).get("text") == "설정 보기", "아래 단추가 [설정 보기] 로 바뀌지 않음(%s)" % (s.get("view") or {}).get("text")),
+            ((s.get("go") or {}).get("off") == real.get("off"), "시작 단추의 켜짐이 진짜와 다름"),
+            (real.get("off"), "수집 중인데 진짜 시작 단추가 켜져 있음"),
+            ((s.get("stop") or {}).get("off") == real.get("stopOff") and not real.get("stopOff"), "중지 단추가 켜지지 않음"),
+        ], "view=run · [설정 보기] · 시작은 꺼지고 중지는 켜짐(진짜 단추와 같음)")
+
+    def p3(self):
+        self.need(self.phone_ok, "핸드폰(375px)")
+        err = self._phone_ready()
+        if err:
+            return False, err
+        self.js(JS_START)
+        self.js("fxSetView(T, 'run'); return 1;")
+        self.settle()
+        err = self.click("#we-view")
+        if err:
+            return False, "[설정 보기] " + err
+        a = self.phone()
+        self.log_line(MARK_DONE, "success")
+        self.js("setRunning(A.tab, false); return 1;")
+        self.settle()
+        b = self.phone()
+        err = self.click("#we-view")
+        if err:
+            return False, "[실행 보기] " + err
+        c = self.phone()
+        av, bv, cv = a.get("view") or {}, b.get("view") or {}, c.get("view") or {}
+        return verdict([
+            (a.get("fxview") == "set", "[설정 보기] 를 눌러도 보기가 그대로(%s)" % a.get("fxview")),
+            (av.get("mark") == "live" and av.get("dotBg") == a.get("accent") and av.get("dotAnim") not in ("", "none") and px(av.get("dotW")) >= 6, "도는 동안 [실행 보기] 에 진행 점이 없음(mark=%s · 색 %s)" % (av.get("mark"), av.get("dotBg"))),
+            (bv.get("mark") == "done" and bv.get("dotBg") == b.get("success") and bv.get("dotAnim") in ("", "none") and px(bv.get("dotW")) >= 6, "끝난 뒤 초록 점이 없음(mark=%s · 색 %s)" % (bv.get("mark"), bv.get("dotBg"))),
+            (c.get("fxview") == "run" and not cv.get("mark"), "[실행 보기] 를 눌러도 점이 남음(view=%s · mark=%s)" % (c.get("fxview"), cv.get("mark"))),
+        ], "진행 점(강조색 · 깜빡임) → 초록 점 → 누르면 꺼짐")
+
+    def regions(self) -> dict:
+        """앱이 마지막으로 보낸 '끌 자리' — JS_REGIONS_ARM 을 건 동안만."""
+        return json.loads(self.js(JS_REGIONS_READ) or "{}")
+
+    def mouse(self, x: float, y: float) -> None:
+        self._call(lambda: self.cmd("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0}))
+
+    def p4(self):
+        self.need(self.phone_ok, "핸드폰(375px)")
+        err = self._phone_ready()
+        if err:
+            return False, err
+        self.need(self.js(JS_REGIONS_ARM) is True, "앱과의 다리")
+        try:
+            return self._sheet()
+        finally:
+            self.js(JS_REGIONS_OFF)
+            self.js("document.querySelector('.app').classList.remove('nav-open-narrow'); switchTab(A.tab); return 1;")
+            self.settle()
+
+    def _regions_again(self) -> dict:
+        """앱은 자리가 바뀔 때만 보낸다 — 폭을 1px 바꿨다 되돌려 다시 보내게 한다. 받지 못하면 뒤의 '먹히지 않음' 은 뜻이 없다."""
+        for w in (PHONE[0] + 1, PHONE[0]):
+            self._call(self.p.size, w, PHONE[1], settle=0.5)
+        return self.regions()
+
+    def _sheet(self):
+        regions = self._regions_again()          # 창 끌기에서 빠진 자리
+        self.settle()
+        s = self.phone()
+
+        def hole(b) -> bool:
+            return any(h[0] <= b[0] + 1 and h[1] <= b[1] + 1 and h[0] + h[2] >= b[2] - 1 and h[1] + h[3] >= b[3] - 1 for h in regions.get("h", []))
+        menu = (s.get("menu") or {}).get("box") or [0, 0, 0, 0]
+        checks = [(bool(regions.get("z")), "앱이 끌 자리를 보내지 않음"),
+                  (hole(menu), "☰ 자리가 창 끌기에서 빠지지 않음 — 누르면 창 끌기로 먹혀 목록이 안 열린다"),
+                  (not s.get("target") or hole((s.get("plus") or {}).get("box") or [0, 0, 0, 0]), "+ 자리가 창 끌기에서 빠지지 않음")]
+        err = self.click("#sidebar-toggle")
+        if err:
+            return False, "☰ " + err
+        time.sleep(0.4)                                   # 올라오는 움직임(0.24초)
+        m = self.js(JS_SHEET, min=44) or {}
+        b = m.get("box") or [0, 0, 0, 0]
+        checks += [(m.get("open"), "☰ 를 눌러도 채널 시트가 열리지 않음"),
+                   (b[0] == 0 and b[2] == m.get("vw") and b[3] == m.get("vh"), "시트가 아래에 꽉 차지 않음(%s · 화면 %sx%s)" % (b, m.get("vw"), m.get("vh"))),
+                   (m.get("dock") == "none", "시트가 열렸는데 아래 단추가 남음"),
+                   (num(m.get("n")) >= 10 and not m.get("bad"), "시트에서 누를 수 없는 채널 %d개: %s" % (len(m.get("bad") or []), " · ".join((m.get("bad") or [])[:4])))]
+        # ★ 진짜 마우스는 네이티브 거르개를 먼저 지난다(CDP 는 아니다) — 다 올라온 뒤 앱이 보낸 자리로 그 판단을 흉내 낸다. 올라오는 도중에
+        #   잰 자리가 남으면 채널 단추의 가운데가 '끄는 자리' 가 된다. 시트 밖(닫는 막 · 막 아래의 ☰)도 끄는 자리면 안 닫힌다
+        time.sleep(0.4)
+        r = self.regions()
+        pts = self.js(JS_NAV_POINTS) or []
+        lost = [n for n, x, y in pts if eaten(r, x, y)]
+        out = [(PHONE[0] / 2, 150), (PHONE[0] / 2, 60), ((menu[0] + menu[2]) / 2, (menu[1] + menu[3]) / 2)]
+        self.js(JS_HOVER_COUNT)
+        for x, y in out:
+            self.mouse(x, y)
+        checks += [(len(pts) >= 6 and not lost, "진짜 마우스로는 창 끌기에 먹히는 채널 %d개(보이는 %d개 가운데): %s" % (len(lost), len(pts), " · ".join(lost[:4]))),
+                   (not any(eaten(r, x, y) for x, y in out), "시트 밖의 어두운 막이 창 끌기 자리로 남음 — 진짜 마우스로는 닫히지 않는다"),
+                   (self.js(JS_HOVER_COUNT) == 0, "어두운 막 위에서 '끌 수 있음' 신호를 보냄 — 누름이 창 끌기에 먹힌다")]
+        # 바깥(어두운 막)을 누르면 닫힌다 — 시트 위쪽 가운데
+        self._call(lambda: [self.cmd("Input.dispatchMouseEvent", {"type": t, "x": PHONE[0] / 2, "y": 150, "button": "left", "buttons": int(t == "mousePressed"), "clickCount": 1})
+                            for t in ("mousePressed", "mouseReleased")])
+        time.sleep(0.2)
+        checks.append((not self.phone().get("open"), "바깥을 눌러도 시트가 닫히지 않음"))
+        err = self.click("#sidebar-toggle")
+        if err:
+            return verdict(checks + [(False, "☰(두 번째) " + err)], "")
+        time.sleep(0.4)
+        self._call(lambda: [self.cmd("Input.dispatchKeyEvent", {"type": t, "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27}) for t in ("keyDown", "keyUp")])
+        checks.append((not self.phone().get("open"), "Esc 를 눌러도 시트가 닫히지 않음"))
+        err = self.click("#sidebar-toggle")
+        if err:
+            return verdict(checks + [(False, "☰(세 번째) " + err)], "")
+        time.sleep(0.4)
+        other = "bluesky" if self.tab != "bluesky" else "twitter"
+        err = self.click('.sidebar-nav .nav-item[onclick*="\'%s\'"]' % other)
+        time.sleep(0.3)
+        s2 = self.phone()
+        checks += [(not err, "채널 고르기 " + (err or "")), (s2.get("tab") == other, "채널을 눌러도 탭이 안 바뀜(%s)" % s2.get("tab")), (not s2.get("open"), "채널을 고른 뒤 시트가 닫히지 않음")]
+        return verdict(checks, "☰ → 채널 %s개 시트 → 바깥 · Esc 로 닫힘 → 채널 고르면 바뀌고 닫힘 · ☰ · + · 채널 · 막은 창 끌기 자리에서 빠짐" % m.get("n"))
+
+    def p7(self):
+        """떠 있는 창 여덟 — 화면 안에 다 들고, 단추가 가려지거나 창 끌기에 먹히지 않는다."""
+        self.need(self.phone_ok, "핸드폰(375px)")
+        err = self._phone_ready()
+        if err:
+            return False, err
+        self.js(JS_NOTICE_OFF)
+        self.need(self.js(JS_REGIONS_ARM) is True, "앱과의 다리")
+        n = 0
+        try:
+            checks = [(bool(self._regions_again().get("z")), "앱이 끌 자리를 보내지 않음 — 창 끌기에 먹히는지 알 수 없다")]
+            for name, sel, opening, closing in WINDOWS:
+                self.js(opening + " return 1;")
+                try:
+                    time.sleep(0.35)                      # 상자 자리를 다시 재어 보내기까지(0.12초 모아서)
+                    w, r = self.js(JS_WINDOW, sel=sel), self.regions()
+                finally:
+                    self.js(closing + " return 1;")
+                if not w or not w.get("btns"):
+                    checks.append((False, "「%s」 창이 열리지 않음" % name))
+                    continue
+                b = w["box"]
+                checks.append((b[0] >= 0 and b[2] <= w["vw"] and b[1] >= 28 and b[3] <= w["vh"] and num(w.get("over"), 0) <= 1,
+                               "「%s」 창이 화면(%dx%d · 위 28px 은 신호등)을 벗어남(%s · 가로 넘침 %s)" % (name, w["vw"], w["vh"], b, w.get("over"))))
+                for q in w["btns"]:
+                    n += 1
+                    x, y = (q["b"][0] + q["b"][2]) / 2, (q["b"][1] + q["b"][3]) / 2
+                    checks.append((q["hit"] == "ok", "「%s」 의 [%s] %s" % (name, q["t"], q["hit"])))
+                    checks.append((not eaten(r, x, y), "「%s」 의 [%s] 가 창 끌기 자리에 있음 — 진짜 마우스로는 눌리지 않는다" % (name, q["t"])))
+        finally:
+            self.js(JS_REGIONS_OFF)
+            self.settle()
+        return verdict(checks, "창 %d개가 화면 안 · 단추 %d개 모두 눌림" % (len(WINDOWS), n))
+
+    def p5(self):
+        self.need(self.phone_ok, "핸드폰(375px)")
+        err = self._phone_ready()
+        if err:
+            return False, err
+        self.js("fxSetView(T, 'run'); return 1;")
+        self.settle()
+        if not self.phone().get("target"):
+            return True, "이 탭은 대상 칸이 없어 + 도 없음"
+        err = self.click("#we-new")
+        if err:
+            return False, "+ " + err
+        time.sleep(0.8)                                   # 부드러운 스크롤
+        f = self.js(JS_FOCUS) or {}
+        self.js("if (document.activeElement) document.activeElement.blur(); return 1;")
+        return verdict([
+            (f.get("view") == "set", "설정 보기로 돌아오지 않음(%s)" % f.get("view")),
+            (f.get("id") == {"bluesky": "bsky"}.get(self.tab, self.tab) + "-target", "대상 칸에 커서가 가지 않음(%s %s)" % (f.get("tag"), f.get("id"))),
+        ], "설정 보기로 돌아와 #%s 에 커서" % (f.get("id") or "?"))
+
+    def p6(self):
+        """아래 [시작] 은 진짜 단추를 대신 누른다 — 진짜 수집은 시키지 않도록 그 단추의 할 일을 잠깐 바꿔 둔다."""
+        self.need(self.phone_ok, "핸드폰(375px)")
+        err = self._phone_ready()
+        if err:
+            return False, err
+        arm = ("var b = document.getElementById(A.tab + '-start-btn'); if (!b) return false;"
+               "if (!window.__akashiGo) window.__akashiGo = { f: b.onclick, n: 0 };"
+               "b.onclick = function () { window.__akashiGo.n++; if (A.ok) setRunning(A.tab, true); }; return true;")
+        try:
+            if not self.js(arm, ok=False):
+                raise Skip("진짜 시작 단추가 없음")
+            err = self.click("#we-go")
+            if err:
+                return False, "[시작] " + err
+            a, na = self.phone(), self.js("return window.__akashiGo.n;")
+            self.js(arm, ok=True)
+            err = self.click("#we-go")
+            if err:
+                return False, "[시작](두 번째) " + err
+            b, nb = self.phone(), self.js("return window.__akashiGo.n;")
+        finally:
+            self.js(JS_GO_BACK)
+            self.js(JS_STOP)
+        # 쉬는 trad 의 [중단] 은 꺼지는 대신 숨는다 — 아래 [중지] 도 눌리지 않아야 한다
+        self.js("switchTab('trad'); return 1;")
+        self.settle()
+        t = self.js("var r = document.getElementById('trad-stop-btn'), w = document.getElementById('we-stop');"
+                    "return { idle: !!r && r.style.display === 'none', off: !!(w && (w.disabled || w.hidden)) };") or {}
+        self.js("switchTab(A.tab); return 1;")
+        self.settle()
+        return verdict([
+            (na == 1 and nb == 2, "아래 [시작] 이 진짜 단추를 한 번씩 누르지 않음(%s · %s)" % (na, nb)),
+            (a.get("fxview") == "set", "시작이 거절됐는데 실행 화면으로 넘어감 — 고칠 곳(설정)에 머물러야 함(%s)" % a.get("fxview")),
+            (b.get("fxview") == "run", "시작했는데 실행 화면으로 넘어가지 않음(%s)" % b.get("fxview")),
+            (not t.get("idle") or t.get("off"), "쉬는 trad 의 [중지] 가 켜져 보임"),
+        ], "거절되면 설정에 머묾 · 시작되면 실행 화면 · 쉬는 trad 의 [중지] 는 꺼짐")
+
+    # ── 16 시작 단추 ──────────────────────────────────────────────────────
     def s9(self):
         # 앞 시험이 도중에 멈춰 못 잰 자리는 '안 보임' 이 아니다 — 잰 곳에서 안 보이면 실패, 못 잰 곳만 있으면 건너뜀
         if not self.vis:
@@ -846,7 +1270,7 @@ class AdaptCheck:
         return True, "%s — 맨 위·맨 아래 스크롤 모두 보이고 가려지지 않음" % " · ".join(VIS_KEYS)
 
     SCENARIOS = (
-        (1, "좁음 420px — 시작하면 실행 화면으로", "s1"),
+        (1, "좁음 640px — 시작하면 실행 화면으로", "s1"),
         (2, "좁음 — [설정] 을 눌러도 진행 점은 그대로", "s2"),
         (3, "좁음 — 설정을 보는 중에 끝나면 초록 점", "s3"),
         (4, "좁음 — [실행] 을 누르면 초록 점이 꺼짐", "s4"),
@@ -854,7 +1278,14 @@ class AdaptCheck:
         (6, "보통 — 손잡이를 100px 위로 끌면 커지고 비율을 저장", "s6"),
         (7, "보통 — 창 높이 760→560→900 에도 같은 비율", "s7"),
         (8, "넓음 1700px — 3열, 단추는 실행 기둥 안", "s8"),
-        (9, "모든 단계 — 「시작」 단추가 보임", "s9"),
+        (9, "핸드폰 375px — 위 막대와 아래 엄지 단추", "p1"),
+        (10, "핸드폰 — 시작하면 실행 화면으로, 아래 단추가 따라감", "p2"),
+        (11, "핸드폰 — [실행 보기] 의 진행 점 · 완료 점", "p3"),
+        (12, "핸드폰 — ☰ 채널 시트 열기 · 닫기 · 고르기", "p4"),
+        (13, "핸드폰 — + 는 대상 칸으로", "p5"),
+        (14, "핸드폰 — 거절된 시작은 설정에 머묾 · 숨은 중지는 꺼짐", "p6"),
+        (15, "핸드폰 — 떠 있는 창이 화면 안에 들고 단추가 눌림", "p7"),
+        (16, "모든 단계 — 「시작」 단추가 보임", "s9"),
     )
 
     def run_one(self, no: int, title: str, fn) -> None:
@@ -919,9 +1350,12 @@ class AdaptCheck:
                 self.restore_notes.append("%s 못 함 — %s" % (label, scrub(e)[:200]))
 
         step("수집 표시 끄기", lambda: self.js(JS_STOP))
+        step("알림 띠", lambda: self.js(JS_NOTICE_OFF))
+        step("시작 단추", lambda: self.js(JS_GO_BACK))
         step("패널 높이·접힘", self._restore_dock)
         step("저장 값", lambda: self.js(JS_PUT_LS, r=o.get("lsRatio"), m=o.get("lsMin")))
         step("시험 줄·표시·보기", lambda: self.js(JS_CLEAN, view=o.get("view") or "set", done=bool(o.get("done"))))
+        step("사이드바", lambda: self.js("document.querySelector('.app').classList.toggle('nav-collapsed', A.on); return 1;", on=bool(o.get("nav"))))
         step("창 크기", lambda: self.cmd("Emulation.clearDeviceMetricsOverride"))
         time.sleep(max(0.4, self.a.settle))
         step("탭·스크롤", lambda: self.js(
@@ -1022,7 +1456,8 @@ class AdaptCheck:
         try:
             self.hide_dialogs()
             self.say("")
-            self.js("switchTab(A.tab); return 1;")
+            # 폭의 경계는 사이드바가 펴진 창을 기준으로 정했다 — 접혀 있으면 640px 이 '보통' 이 된다. 재는 동안만 편다(저장하지 않음)
+            self.js("document.querySelector('.app').classList.remove('nav-collapsed'); switchTab(A.tab); return 1;")
             for no, title, fn in self.SCENARIOS:
                 self.run_one(no, title, getattr(self, fn))
         except Abort as e:
@@ -1119,7 +1554,7 @@ class AdaptCheck:
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="자동 배치 점검 — 기능 화면의 좁음/보통/넓음 움직임(fxAdapt)을 격리 사본에서 아홉 가지로 대 본다.",
+        description="자동 배치 점검 — 기능 화면의 좁음/보통/넓음 움직임(fxAdapt)을 격리 사본에서 열여섯 가지로 대 본다.",
         epilog="먼저 python3 akashi/iso.py start 로 격리 사본을 띄우십시오. 사용자의 앱에는 붙지 않습니다.\n"
                "끝나면 바꾼 것(수집 표시·패널 비율/접힘 저장 값·보기·시험 로그 줄·탭·창 크기)을 되돌립니다.\n"
                "종료 코드: 0 모두 통과 · 1 문제 있음 · 2 돌릴 수 없음",

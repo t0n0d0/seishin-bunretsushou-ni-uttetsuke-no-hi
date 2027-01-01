@@ -31,3 +31,16 @@ mac/chernobyl/sync_resources.sh:비밀 같은 긴 글
 mac/chernobyl/src/core/HanishikiBackend.cpp:이 맥의 이름
 # r59: 합치기 뿌리 찾기 시험의 가짜 사용자 폴더 경로 — 맥 사용자 이름이 플랫폼 이름과 같을 때를 보는 지어낸 값(2026-12-17)
 mac/chernobyl/akashi/tests/unit/ut_common.cpp:개인 경로
+# 시험이 만드는 가짜 토큰(akashi-test-token …) — 어느 계정의 것도 아니다(2026-12-31)
+mac/chernobyl/akashi/tests/holds.py:쿠키·토큰 값
+mac/chernobyl/akashi/tests/run_flags.py:쿠키·토큰 값
+mac/chernobyl/akashi/tests/twitter_check.py:쿠키·토큰 값
+mac/chernobyl/akashi/tests/two_windows.py:쿠키·토큰 값
+# 지어낸 사용자 폴더 경로 · base64 글자표 · 고침 꾸러미의 '공개' 열쇠 확인 함수의 이름(2026-12-31)
+mac/chernobyl/akashi/tests/unit_intel_src.py:개인 경로
+mac/chernobyl/akashi/tests/unit_settings_sync.py:비밀 같은 긴 글
+mac/chernobyl/src/core/HotfixSig.cpp:비밀 같은 긴 글
+# 우분투판 — 받을 부품의 주소(Qt 의 긴 파일 이름), GitHub 러너와 시험 세션의 홈 폴더(2026-12-31)
+linux/parts.txt:비밀 같은 긴 글
+linux/build-deb.sh:개인 경로
+linux/ci-session.sh:개인 경로

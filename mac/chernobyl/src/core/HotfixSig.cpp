@@ -3,6 +3,12 @@
 #ifdef Q_OS_MACOS
 #include <Security/Security.h>
 #endif
+#ifdef Q_OS_LINUX
+#include <openssl/core_names.h>
+#include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/params.h>
+#endif
 
 namespace HotfixSig {
 
@@ -39,6 +45,35 @@ bool verify(const QByteArray &message, const QByteArray &derSignature)
     }
     if (err) CFRelease(err);
     CFRelease(keyData); CFRelease(nbits); CFRelease(attrs);
+    return ok;
+#elif defined(Q_OS_LINUX)
+    // 우분투 — OpenSSL 3(libcrypto). 맥 갈래가 받는 것과 똑같은 것만 받는다: P-256 공개 열쇠(X9.63 65바이트) · SHA-256 ·
+    //   DER 로 적은 ECDSA 서명. 꼬리가 붙었거나 r||s 를 그대로 이은 것은 OpenSSL 이 거절한다(다시 DER 로 적어 글자 그대로 견준다).
+    //   맞다(1)만 참이다 — 틀림(0)과 오류(음수)를 가르지 않고 모두 거짓이다.
+    if (message.isEmpty() || derSignature.isEmpty() || derSignature.size() > 256) return false;
+    QByteArray pub = QByteArray::fromHex(kPublicKeyHex);
+    if (pub.size() != 65) return false;
+
+    char group[] = "prime256v1";
+    const OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, group, 0),
+        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, pub.data(), size_t(pub.size())),
+        OSSL_PARAM_construct_end()};
+    bool ok = false;
+    EVP_PKEY *key = nullptr;
+    EVP_PKEY_CTX *kc = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+    if (kc && EVP_PKEY_fromdata_init(kc) == 1
+        && EVP_PKEY_fromdata(kc, &key, EVP_PKEY_PUBLIC_KEY, const_cast<OSSL_PARAM *>(params)) == 1 && key) {
+        if (EVP_MD_CTX *md = EVP_MD_CTX_new()) {
+            ok = EVP_DigestVerifyInit(md, nullptr, EVP_sha256(), nullptr, key) == 1
+                 && EVP_DigestVerify(md, reinterpret_cast<const unsigned char *>(derSignature.constData()), size_t(derSignature.size()),
+                                     reinterpret_cast<const unsigned char *>(message.constData()), size_t(message.size())) == 1;
+            EVP_MD_CTX_free(md);
+        }
+    }
+    EVP_PKEY_free(key);
+    EVP_PKEY_CTX_free(kc);
+    ERR_clear_error();      // 남은 오류가 이 스레드의 다음 TLS 연결의 까닭으로 읽히지 않게
     return ok;
 #else
     Q_UNUSED(message); Q_UNUSED(derSignature);

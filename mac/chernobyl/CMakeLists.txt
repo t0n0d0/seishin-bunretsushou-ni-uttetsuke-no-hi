@@ -85,6 +85,7 @@ set(CORE_SOURCES
     src/core/Config.cpp
     src/core/HotfixSig.cpp
     src/core/TerminalWindow.cpp
+    src/core/RealChromeRun.cpp
 )
 
 set(CORE_HEADERS
@@ -96,7 +97,15 @@ set(CORE_HEADERS
     src/core/Config.h
     src/core/HotfixSig.h
     src/core/TerminalWindow.h
+    src/core/RunTally.h
 )
+
+# 우분투판 — 리눅스에만 있는 부품(알림 · 휴지통 · 파일 관리자 · 잠자기 막기 · 창). 맥 · 윈도우 빌드에는 넣지 않는다.
+if(UNIX AND NOT APPLE)
+    file(GLOB LINUX_FILES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core/Linux*.cpp" "${CMAKE_CURRENT_SOURCE_DIR}/src/core/Linux*.h")
+    list(APPEND CORE_SOURCES ${LINUX_FILES})
+endif()
 
 set(UTILS_SOURCES
     src/utils/HttpClient.cpp
@@ -210,6 +219,31 @@ if(APPLE)
     target_link_libraries(Hanishiki PRIVATE "-framework Security" "-framework CoreFoundation")
 elseif(WIN32)
     target_link_libraries(Hanishiki PRIVATE dwmapi)
+elseif(UNIX)
+    # ── 우분투판 ────────────────────────────────────────────────────────────
+    #   이름 셋(실행 파일 · 데이터 폴더 · 보이는 이름)은 아래 맥 구역의 기본값과 같아야 한다 — 다르면 설정 · 수집물 폴더가 갈라진다.
+    #   자원 · Qt · 도구를 /opt/hanishiki 모양으로 모으는 일은 linux/build-deb.sh 가 한다(여기서는 실행 파일만 만든다).
+    find_package(Qt6 6.7 REQUIRED COMPONENTS DBus)     # 알림 · 파일 관리자 · 잠자기 막기 — src/core/LinuxDesktop.cpp
+    find_package(OpenSSL REQUIRED)                     # 고침 꾸러미 서명 검증 — src/core/HotfixSig.cpp
+    # GuiPrivate — LinuxWindow.cpp 가 Wayland 창의 속(qplatformwindow_p.h)을 본다. 공식 빌드에는 늘 있고, 위의 대신 쓰는 껍데기로는 지을 수 없다.
+    find_package(Qt6 6.7 REQUIRED COMPONENTS GuiPrivate)
+    target_link_libraries(Hanishiki PRIVATE Qt6::DBus Qt6::GuiPrivate OpenSSL::Crypto)
+    if(NOT APP_NAME)
+        set(APP_NAME "Hanishiki")
+    endif()
+    if(NOT APP_DISPLAY_NAME)
+        set(APP_DISPLAY_NAME "ハンイシキ")
+    endif()
+    target_compile_definitions(Hanishiki PRIVATE
+        APP_NAME_ASCII="${APP_NAME}"
+        APP_NAME_DISPLAY="${APP_DISPLAY_NAME}")
+    # ★ rpath 는 설치 모양(/opt/hanishiki/bin → ../qt/lib) 하나만 박는다. 빌드 기계의 Qt 자리가 실행 파일에 남지 않고,
+    #   시스템 Qt(우분투 24.04 는 6.4)를 잘못 집지도 않는다. 그래서 빌드 폴더에서 바로 띄우지는 못한다(linux/build-deb.sh stage).
+    set_target_properties(Hanishiki PROPERTIES
+        OUTPUT_NAME "${APP_NAME}"
+        BUILD_WITH_INSTALL_RPATH TRUE
+        INSTALL_RPATH "$ORIGIN/../qt/lib"
+        INSTALL_RPATH_USE_LINK_PATH FALSE)
 endif()
 
 # ═══════════════════════════════════════════

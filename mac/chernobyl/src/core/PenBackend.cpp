@@ -38,6 +38,9 @@
 #include <QSet>
 #include <QDateTime>
 #include <QSysInfo>
+#ifdef Q_OS_LINUX
+#include "core/LinuxDesktop.h"
+#endif
 
 // ═════════════════════════════════════════════════════════════════════════
 // 작은 헬퍼: filename 안전화 (크로스플랫폼 금칙어 제거)
@@ -218,9 +221,19 @@ void PenBackend::loadFormData()
 // ═════════════════════════════════════════════════════════════════════════
 // 파일 시스템 / 클립보드
 // ═════════════════════════════════════════════════════════════════════════
+// 받는 폴더 — 한국어 우분투의 것은 '~/다운로드' 라 이름을 박지 않고 물어본다
+static QString penDownloads()
+{
+#ifdef Q_OS_LINUX
+    return QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+#else
+    return QDir::homePath() + "/Downloads";
+#endif
+}
+
 void PenBackend::browseSavePath()
 {
-    QString defaultPath = QDir::homePath() + "/Downloads/Crawl";
+    QString defaultPath = penDownloads() + "/Crawl";
     QString path = QFileDialog::getExistingDirectory(m_window, "저장 폴더 선택", defaultPath);
     if (!path.isEmpty()) {
         runJs(QString("if(window.onSavePathPicked) onSavePathPicked('%1');").arg(path.replace("'", "\\'")));
@@ -240,7 +253,7 @@ void PenBackend::openFolder(const QString &path)
 #elif defined(Q_OS_WIN)
     QProcess::startDetached("explorer", {QDir::toNativeSeparators(p)});
 #else
-    QProcess::startDetached("xdg-open", {p});
+    if (!LinuxDesktop::openPath(p)) log(QString("폴더를 열지 못했습니다: %1").arg(p), "warning");
 #endif
 }
 
@@ -280,7 +293,7 @@ static QString readSingleFileLib()
     if (!cache.isEmpty()) return cache;
     QStringList candidates;
     QString resBase = QCoreApplication::applicationDirPath();
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     candidates << resBase + "/../Resources/tools/singlefile_extension/lib/single-file.js";
 #endif
     candidates << resBase + "/tools/singlefile_extension/lib/single-file.js";
@@ -304,14 +317,14 @@ void PenBackend::crawlStart(const QString &startUrl, const QString &savePath, bo
     QMutexLocker lock(&m_crawlMutex);
 
     QString sp = savePath;
-    if (sp.isEmpty()) sp = QDir::homePath() + "/Downloads/Pen";
+    if (sp.isEmpty()) sp = penDownloads() + "/Pen";
     sp.replace("~", QDir::homePath());
 
     // ★ 저장 경로 부모 디렉토리 존재 확인 — 외장 디스크 (예: /Volumes/xxx) 빠진 경우 fallback
     //   부모 디렉토리 없으면 ~/Downloads/Pen 으로 자동 변경. 사용자 데이터 손실 방지.
     QString parent = QFileInfo(sp).absolutePath();
     if (!QDir(parent).exists()) {
-        QString fallback = QDir::homePath() + "/Downloads/Pen";
+        QString fallback = penDownloads() + "/Pen";
         log(QString("⚠ 저장 경로 부모 디렉토리 없음 (%1) — %2 로 자동 전환").arg(parent, fallback), "warning");
         sp = fallback;
     }
@@ -329,7 +342,7 @@ void PenBackend::crawlStart(const QString &startUrl, const QString &savePath, bo
     QString ts = Common::jstNow().toString("yyyyMMdd_HHmmss");
     sp += "/" + siteName + "_" + ts;
     if (!QDir().mkpath(sp + "/captures")) {
-        sp = QDir::homePath() + "/Downloads/Pen/" + siteName + "_" + ts;
+        sp = penDownloads() + "/Pen/" + siteName + "_" + ts;
         QDir().mkpath(sp + "/captures");
         log(QString("⚠ 저장 경로 생성 실패 → %1 사용").arg(sp), "warning");
     }
@@ -381,6 +394,10 @@ void PenBackend::crawlStart(const QString &startUrl, const QString &savePath, bo
         log(QString("사용자 Chrome 로그인 가져옴: %1개 파일 복사").arg(copied), "success");
         log("프로필: 펜 전용 (사용자 Cookies/Login Data 임포트됨)", "info");
         useUserProfile = false;  // 펜 프로필로 시작 — 복사된 쿠키 자동 사용
+#elif defined(Q_OS_LINUX)
+        // 우분투 — 내 Chrome 의 쿠키는 로그인 키링의 열쇠로 잠겨 있어 파일만 옮겨서는 읽히지 않는다
+        log("이 판에서는 내 Chrome 의 로그인을 가져올 수 없습니다 — 펜 전용 프로필로 엽니다. 뜬 창에서 한 번 로그인하면 유지됩니다", "warning");
+        useUserProfile = false;
 #else
         log("프로필: 펜 전용 영구 프로필", "info");
         useUserProfile = false;
@@ -1327,12 +1344,16 @@ void PenBackend::crawlDownloadMedia()
                 fname.remove(QRegularExpression("[/\\\\:*?\"<>|]"));
                 if (fname.length() > 100) fname = fname.left(100);
                 fname = FileHelper::portableName(fname);   // FileHelper.h 설명
-                QString outPath = mediaDir + "/" + fname;
+                QString outPath = mediaDir + "/" + FileHelper::fitFileName(mediaDir, fname);
                 if (QFile::exists(outPath)) { ok++; continue; }
                 // curl로 다운로드 (Qt 의존성 최소화)
                 QProcess curl;
                 curl.start("curl", {"-sSL", "-A",
+#ifdef Q_OS_LINUX
+                    Common::browserUserAgent(),
+#else
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15",
+#endif
                     "-o", outPath, u, "--max-time", "30"});
                 if (curl.waitForFinished(35000) && curl.exitCode() == 0 && QFileInfo(outPath).size() > 100) {
                     ok++;
@@ -1424,6 +1445,10 @@ void PenBackend::enqueueWebDavUpload(const QString &localPath)
 // ═════════════════════════════════════════════════════════════════════════
 void PenBackend::mountWebDavInFinder()
 {
+#ifdef Q_OS_LINUX
+    log("이 판에서는 앱이 NAS 를 붙이지 않습니다 — 파일 앱 → '다른 위치' → '서버에 연결' 에 주소를 넣으십시오"
+        "(https 는 davs://, http 는 dav:// 로 시작하게)", "info", "penmirror");
+#else
     if (!m_config) { log("Config 미초기화", "error", "penmirror"); return; }
     QString url  = m_config->webdavUrl();
     QString user = m_config->webdavUser();
@@ -1491,6 +1516,7 @@ void PenBackend::mountWebDavInFinder()
     });
     connect(t, &QThread::finished, t, &QThread::deleteLater);
     t->start();
+#endif
 }
 
 void PenBackend::openSecurityPrefs()
@@ -1498,8 +1524,23 @@ void PenBackend::openSecurityPrefs()
 #ifdef Q_OS_MACOS
     QProcess::startDetached("open", {"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"});
 #endif
+#ifdef Q_OS_LINUX
+    log("이 시스템에는 앱마다 폴더 접근을 허락하는 설정이 없습니다 — 할 일이 없습니다", "info", "penmirror");
+#else
     log("시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더 → Pen 권한 ✅", "info", "penmirror");
+#endif
 }
+
+#ifdef Q_OS_LINUX
+// 붙어 있는 디스크 · 서버 가운데 쓸 수 있는 것(우분투 — /media/<사용자> · /run/media · /mnt · 파일 앱이 붙인 서버)
+static QList<LinuxDesktop::Mount> penWritableMounts()
+{
+    QList<LinuxDesktop::Mount> out;
+    for (const LinuxDesktop::Mount &m : LinuxDesktop::mounts())
+        if (QFileInfo(m.path).isDir() && QFileInfo(m.path).isWritable()) out << m;
+    return out;
+}
+#endif
 
 // 마운트된 볼륨 목록 (NAS/외장)
 void PenBackend::listMountedVolumes()
@@ -1524,6 +1565,9 @@ void PenBackend::listMountedVolumes()
         o["isNetwork"] = networkMounts.contains(name);
         vols.append(o);
     }
+#elif defined(Q_OS_LINUX)
+    for (const LinuxDesktop::Mount &m : penWritableMounts())
+        vols.append(QJsonObject{{"path", m.path}, {"name", m.name}, {"isNetwork", m.network}});
 #endif
     QString json = QString::fromUtf8(QJsonDocument(vols).toJson(QJsonDocument::Compact));
     runJs(QString("if(window.onMountedVolumes) onMountedVolumes(%1);").arg(json));
@@ -1546,6 +1590,15 @@ void PenBackend::pickMountedVolume(const QString &targetInputId)
         if (QFileInfo("/Volumes/" + name + "/System/Library").exists()) continue;
         paths << path;
         items << QString("%1 %2  (%3)").arg(networkMounts.contains(name) ? "🌐" : "💾", name, path);
+    }
+#elif defined(Q_OS_LINUX)
+    for (const LinuxDesktop::Mount &m : penWritableMounts()) {
+        paths << m.path;
+        items << QString("%1 %2  (%3)").arg(m.network ? "🌐" : "💾", m.name, m.path);
+    }
+    if (items.isEmpty()) {
+        log("붙어 있는 외장 디스크나 서버가 없습니다 — 디스크를 꽂거나 파일 앱 → '다른 위치' 에서 서버에 연결하십시오", "warning", "penmirror");
+        return;
     }
 #endif
     if (items.isEmpty()) {
@@ -1680,8 +1733,9 @@ void PenBackend::crawlSiteMirror(const QString &startUrl, int maxPages, bool sam
             base = seg(base);
             QStringList segs = dir.split('/', Qt::SkipEmptyParts);
             QString safeDir;
-            for (const QString &s : segs) safeDir += "/" + seg(s);
-            return savePath + "/mirror/" + host + safeDir + "/" + base;
+            // 우분투는 이름 한 칸이 255바이트까지다(FileHelper.h fitFileName — 맥 · 윈도우에서는 받은 이름 그대로)
+            for (const QString &s : segs) safeDir += "/" + FileHelper::fitFileName(QString(), seg(s));
+            return savePath + "/mirror/" + host + safeDir + "/" + FileHelper::fitFileName(QString(), base);
         };
 
         // ★ 크롤 제외 URL — 로그인/글쓰기/삭제/추천 등 백엔드 액션, 검색결과(무한 변형),
@@ -2155,6 +2209,11 @@ void PenBackend::crawlDeepMirror(const QString &startUrl, int maxPages, bool sam
             else if (!QFileInfo(path).fileName().contains('.')) path += ".html";
             // 안전화
             path.replace(QRegularExpression("[?#:*<>|\"\\\\]"), "_");
+#ifdef Q_OS_LINUX
+            QStringList cut = path.split('/');
+            for (QString &one : cut) one = FileHelper::fitFileName(QString(), one);
+            path = cut.join('/');
+#endif
             return mirrorRoot + "/" + host + path;
         };
 
@@ -2296,7 +2355,11 @@ void PenBackend::crawlDeepMirror(const QString &startUrl, int maxPages, bool sam
                     QProcess curl;
                     curl.start("curl", {
                         "-sSL", "-k",
+#ifdef Q_OS_LINUX
+                        "-A", Common::browserUserAgent(),
+#else
                         "-A", "Mozilla/5.0 (Macintosh; Intel Mac OS X) AppleWebKit/605.1.15",
+#endif
                         "-o", resLocal, "--max-time", "30", resUrl
                     });
                     if (curl.waitForFinished(35000) && curl.exitCode() == 0
@@ -2490,6 +2553,15 @@ void PenBackend::openTerminalLog()
         script.close();
     }
     QProcess::startDetached("cmd.exe", {"/c", "start", "팬을 잘 쓰고 싶다", QDir::toNativeSeparators(scriptPath)});
+#elif defined(Q_OS_LINUX)
+    // 우분투 — 스크립트 파일을 만들지 않는다. 정해 둔 글만 sh 에 주고 기록의 자리는 인자로 넘긴다
+    const QString follow = QStringLiteral(
+        "tail -n +1 -f -- \"$1\" & T=$!; while ! grep -qF '[DONE]' -- \"$1\" 2>/dev/null; do sleep 1; done; "
+        "sleep 1; kill \"$T\"; echo; echo '터미널을 닫아도 됩니다.'; read -r _");
+    const QStringList run = {"/bin/sh", "-c", follow, "sh", m_terminalLogPath};
+    if (!QProcess::startDetached("gnome-terminal", QStringList{"--"} + run)
+        && !QProcess::startDetached("x-terminal-emulator", QStringList{"-e"} + run))
+        log(QString("기록을 보여 줄 터미널을 찾지 못했습니다 — 기록은 %1 에 남습니다").arg(m_terminalLogPath), "warning");
 #else
     QString scriptPath = scriptDir + "/pen_tail.command";
     QFile script(scriptPath);

@@ -25,7 +25,8 @@ echo $$ > "$LOCK/pid"
 trap 'rm -rf "$LOCK"' EXIT INT TERM
 
 echo "=== Building ==="
-cmake --build build --target Hanishiki
+# CMake 안의 서명은 건너뛴다(맨 끝에서 한 번만 — codesign_app.sh 의 HANISHIKI_BUILD_SIGNS_LATER 설명)
+HANISHIKI_BUILD_SIGNS_LATER=1 cmake --build build --target Hanishiki
 
 # 빌드 산출 .app 자동 탐색(이름은 -DAPP_NAME 옵션에 따라 달라짐 — 하드코딩 금지). 인자/ENV 로 지정 가능.
 APPDIR="${1:-${APPDIR:-$(ls -d build/*.app 2>/dev/null | head -1)}}"

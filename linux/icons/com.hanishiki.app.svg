@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 원본: mac/chernobyl/resources/app_icon_source.svg — 맥은 네모 원본을 시스템이 둥글게 자르지만 GNOME 은 그대로 그린다.
+       그래서 여기서 자른다. 여백과 모서리는 MacTahoe 아이콘과 같은 비율(64 칸에 몸통 56, 모서리 13)이라 Dock 에서 옆 아이콘과 크기가 맞는다. -->
+  <rect x="64" y="64" width="896" height="896" rx="208" fill="#D8695E"/>
+  <g transform="translate(512 512) scale(2.8367) translate(-200 -200)">
+    <circle cx="200" cy="200" r="138" fill="#EFE6D2"/>
+    <circle cx="200" cy="200" r="122" fill="none" stroke="#1A1714" stroke-width="12"/>
+    <g fill="#1A1714">
+      <polygon points="200,106 246,152 200,198 154,152"/>
+      <polygon points="248,154 294,200 248,246 202,200"/>
+      <polygon points="200,202 246,248 200,294 154,248"/>
+      <polygon points="152,154 198,200 152,246 106,200"/>
+    </g>
+  </g>
+</svg>

@@ -12,11 +12,11 @@ X 가 2026-11 에 로그아웃·정지·x-web 화면을 내보내며 서명·해
   C  쿠키 /home 이 로그아웃(entry-client-logged-out) → session_state=='logged_out'
   D  x-web HTML 로 get_frames — 하위 클래스는 loading-x-anim-3, stock 라이브러리는 엉뚱한 프레임(틀림). 옛 화면은 둘이 같다.
      프레임 4개가 다 없으면 하위 클래스는 멈춘다(틀린 서명 대신).
-  E  404 + 서명 미준비 → _cause no_tid(수리 길 아님). 로그아웃이면 session_logged_out 로 가린다.
+  E  404 + 서명 미준비 → _cause no_tid(수리 길 아님). 로그아웃이면 session_logged_out 로 가린다. 닫힌 커뮤니티의 404 → op_gone
   F  Endpoint 바닥값 id 가 legacy_main_ops.js 파싱값과 일치(r57 P5) · _scan_js_for_hashes 가 10개를 긁는다
   G  Endpoint.BASE 를 바꾸면 apply_hashes_to_endpoint 가 그 호스트로(r57 P6)
   H  fetch_current_hashes: x-web 이면 (None,'xweb_client') · Relay 서술자(id/name) 는 담지 않음 ·
-     /i/jf/ 먼저 · 지연 chunk 지도 풀기 · 모든 요청 쿠키 없음(r57 P4)
+     /i/jf/ 먼저 · 지연 chunk 지도 풀기 · main.js 에 없는 네 작업도 찾기 · 모든 요청 쿠키 없음(r57 P4 · r59)
 
 고정 파일은 akashi/tests/fixtures/xweb/ 의 공개(로그아웃) 화면뿐이다 — 로그인 화면·계정 상태가 담긴 파일은 쓰지 않는다.
 """
@@ -243,6 +243,13 @@ async def run(check):
     check("E4 로그아웃이면 session_logged_out 로 가린다",
           daemon._session_logged_out(_FakeClient(_FakeCT(False, logged_out=True))) is True
           and daemon._session_logged_out(_FakeClient(_FakeCT(False))) is False)
+    # 커뮤니티는 X 가 닫았다(2026-05) — 404 는 번호가 바뀐 것이 아니라 없어진 것이다. 해시 수리 길로 가지 않게 까닭을 붙인다
+    r = await daemon.handle_command(_FakeClient(_FakeCT(True)), {"action": "community_tweets", "community_id": "1"},
+                                    x_session.Endpoint, x_session.FEATURES, x_session.USER_FEATURES, x_session.flatten_params)
+    check("E5 커뮤니티 404 → _cause op_gone", r.get("status") == 404 and r.get("_cause") == "op_gone", str(r.get("_cause")))
+    r = await daemon.handle_command(_FakeClient(_FakeCT(True)), {"action": "list_tweets", "list_id": "1"},
+                                    x_session.Endpoint, x_session.FEATURES, x_session.USER_FEATURES, x_session.flatten_params)
+    check("E6 (대조) 리스트 404 는 여느 404 — 해시 수리 길로 간다", r.get("status") == 404 and not r.get("_cause"), str(r.get("_cause")))
 
     # ── F: Endpoint 바닥값 = legacy_main_ops.js 파싱값 · _scan 가 10개 ──
     parsed = {name: qid for qid, name in
@@ -260,6 +267,17 @@ async def run(check):
     mismatches = [n for n, q in parsed.items()
                   if f"/{q}/{n}" not in getattr(EP, attr_of[n], "")]
     check("F2 Endpoint 바닥값 id 가 파싱한 10개와 모두 일치(r57 P5)", not mismatches, str(mismatches))
+    # 지연 chunk 에 있는 네 작업 · 목록 작업들이 적은 플래그(2026-12-31 번들)
+    op_re = r'queryId:"([A-Za-z0-9_-]+)",operationName:"([A-Za-z0-9]+)",operationType:"query",metadata:\{featureSwitches:\[([^\]]*)\]'
+    lazy_ops = {n: q for q, n, _ in re.findall(op_re, rd("lazy_ops.js"))}
+    lazy_attr = {"Bookmarks": "BOOKMARKS", "Favoriters": "FAVORITERS", "Retweeters": "RETWEETERS",
+                 "ListLatestTweetsTimeline": "LIST_LATEST_TWEETS_TIMELINE"}
+    check("F4 북마크 · 좋아요/리트윗한 유저 · 리스트의 바닥값도 맞다",
+          set(lazy_ops) == set(lazy_attr) == set(daemon._LAZY_ROUTES)
+          and all(f"/{q}/{n}" in getattr(EP, lazy_attr[n]) for n, q in lazy_ops.items()), str(lazy_ops))
+    lacking = {f for js in ("legacy_main_ops.js", "lazy_ops.js") for _, n, fs in re.findall(op_re, rd(js)) if n != "UserByScreenName"
+               for f in re.findall(r'"([^"]+)"', fs)} - set(x_session.FEATURES)
+    check("F5 FEATURES ⊇ 목록 작업들의 featureSwitches", not lacking, str(sorted(lacking)))
     # USER_FEATURES 는 UserByScreenName featureSwitches(2026-11-27 번들)의 상위집합
     ubsn_switches = {
         "creator_subscriptions_tweet_preview_api_enabled", "hidden_profile_subscriptions_enabled",
@@ -323,12 +341,42 @@ async def run(check):
                         ("client-web/main", "legacy_main_ops.js")], rec, cookies={"auth_token": "A", "ct0": "C"})
     hashes, err = await daemon.fetch_current_hashes(fake, "UA-test", auth_token="A", ct0="C")
     check("H6 /i/jf/ + main.js → 10개 이상 · SearchTimeline 맞음 · Relay id 없음",
-          err is None and hashes and hashes.get("SearchTimeline") == "vLHjqbDv7TPFMBkIIO1nOA"
+          err is None and hashes and hashes.get("SearchTimeline") == parsed["SearchTimeline"]
           and "Vs4wvILQLHuuofaxvQV6cA" not in hashes.values(), str(len(hashes or {})))
     check("H7 fetch 의 모든 요청에 Cookie 없음(/i/jf/·abs.twimg·지연 chunk 쿠키 안 샘)",
           rec and all(ck is None for (u, ck) in rec), f"{len(rec)} reqs, cookied={sum(1 for _,ck in rec if ck)}")
     first_url = rec[0][0] if rec else ""
     check("H8 첫 요청이 /i/jf/ (쿠키 /home 보다 먼저)", "i/jf" in first_url, first_url[:50])
+    await fake.aclose()
+
+    # H9~H11: main.js 에 없는 네 작업은 그것을 쓰는 화면의 chunk 에서 찾는다. 예전엔 지도 차례로 여덟 개만 받아 하나도 못 찾았다(2026-12-31).
+    #   지도는 11월 28일의 진짜 화면이고, 어느 chunk 에 무엇이 드는지는 12월 31일에 공개 번들 320개를 받아 확인한 그대로다
+    in_chunk = {"shared~bundle.BookmarkFolders~bundle.Bookmarks~bundle.History": ("Bookmarks",),
+                "shared~bundle.QuoteTweetActivity~bundle.TweetActivity": ("Favoriters", "Retweeters"),
+                "shared~JetfuelWrapper~bundle.AudioSpaceDetail": ("ListLatestTweetsTimeline",)}
+    lines = {n: ln for ln in rd("lazy_ops.js").splitlines() for n in lazy_ops if f'operationName:"{n}"' in ln}
+    rec = []
+
+    def lazy_handler(request):
+        u = str(request.url)
+        rec.append((u, request.headers.get("cookie")))
+        if "x.com/i/jf" in u:
+            return httpx.Response(200, text=rd("jf.html"))
+        if "client-web/main" in u:
+            return httpx.Response(200, text=rd("legacy_main_ops.js"))
+        for name, ops_in in in_chunk.items():
+            if "client-web/" + name in u:
+                return httpx.Response(200, text="\n".join(lines[o] for o in ops_in))
+        return httpx.Response(200 if "client-web/" in u else 404, text="")
+    fake = httpx.AsyncClient(transport=httpx.MockTransport(lazy_handler), follow_redirects=True)
+    fake.cookies.set("auth_token", "A", domain=".x.com")
+    hashes, err = await daemon.fetch_current_hashes(fake, "UA-test", auth_token="A", ct0="C")
+    check("H9 앱이 쓰는 열네 작업을 모두 찾는다(북마크 · 좋아요/리트윗한 유저 · 리스트까지)",
+          err is None and hashes and all(hashes.get(n) == q for n, q in {**parsed, **lazy_ops}.items()),
+          f"{len(hashes or {})}개, 빠짐 {[n for n in {**parsed, **lazy_ops} if n not in (hashes or {})]}")
+    lazies = [u for (u, _) in rec if "client-web/" in u and ("bundle." in u or "shared~" in u or "loader." in u)]
+    check("H10 지연 chunk 는 열여섯 개까지만 받는다", 1 <= len(lazies) <= 16, f"{len(lazies)}개")
+    check("H11 지연 chunk 요청에도 Cookie 없음", rec and all(ck is None for (_, ck) in rec))
     await fake.aclose()
 
     # ── I: x-web 서명 골든 — 실제 x-web 로그아웃 home + 서명 청크(Bo_7AybE.js)로 애니메이션 키 재현(r57 P12) ──

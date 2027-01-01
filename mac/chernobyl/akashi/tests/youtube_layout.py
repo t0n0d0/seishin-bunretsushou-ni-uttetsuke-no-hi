@@ -43,7 +43,7 @@ DONE = ('완료', 'Done', '중단됨', '중지됨', '오류', 'Error', 'Ready', 
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    ffmpeg = (app / 'Contents' / 'MacOS' / 'ffmpeg') if app else None
+    ffmpeg = (C.paths.programs(app) / 'ffmpeg') if app else None
     if not ffmpeg or not ffmpeg.exists():
         print('번들 ffmpeg 가 없습니다 — 빌드부터')
         return 2
@@ -97,7 +97,7 @@ def main() -> int:
             check("니코동에도 '저장 방식' 칸 — 기본은 채널별 폴더", bool(nopts) and nopts.get('value') == 'channel'
                   and nopts.get('options') == ['channel', 'flat'], nopts)
             nbase = C.ISO / 'tmp' / 'nico_flat'
-            nck = C.ISO / 'home' / 'Library' / 'Application Support' / 'Hanishiki' / 'niconico_cookies.txt'
+            nck = C.paths.data_dir(C.ISO / 'home') / 'niconico_cookies.txt'
             nck.write_text('# Netscape HTTP Cookie File\n', encoding='utf-8')   # 시험용 빈 쿠키 — 격리 사본의 자료 폴더에만
             p.eval("""(function(){var g=function(i){return document.getElementById(i)};
               g('niconico-url').value=%s; g('niconico-path').value=%s; g('niconico-type').value='video';

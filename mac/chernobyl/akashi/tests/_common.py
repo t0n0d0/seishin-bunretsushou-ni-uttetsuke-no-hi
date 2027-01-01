@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -41,7 +42,7 @@ AKASHI = TESTS.parent
 sys.path.insert(0, str(AKASHI))
 import iso  # noqa: E402
 from lib import paths  # noqa: E402
-from lib.cdp import DROPPED, CdpError, Dropped, Page, PageGone  # noqa: E402
+from lib.cdp import DROPPED, CdpError, Dropped, Page, PageGone, page_targets  # noqa: E402
 
 PORT = int(os.environ.get("AKASHI_PORT") or 9334)
 USER_CAPTURE_PORT = 9223            # 사용자 앱의 캡처 Chrome 기본 포트(Common::capturePortBase)
@@ -83,6 +84,8 @@ def test_app():
 
 def user_idle_seconds() -> int:
     """사람이 키보드 · 마우스를 마지막으로 쓴 뒤 지난 초(ioreg HIDIdleTime — 읽기만). 모르면 0."""
+    if paths.LINUX:
+        return 0
     out = subprocess.run(["/usr/sbin/ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True).stdout
     for line in out.splitlines():
         if "HIDIdleTime" in line:
@@ -95,6 +98,8 @@ def user_idle_seconds() -> int:
 
 def power_state() -> dict:
     """덮개가 닫혔나 · 맥이 화면을 그릴 수 있나(FullWake) — ioreg IOPMrootDomain 을 읽기만. 모르면 None."""
+    if paths.LINUX:
+        return {"lid_closed": None, "dark_wake": None, "caps": None, "battery": None}
     out = subprocess.run(["/usr/sbin/ioreg", "-r", "-n", "IOPMrootDomain", "-d", "1"], capture_output=True, text=True).stdout
     lid = caps = None
     for line in out.splitlines():
@@ -188,18 +193,21 @@ def watch_errors(page) -> None:
 
 
 @contextlib.contextmanager
-def page(retries: int = 3):
+def page(retries: int = 3, main: bool = False):
     """사본의 본 화면에 붙어 오류 받기를 켜고(watch_errors) 한 번 대 본 뒤 넘긴다. 끊기면 잠깐 뒤 다시 붙는다.
 
     ★ 왜 다시 붙나 — 사본이 막 뜬 뒤(자가진단 · 꾸러미 맞추기 직후) 붙는 순간 CDP 가 끊기거나(Connection reset)
       시간 초과로 끝나는 일이 가끔 있다. 시험은 아직 아무것도 하지 않은 때라 다시 붙어도 판정이 바뀌지 않는다.
     ★ 넘긴 뒤에 끊기면 — 넘기는 Page 는 reconnect=True 다. 같은 화면(target · 표식)에 다시 붙고, retry=True 로 부른
-      읽기 식만 되풀이한다(덮개 닫힌 맥의 DarkWake — 맨 위 ★ 왜 덮개를 보나). 화면을 바꾸는 식이 끊기면 Dropped 로 멈춘다."""
+      읽기 식만 되풀이한다(덮개 닫힌 맥의 DarkWake — 맨 위 ★ 왜 덮개를 보나). 화면을 바꾸는 식이 끊기면 Dropped 로 멈춘다.
+    ★ main=True — 기능 창이 열려 있을 수 있으면 본 창(주소에 'window=' 없는 것)을 고른다. 고르지 않으면 목록의 첫 화면이라 나중에 연
+      기능 창에 붙기도 한다 — 본 창에만 오는 답(진단 등)을 영영 기다렸다(run_flags)."""
     last = None
     for i in range(retries):
         pg = None
         try:
-            pg = Page.attach(PORT, reconnect=True)
+            own = next((n for n, t in enumerate(page_targets(PORT)) if "window=" not in t.get("url", "")), 0) if main else 0
+            pg = Page.attach(PORT, reconnect=True, index=own)
             watch_errors(pg)
             pg.eval("document.readyState")
             pg.mark()                                 # 다시 붙은 뒤 '같은 화면인가' 를 볼 표식
@@ -263,7 +271,29 @@ def iso_alive() -> bool:
         return False
 
 
-def wait_selfrepair(limit: float = 300.0) -> float:
+JSC = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+
+
+def js_shell() -> list:
+    """화면 조각(js)을 돌릴 명령의 앞머리 — 맥은 jsc, 우분투는 node(jsc 의 load · print · readFile 을 흉내 내는 껍데기). 없으면 []."""
+    if not paths.LINUX:
+        return [JSC] if os.path.exists(JSC) else []
+    node = shutil.which("node") or shutil.which("nodejs")
+    return [node, str(TESTS / "unit" / "node_jsc.js")] if node else []
+
+
+def source_url(p) -> str:
+    """받은 파일에 적힌 '어디서 받았나' — 맥은 Finder 의 출처(kMDItemWhereFroms), 우분투는 user.xdg.origin.url. 없으면 빈 글."""
+    if paths.LINUX:
+        try:
+            return os.getxattr(str(p), "user.xdg.origin.url").decode("utf-8", "replace")
+        except OSError:
+            return ""
+    r = subprocess.run(["/usr/bin/xattr", "-p", "com.apple.metadata:kMDItemWhereFroms", str(p)], capture_output=True)
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else ""
+
+
+def wait_selfrepair(limit: float = 40.0 if paths.LINUX else 300.0) -> float:
     log = ISO / "app.log"
     t0 = time.time()
     while time.time() - t0 < limit:

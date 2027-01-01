@@ -182,7 +182,7 @@ def _stage_dirs() -> list:
     out = [C.ISO / 'tmp' / 'work' / '.abiwa_cap']
     home = C.iso_state().get('home')
     if home:
-        out += list(Path(home).glob('Library/Application Support/*/temp/.abiwa_cap'))
+        out += list(C.paths.data_dir(home).parent.glob('*/temp/.abiwa_cap'))
     return [d for d in out if d.is_dir()]
 
 

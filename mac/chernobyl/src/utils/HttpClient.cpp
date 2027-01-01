@@ -287,7 +287,7 @@ bool HttpClient::downloadFile(const QString &url, const QString &filePath,
         }
     }
 
-    // macOS 다운로드 메타데이터 (setxattr syscall — 프로세스 스폰 없음)
+    // 다운로드 메타데이터 — 받은 곳 주소를 확장 속성에 (setxattr syscall — 프로세스 스폰 없음)
     if (success) {
         FileHelper::setDownloadMeta(filePath, url);
     }
@@ -577,6 +577,9 @@ void HttpClient::applyHeaders(QNetworkRequest &request, const QMap<QString, QStr
             const QMap<QString, QString> hints = Common::browserClientHints();
             for (const char *k : {"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}) {
                 const QString key = QString::fromLatin1(k);
+#ifdef Q_OS_LINUX
+                if (!hints.contains(key)) continue;   // 우분투에서는 힌트를 만들지 않는다(Common::browserClientHints) — 빈 값을 보내지 않게
+#endif
                 if (!headers.contains(key)) request.setRawHeader(k, hints.value(key).toUtf8());
             }
         }

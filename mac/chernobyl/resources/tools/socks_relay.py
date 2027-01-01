@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """로컬 SOCKS5 중계기 — 인증이 붙은 상위 프록시를 '인증 없는 로컬 주소' 로 바꿔 준다.
 
 ★ 왜 이게 필요한가.

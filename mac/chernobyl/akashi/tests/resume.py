@@ -62,7 +62,7 @@ def make_handler(www: Path):
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    ffmpeg = (app / 'Contents' / 'MacOS' / 'ffmpeg') if app else None
+    ffmpeg = (C.paths.programs(app) / 'ffmpeg') if app else None
     if not ffmpeg or not ffmpeg.exists():
         print('번들 ffmpeg 가 없습니다 — 빌드부터')
         return 2

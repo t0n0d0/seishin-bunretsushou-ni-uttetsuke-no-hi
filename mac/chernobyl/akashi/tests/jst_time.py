@@ -37,7 +37,7 @@ OLD_YT_MIDNIGHT = 1767225600     # 2026-01-01 00:00 UTC — 예전 판이 이 �
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    ffmpeg = (app / "Contents" / "MacOS" / "ffmpeg") if app else None
+    ffmpeg = (C.paths.programs(app) / 'ffmpeg') if app else None
     if not ffmpeg or not ffmpeg.exists():
         print("번들 ffmpeg 가 없습니다 — 빌드부터")
         return 2
@@ -64,7 +64,7 @@ def main() -> int:
         if not C.iso_start("--env", "TZ=America/New_York"):
             return 2
         home = C.ISO / "home"
-        ov = home / "Library" / "Application Support" / "Hanishiki" / "script_overrides"
+        ov = C.paths.data_dir(home) / "script_overrides"
         ov.mkdir(parents=True, exist_ok=True)
         shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")
         w = World(home)

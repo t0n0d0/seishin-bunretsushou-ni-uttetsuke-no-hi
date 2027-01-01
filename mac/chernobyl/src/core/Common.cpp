@@ -61,6 +61,11 @@
 #include <unistd.h>
 #include <time.h>
 #endif
+#ifdef Q_OS_LINUX
+#include <dirent.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+#endif
 #endif
 
 namespace Common {
@@ -446,6 +451,24 @@ int addExifMetadata(const QString &imagePath, const QString &artist,
             args << ("-DateTimeOriginal=" + exifDate);
         }
     }
+#ifdef Q_OS_LINUX
+    // ★ 우분투의 이름 한 칸은 255 '바이트' 까지다 — exiftool 은 제자리에 쓸 때 '<이름>_exiftool_tmp'(13바이트)를 만들므로 긴 한글 ·
+    //   일본어 이름에서는 "File name too long" 으로 실패한다(맥은 255 '글자' 라 걸리지 않는다). 그런 이름만 같은 폴더의 짧은 이름에
+    //   새로 쓰게 하고(-o) 다 쓴 것을 제 이름으로 바꾼다 — -overwrite_original 이 하는 일과 같다. -o 의 값에서 % 는 서식이라 두 번 적는다.
+    QString exifOut;
+    {
+        const QFileInfo ifi(imagePath);
+        const QByteArray leaf = QFile::encodeName(ifi.fileName());
+        if (leaf.size() > 255 - 13) {
+            exifOut = ifi.absolutePath() + QStringLiteral("/.exif_")
+                + QString::fromLatin1(QCryptographicHash::hash(leaf, QCryptographicHash::Sha1).toHex().left(20))
+                + QLatin1Char('.') + ifi.suffix();
+            QFile::remove(exifOut);
+            args.removeFirst();   // -overwrite_original
+            args << "-o" << QString(exifOut).replace(QLatin1Char('%'), QStringLiteral("%%"));
+        }
+    }
+#endif
     // ★ 대상 파일 경로는 반드시 원본(긴 경로)을 넘긴다. 8.3 단축 경로를 넘기면
     //   -overwrite_original 이 그 이름으로 되돌려 써서 사용자 파일이 8.3 이름으로
     //   개명된다 (실측: 테스트이미지.jpg → 75CF~1.JPG). 아카이빙 앱에서는 자료 손상이다.
@@ -502,13 +525,27 @@ int addExifMetadata(const QString &imagePath, const QString &artist,
         proc.kill();
         proc.waitForFinished(5000);
         QFile::remove(imagePath + "_exiftool_tmp");
+#ifdef Q_OS_LINUX
+        if (!exifOut.isEmpty()) QFile::remove(exifOut);
+#endif
         qWarning().noquote() << "[Common] exiftool 시간 초과 — 끊고 반쪽 임시 파일을 치웠습니다:" << QFileInfo(imagePath).fileName();
         return -1;
     }
     if (proc.exitStatus() != QProcess::NormalExit || proc.exitCode() != 0) {
         qWarning() << "[Common] exiftool error:" << proc.readAllStandardError().trimmed();
+#ifdef Q_OS_LINUX
+        if (!exifOut.isEmpty()) QFile::remove(exifOut);
+#endif
         return -1;
     }
+#ifdef Q_OS_LINUX
+    if (!exifOut.isEmpty()
+        && ::rename(QFile::encodeName(exifOut).constData(), QFile::encodeName(imagePath).constData()) != 0) {
+        QFile::remove(exifOut);
+        qWarning().noquote() << "[Common] EXIF 를 적은 파일을 제 이름으로 바꾸지 못했습니다(원본은 그대로):" << QFileInfo(imagePath).fileName();
+        return -1;
+    }
+#endif
     return 1;
 }
 
@@ -517,10 +554,11 @@ int addExifMetadata(const QString &imagePath, const QString &artist,
 QString bundledResourcesDir()
 {
     QString appDir = QCoreApplication::applicationDirPath();
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+    // 우분투의 자리(/opt/hanishiki/bin 과 /opt/hanishiki/Resources)도 맥의 번들과 같은 모양이다
     return appDir + "/../Resources";
 #else
-    // Windows/Linux: resources are next to the executable
+    // Windows: resources are next to the executable
     return appDir;
 #endif
 }
@@ -844,6 +882,14 @@ HotfixApplyResult applyHotfix(const QJsonObject &overrides, const QJsonObject &a
         if (!ruleTextOk(cause) || !ruleTextOk(advice)) { res.rejected << QStringLiteral("규칙 글 %1").arg(cause.left(40)); continue; }
         QRegularExpression re(pat, QRegularExpression::CaseInsensitiveOption);
         if (!re.isValid()) { res.rejected << QStringLiteral("규칙 무늬 %1").arg(pat.left(40)); continue; }
+#ifdef Q_OS_LINUX
+        // ★ 고침 꾸러미는 맥판과 함께 쓴다. 맥의 화면 · 설정을 가리키는 규칙(예: 'macOS 가 폴더 접근을 막음 — 시스템 설정 → 전체 디스크 접근')은
+        //   여기서는 틀린 안내다. 모양이 틀린 것이 아니라 이 판에 해당이 없는 것이므로 '받지 않은 것' 으로 세지 않고 넘어간다.
+        static const QRegularExpression macOnly(
+            QStringLiteral("macOS|맥(에서|의|을|이|은)|시스템 설정|개인정보 보호|전체 디스크 접근|Finder|키체인|Xcode|codesign|재서명|DMG|Homebrew"),
+            QRegularExpression::CaseInsensitiveOption);
+        if (macOnly.match(cause + QLatin1Char(' ') + advice).hasMatch()) continue;
+#endif
         rl.append({re, cause, advice, action});
         if (rl.size() >= 200) break;
     }
@@ -886,7 +932,27 @@ QString hotfixDir()
 
 namespace { QHash<QString, QString> g_hotfixTools; }
 QString hotfixToolsDir() { return hotfixDir() + "/tools"; }
-void setHotfixTools(const QHash<QString, QString> &m) { QWriteLocker lk(&g_hotfixLock); g_hotfixTools = m; }
+void setHotfixTools(const QHash<QString, QString> &m)
+{
+#ifdef Q_OS_LINUX
+    // ★ 고침 꾸러미의 도우미는 맥판과 함께 쓴다. 우분투 갈래가 없는 도우미(우분투판이 나오기 전의 파일을 고친 것)를 받으면 이 판의
+    //   도우미를 가려 망가뜨린다(휴지통 · 이름 바꾸기 · 디스크 자리가 맥의 것뿐이다). 우분투 갈래가 든 파일은 머리에
+    //   HANISHIKI-LINUX 표시를 달고 있다 — 없으면 쓰지 않고 파일도 치운다. 그 폴더는 PYTHONPATH 의 앞자리라, 남겨 두면
+    //   다른 도우미가 옆 파일로 불러온다(consolidate → crawl_record 등).
+    QHash<QString, QString> usable;
+    for (auto it = m.constBegin(); it != m.constEnd(); ++it) {
+        QFile f(hotfixToolsDir() + QLatin1Char('/') + it.key());
+        if (f.open(QIODevice::ReadOnly) && f.read(4096).contains("HANISHIKI-LINUX")) { usable.insert(it.key(), it.value()); continue; }
+        f.close();
+        f.remove();
+        qInfo().noquote() << "[고침 꾸러미] 리눅스 갈래가 없는 도우미라 앱에 든 것을 그대로 씁니다:" << it.key();
+    }
+    QWriteLocker lk(&g_hotfixLock);
+    g_hotfixTools = usable;
+#else
+    QWriteLocker lk(&g_hotfixLock); g_hotfixTools = m;
+#endif
+}
 QHash<QString, QString> hotfixTools() { QReadLocker lk(&g_hotfixLock); return g_hotfixTools; }
 
 // ── 프록시(VPN) ────────────────────────────────────────────────────────────
@@ -1092,6 +1158,21 @@ void stopProxyRelay()
 // 설치된 브라우저의 판을 읽는다. 없으면 번들 크로미움, 그것도 없으면 안전한 최신값.
 static QString detectChromeMajor()
 {
+#ifdef Q_OS_LINUX
+    // 우분투 — 설치된 Chrome, 없으면 앱이 들고 있는 캡처용 Chrome 에게 묻는다. --version 은 창을 띄우지 않고 한 줄만 찍고 끝난다
+    //   ("Google Chrome 153.0.7204.92" · "Google Chrome for Testing 145.0.…").
+    for (const QString &exe : {QStringLiteral("/usr/bin/google-chrome-stable"),
+                               bundledResourcesDir() + QStringLiteral("/chromium/chrome-linux64/chrome")}) {
+        if (!QFileInfo(exe).isExecutable()) continue;
+        QProcess p;
+        p.start(exe, {QStringLiteral("--version")});
+        if (!p.waitForFinished(6000)) { p.kill(); p.waitForFinished(1000); continue; }
+        static const QRegularExpression ver(QStringLiteral("(\\d{3,})\\.\\d+\\.\\d+"));
+        const auto m = ver.match(QString::fromUtf8(p.readAllStandardOutput()));
+        if (m.hasMatch()) return m.captured(1);
+    }
+    return QString();
+#else
     const QStringList plists = {
         QStringLiteral("/Applications/Google Chrome.app/Contents/Info.plist"),
         QDir::homePath() + QStringLiteral("/Applications/Google Chrome.app/Contents/Info.plist"),
@@ -1109,6 +1190,7 @@ static QString detectChromeMajor()
         if (okNum && n >= 100) return major;      // 100 미만이면 뭔가 잘못 읽은 것
     }
     return QString();
+#endif
 }
 
 QString browserUserAgent()
@@ -1119,10 +1201,17 @@ QString browserUserAgent()
         QString major = detectChromeMajor();
         if (major.isEmpty()) major = QStringLiteral("140");   // 아무것도 못 읽었을 때의 보수적 기본값
         qInfo().noquote() << "[UA] 요청에 쓸 User-Agent — Chrome" << major;
+#ifdef Q_OS_LINUX
+        // 우분투의 Chrome 이 보내는 글자 그대로 — 이 컴퓨터를 맥이라고 적지 않는다
+        return QStringLiteral(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/%1.0.0.0 Safari/537.36").arg(major);
+#else
         // Chrome 은 macOS 판을 10_15_7 로 고정해 보낸다(UA 고정 정책). 그대로 맞춘다.
         return QStringLiteral(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/%1.0.0.0 Safari/537.36").arg(major);
+#endif
     }();
     return ua;
 }
@@ -1133,6 +1222,12 @@ QString browserUserAgent()
 //   판 번호는 UA 와 반드시 같아야 한다. 어긋나면 그 자체가 봇 표식이 된다.
 QMap<QString, QString> browserClientHints()
 {
+#ifdef Q_OS_LINUX
+    // ★ 우분투판은 언어만 알린다. sec-ch-ua · Sec-Fetch-* 는 브라우저가 스스로 붙이는 머리다 — 앱이 지어 붙이면 브라우저가 아닌 요청을
+    //   브라우저의 것으로 보이게 하는 일이라 이 판으로는 옮기지 않았다. 그래서 그 머리를 보는 문(인스타 웹 API)은 이 판의 요청을
+    //   받아 주지 않을 수 있다. 부르는 쪽은 열쇠가 있는지 보고 쓴다(없는 머리를 빈 값으로 보내지 않게).
+    return {{QStringLiteral("Accept-Language"), QStringLiteral("ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")}};
+#else
     const QString ua = browserUserAgent();
     QString major = QStringLiteral("140");
     {
@@ -1149,6 +1244,7 @@ QMap<QString, QString> browserClientHints()
     h["Sec-Fetch-Dest"] = "empty";
     h["Accept-Language"] = "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7";
     return h;
+#endif
 }
 
 bool writeFileAtomic(const QString &path, const QByteArray &bytes, QString *err)
@@ -1236,18 +1332,43 @@ int capturePortBase()
     return (ok && v >= 1024 && v <= 65000) ? v : 9223;
 }
 
+#ifdef Q_OS_LINUX
+// 돌고 있는 프로세스의 "<번호> <명령줄>". ps 대신 /proc 를 바로 읽는다 — 맥 ps 의 옵션과 뜻이 다르고, 로캘이 UTF-8 이 아니면
+//   한글 · 가나 경로가 '?' 로 바뀌어 프로필 폴더를 글자로 견줄 수 없다. 읽는 사이 끝난 것은 그냥 빠진다.
+static QStringList procCommandLines()
+{
+    QStringList out;
+    const QStringList dirs = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &d : dirs) {
+        if (d.isEmpty() || !d.at(0).isDigit()) continue;
+        QFile f(QStringLiteral("/proc/") + d + QStringLiteral("/cmdline"));
+        if (!f.open(QIODevice::ReadOnly)) continue;
+        QByteArray c = f.readAll();
+        while (c.endsWith('\0')) c.chop(1);
+        if (c.isEmpty()) continue;                         // 커널 스레드 · 이미 끝난 것
+        c.replace('\0', ' ');
+        out << d + QLatin1Char(' ') + QString::fromUtf8(c);
+    }
+    return out;
+}
+#endif
+
 QList<qint64> captureChromePids(const QString &profileDir, bool prefix)
 {
     QList<qint64> out;
 #ifndef Q_OS_WIN
     if (profileDir.isEmpty()) return out;
+    const QString key = QStringLiteral("--user-data-dir=") + profileDir;
+    const qint64 self = QCoreApplication::applicationPid();
+#ifdef Q_OS_LINUX
+    const QStringList lines = procCommandLines();
+#else
     // pkill/pgrep -f 는 정규식이라 경로의 공백·괄호를 다루기 어렵다 — ps 를 한 번 읽어 글자 그대로 비교한다.
     QProcess ps;
     ps.start("/bin/ps", {"-axww", "-o", "pid=,command="});
     if (!ps.waitForFinished(3000)) { ps.kill(); ps.waitForFinished(1000); return out; }
-    const QString key = QStringLiteral("--user-data-dir=") + profileDir;
-    const qint64 self = QCoreApplication::applicationPid();
     const QStringList lines = QString::fromUtf8(ps.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+#endif
     for (const QString &raw : lines) {
         const QString line = raw.trimmed();
         const int sp = line.indexOf(QLatin1Char(' '));
@@ -1292,13 +1413,17 @@ QList<qint64> orphanedCaptureChromePids(const QString &appSupportRoot)
 #ifndef Q_OS_WIN
     if (appSupportRoot.isEmpty()) return out;
     const QString root = QDir::cleanPath(appSupportRoot) + QLatin1Char('/');
-    QProcess ps;
-    ps.start("/bin/ps", {"-axww", "-o", "pid=,command="});
-    if (!ps.waitForFinished(3000)) { ps.kill(); ps.waitForFinished(1000); return out; }
     const QString key = QStringLiteral("--user-data-dir=");
     const QString mark = QStringLiteral("/chrome_capture_profile");
     const qint64 self = QCoreApplication::applicationPid();
+#ifdef Q_OS_LINUX
+    const QStringList lines = procCommandLines();
+#else
+    QProcess ps;
+    ps.start("/bin/ps", {"-axww", "-o", "pid=,command="});
+    if (!ps.waitForFinished(3000)) { ps.kill(); ps.waitForFinished(1000); return out; }
     const QStringList lines = QString::fromUtf8(ps.readAllStandardOutput()).split('\n', Qt::SkipEmptyParts);
+#endif
     for (const QString &raw : lines) {
         const QString line = raw.trimmed();
         const int sp = line.indexOf(QLatin1Char(' '));
@@ -1491,7 +1616,7 @@ QString userToolsDir()
 static QString findBundledYtDlp()
 {
     QStringList paths;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     paths << QCoreApplication::applicationDirPath() + "/yt-dlp";  // Contents/MacOS/yt-dlp
     paths << bundledToolsDir() + "/yt-dlp";                        // Contents/Resources/tools/yt-dlp
 #else
@@ -1642,6 +1767,9 @@ QStringList pythonCandidates()
     }
 #ifdef Q_OS_WIN
     list << "python" << "python3";
+#elif defined(Q_OS_LINUX)
+    // 우분투의 시스템 파이썬(3.12)에는 이 앱의 꾸러미가 없다 — 물러서 봐야 'No module named …' 로 죽어 까닭을 가린다.
+    //   번들이 없으면 빈 목록이다(부르는 쪽이 '파이썬이 없다' 고 말한다).
 #else
 #if defined(__x86_64__)
     // ★ 인텔 맥의 Homebrew 는 /usr/local 이다(/opt/homebrew 는 애플 실리콘 자리) — 번들 파이썬이 없을 때의 폴백만.
@@ -1731,6 +1859,16 @@ bool machoRunsOnThisBuild(const QString &path)
         return false;
     }
     return true;
+#elif defined(Q_OS_LINUX)
+    // 우분투판 — 맥에서 데이터 폴더째 옮겨 온 엔진(Mach-O)이나 다른 아키텍처(aarch64)의 ELF 는 여기서 돌지 않는다. 머리만 읽는다.
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return true;
+    const QByteArray h = f.read(20);
+    if (h.size() < 20) return true;
+    const quint32 magic = quint32(uchar(h[0])) << 24 | quint32(uchar(h[1])) << 16 | quint32(uchar(h[2])) << 8 | quint32(uchar(h[3]));
+    if (magic == 0xcffaedfeu || magic == 0xcefaedfeu || magic == 0xcafebabeu || magic == 0xcafebabfu) return false;   // Mach-O
+    if (magic != 0x7f454c46u) return true;                      // ELF 가 아니다(스크립트 등) — 모르는 것은 막지 않는다
+    return uchar(h[18]) == 62 && uchar(h[19]) == 0;             // e_machine: 62 = x86-64
 #else
     Q_UNUSED(path);
     return true;
@@ -1747,6 +1885,11 @@ QString userPyOverlayDir()
 #if defined(Q_OS_MACOS) && defined(__x86_64__)
     const QString d = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
                       + "/pypkgs_x86_64";
+#elif defined(Q_OS_LINUX)
+    // 우분투판도 같은 까닭으로 따로 — 맥에서 데이터 폴더를 옮겨 오면 맥용으로 컴파일된 모듈(.so)이 번들의 것을 가린다.
+    //   모듈 갱신은 이 폴더로만 간다(/opt/hanishiki 아래는 쓸 수 없다).
+    const QString d = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
+                      + "/pypkgs_linux";
 #else
     const QString d = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)
                       + "/pypkgs";
@@ -1886,8 +2029,13 @@ QProcessEnvironment bundledProcessEnv()
     // Windows: add exe dir to PATH for bundled tools
     QString path = appDir + ";" + env.value("PATH");
     env.insert("PATH", path);
+#elif defined(Q_OS_LINUX)
+    // 우분투 — 앱 옆의 ffmpeg · deno 와 번들 도구를 먼저. LD_LIBRARY_PATH 는 자식에게 물려주지 않는다: 앱이 들고 있는 Qt 의 라이브러리를
+    //   시스템 perl(exiftool) · curl · Chrome 이 물면 판이 달라 죽는다(앱 자신은 rpath 로 찾으므로 필요 없다).
+    env.remove("LD_LIBRARY_PATH");
+    env.insert("PATH", appDir + ":" + bundledToolsDir() + ":" + env.value("PATH", "/usr/local/bin:/usr/bin:/bin"));
 #else
-    // macOS/Linux: add Frameworks dir to DYLD_LIBRARY_PATH, bundled + homebrew to PATH
+    // macOS: add Frameworks dir to DYLD_LIBRARY_PATH, bundled + homebrew to PATH
     QString frameworksDir = appDir + "/../Frameworks";
     QString existing = env.value("DYLD_LIBRARY_PATH");
     env.insert("DYLD_LIBRARY_PATH", existing.isEmpty() ? frameworksDir : frameworksDir + ":" + existing);
@@ -1916,6 +2064,42 @@ QProcessEnvironment bundledProcessEnv()
 //   *mountCheck: 그 맨 위가 진짜 마운트 지점이어야 하는 곳(/Volumes · Mountain Duck 의 Volumes.noindex) — 디스크를 뺀
 //   뒤 빈 폴더만 남으면 내장 디스크를 재게 되므로 뿌리를 본다. CloudStorage · Cyberduck Drive · ~/Mountain Duck 은
 //   File Provider 일 수 있어(따로 마운트가 없다) 올라가는 것만 막는다.
+#ifdef Q_OS_LINUX
+// 우분투 — 꽂은 디스크는 /media/<사용자>/<이름>(udisks2 · 다른 배포판은 /run/media/…), 손으로 건 것은 /mnt/<이름>, 파일 앱이 건 공유는
+//   /run/user/<번호>/gvfs/<공유>. 지금 걸려 있으면 커널 목록의 그 자리가 맨 위다(fstab 으로 /media/<이름> 이나 /mnt 에 바로 건 것도).
+//   목록에 없으면(뽑힌 디스크) 자리의 모양으로 짚는다 — 거기는 마운트 지점이 아니므로 부르는 쪽이 '붙어 있지 않다' 로 안다.
+//   리눅스는 큰/작은 글자를 가리므로 글자 그대로 견준다.
+static QString volumeTopOf(const QString &p, bool *mountCheck)
+{
+    *mountCheck = false;
+    if (p.startsWith(QLatin1String("/run/user/"))) {
+        const QString gvfs = QStringLiteral("/gvfs/");
+        const int at = p.indexOf(gvfs);
+        if (at < 0) return QStringLiteral("/");
+        const int s = p.indexOf(QLatin1Char('/'), at + gvfs.size());
+        return s < 0 ? p : p.left(s);                 // 공유마다 따로 걸리지 않는다 — 폴더가 보이면 붙어 있는 것이다
+    }
+    struct Root { const char *dir; int depth; };      // 그 아래 몇 단계가 디스크의 자리인가
+    static const Root kRoots[] = {{"/media", 2}, {"/run/media", 2}, {"/mnt", 1}};
+    for (const Root &r : kRoots) {
+        const QString root = QString::fromLatin1(r.dir);
+        if (p != root && !p.startsWith(root + QLatin1Char('/'))) continue;
+        QString top;
+        for (const MountInfo &m : systemMounts()) {
+            const bool ours = m.on == root || m.on.startsWith(root + QLatin1Char('/'));
+            if (ours && m.on.size() > top.size() && (p == m.on || p.startsWith(m.on + QLatin1Char('/')))) top = m.on;
+        }
+        if (top.isEmpty()) {
+            const QStringList parts = p.mid(root.size()).split(QLatin1Char('/'), Qt::SkipEmptyParts);
+            if (parts.size() < r.depth) return QStringLiteral("/");      // /media/<사용자> 자신 — 디스크가 아니다
+            top = root + QLatin1Char('/') + parts.mid(0, r.depth).join(QLatin1Char('/'));
+        }
+        *mountCheck = true;
+        return top;
+    }
+    return QStringLiteral("/");
+}
+#else
 static QString volumeTopOf(const QString &p, bool *mountCheck)
 {
     *mountCheck = false;
@@ -1940,6 +2124,7 @@ static QString volumeTopOf(const QString &p, bool *mountCheck)
     }
     return QStringLiteral("/");
 }
+#endif
 
 qint64 freeSpace(const QString &path)
 {
@@ -1968,7 +2153,17 @@ qint64 freeSpace(const QString &path)
         if (!(root.compare(top, Qt::CaseInsensitive) == 0 || root.startsWith(top + QLatin1Char('/'), Qt::CaseInsensitive)))
             return 0;
     }
+#ifdef Q_OS_LINUX
+    // 파일 앱이 건 공유(gvfs)는 마운트 자리가 하나(…/gvfs)뿐이라 QStorageInfo 는 그 뿌리를 재고 늘 0 을 준다 — 그 폴더 자신을 잰다.
+    struct statvfs vs{};
+    if (::statvfs(QFile::encodeName(p).constData(), &vs) != 0) return 0;
+    // 크기를 알려 주지 않는 공유(WebDAV 등은 전체 크기가 0)를 '꽉 참' 으로 보면 멀쩡한 NAS 를 두고 늘 보조 경로로 받는다 — 넉넉하다고
+    //   보고 쓴다(정말 차면 쓰기가 실패하고 그 까닭이 기록에 남는다).
+    if (vs.f_blocks == 0) return qint64(1) << 40;
+    return qint64(vs.f_bavail) * qint64(vs.f_frsize);
+#else
     return si.bytesAvailable();
+#endif
 }
 
 bool isOffLocalPath(const QString &path)
@@ -2089,7 +2284,15 @@ bool robustCopyFile(const QString &src, const QString &dst, QString *err)
     if (!sfi.isFile()) { if (err) *err = QStringLiteral("원본이 없음: ") + src; return false; }
     const qint64 want = sfi.size();
     const QString dir = QFileInfo(dst).absolutePath();
+#ifdef Q_OS_LINUX
+    // 이름이 255바이트에 가까우면 '.part' 를 붙일 자리가 없다(우분투) — 그때만 숨은 짧은 이름에 쓴다
+    const QByteArray leaf = QFile::encodeName(QFileInfo(dst).fileName());
+    const QString part = leaf.size() <= 250 ? dst + QStringLiteral(".part")
+        : dir + QStringLiteral("/.cp_") + QString::fromLatin1(QCryptographicHash::hash(leaf, QCryptographicHash::Sha1).toHex().left(20))
+              + QStringLiteral(".part");
+#else
     const QString part = dst + QStringLiteral(".part");
+#endif
 #ifndef Q_OS_WIN
     // 백업 쪽과 같은 기준 — 1MB/s 를 보장 + 10초(15초 ~ 20분)
     const int toolTimeout = int(qBound(qint64(15000), qint64(10000) + (want / (1024 * 1024)) * 1000, qint64(1200000)));
@@ -2116,7 +2319,13 @@ bool robustCopyFile(const QString &src, const QString &dst, QString *err)
             e += QStringLiteral(" · 바로 쓰기: ") + e2;
 #ifndef Q_OS_WIN
             // [3] cp -p → [4] ditto (백업 쪽에서 NAS 에 되던 길)
+#ifdef Q_OS_LINUX
+            // 우분투의 cp 는 소유자를 지키지 못하는 디스크(exFAT · NTFS · SMB)에서 -p 를 실패로 끝낸다 — 시각만 지킨다
+            if (copyWithTool(QStringLiteral("/bin/cp"), {QStringLiteral("--preserve=timestamps"), QStringLiteral("--"), src, dst},
+                             dst, want, toolTimeout, &e2)) return true;
+#else
             if (copyWithTool(QStringLiteral("/bin/cp"), {QStringLiteral("-p"), src, dst}, dst, want, toolTimeout, &e2)) return true;
+#endif
             e += QStringLiteral(" · ") + e2;
 #ifdef Q_OS_MACOS
             if (copyWithTool(QStringLiteral("/usr/bin/ditto"), {src, dst}, dst, want, toolTimeout, &e2)) return true;
@@ -2445,10 +2654,16 @@ QString resolveTempBase(const QString &userConfigTempDir)
     //   2순위: AppDataLocation (~/Library/Application Support/Miyo/Chernobyl/temp)
     //          시스템 /tmp 가 아니라 앱 전용 영구 폴더 — 권한 + 자동 정리 안 됨
     //   ★ /tmp 같은 시스템 temp 는 macOS 가 주기적으로 청소 → 작업 중 파일 사라질 수 있음
-    if (!userConfigTempDir.isEmpty() && QDir(userConfigTempDir).exists()) {
+#ifdef Q_OS_LINUX
+    // 디스크가 빠져 있으면 /media/… 의 빈 폴더만 남았거나, /mnt/<이름> 처럼 우리가 만들 수 있는 자리다 — 거기 쓰면 내장 디스크에 쌓인다
+    const bool there = userConfigTempDir.isEmpty() || saveVolumePresent(userConfigTempDir);
+#else
+    const bool there = true;
+#endif
+    if (there && !userConfigTempDir.isEmpty() && QDir(userConfigTempDir).exists()) {
         return userConfigTempDir;
     }
-    if (!userConfigTempDir.isEmpty()) {
+    if (there && !userConfigTempDir.isEmpty()) {
         if (QDir().mkpath(userConfigTempDir)) return userConfigTempDir;
     }
     // Fallback — app data 안 temp (시스템 /tmp 안 씀, 청소 안 됨)
@@ -2475,6 +2690,63 @@ QList<MountInfo> systemMounts()
         m.readOnly = (mnt[i].f_flags & MNT_RDONLY) != 0;
         out << m;
     }
+#elif defined(Q_OS_LINUX)
+    // /proc/self/mountinfo 한 줄 = "36 35 8:1 /뿌리 /자리 rw,noatime shared:1 - ext4 /dev/sda1 rw". 커널이 바로 주는 글이라 끊긴 NAS 에도
+    //   막히지 않는다. 자리 이름의 빈칸 · 탭 · 줄바꿈 · \ 는 \040 처럼 여덟진 세 자리로 온다.
+    QFile f(QStringLiteral("/proc/self/mountinfo"));
+    if (!f.open(QIODevice::ReadOnly)) return out;
+    auto plain = [](const QByteArray &s) {
+        QByteArray r;
+        for (int i = 0; i < s.size(); ++i) {
+            bool okOct = false;
+            const int v = (s.at(i) == '\\' && i + 3 < s.size()) ? s.mid(i + 1, 3).toInt(&okOct, 8) : 0;
+            if (okOct && v > 0 && v < 256) { r += char(v); i += 3; }
+            else r += s.at(i);
+        }
+        return r;
+    };
+    // 저장과 상관없는 것(커널의 가짜 디스크 · snap 의 묶음 · 문서 통로)은 뺀다 — NAS 감시 · 목록에 끼지 않게
+    static const QSet<QByteArray> kPseudo = {
+        "proc", "sysfs", "cgroup", "cgroup2", "devtmpfs", "devpts", "securityfs", "pstore", "bpf", "tracefs", "debugfs", "configfs",
+        "fusectl", "mqueue", "hugetlbfs", "autofs", "binfmt_misc", "efivarfs", "nsfs", "squashfs", "ramfs", "rpc_pipefs", "selinuxfs",
+        "fuse.portal", "fuse.snapfuse", "fuse.squashfuse", "fuse.squashfuse_ll", "fuse.lxcfs", "fuse.vmware-vmblock"};
+    static const QSet<QByteArray> kNet = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "ncpfs", "glusterfs", "davfs", "webdav"};
+    // 이 컴퓨터 안의 것을 달리 보이게 하는 FUSE — 원천이 경로도 /dev/ 도 아닐 수 있어 이름으로 가른다
+    static const QSet<QByteArray> kLocalFuse = {"fuse.mergerfs", "fuse.encfs", "fuse.gocryptfs", "fuse.cryfs", "fuse.bindfs",
+                                                "fuse.veracrypt", "fuse.fuse-overlayfs"};
+    for (const QByteArray &line : f.readAll().split('\n')) {
+        const int dash = line.indexOf(" - ");
+        if (dash < 0) continue;
+        const QList<QByteArray> a = line.left(dash).split(' '), b = line.mid(dash + 3).split(' ');
+        if (a.size() < 6 || b.size() < 2 || kPseudo.contains(b.at(0))) continue;
+        const QByteArray from = plain(b.at(1)), on = plain(a.at(4));
+        MountInfo m;
+        m.from = QFile::decodeName(from);
+        m.on = QFile::decodeName(on);
+        m.fstype = QString::fromLatin1(b.at(0)).toLower();
+        const QByteArray type = b.at(0).toLower();
+        if (type == "fuse.gvfsd-fuse") {
+            // 파일 앱이 건 공유들 — 마운트는 하나(…/gvfs)고 공유는 그 아래 폴더다. 공유마다 하나씩 적는다.
+            //   이름만 읽는다(종류를 물으면 끊긴 서버에 막힐 수 있다).
+            if (DIR *d = ::opendir(on.constData())) {
+                while (const struct dirent *e = ::readdir(d)) {
+                    if (e->d_name[0] == '.') continue;
+                    MountInfo s = m;
+                    s.from = QFile::decodeName(QByteArray(e->d_name));
+                    s.on = m.on + QLatin1Char('/') + s.from;
+                    s.local = false;
+                    out << s;
+                }
+                ::closedir(d);
+            }
+            continue;
+        }
+        if (type.startsWith("fuse")) m.local = from.startsWith('/') || kLocalFuse.contains(type);   // fuseblk(NTFS-3G)의 원천은 /dev/…
+        else m.local = !kNet.contains(type);
+        // 읽기 전용은 자리의 것과 디스크의 것이 따로 온다(HFS+ 는 디스크 쪽에만 ro 가 붙기도 한다)
+        m.readOnly = a.at(5).split(',').contains("ro") || (b.size() > 2 && b.at(2).split(',').contains("ro"));
+        out << m;
+    }
 #endif
     return out;
 }
@@ -2495,9 +2767,17 @@ bool isNetworkFs(const MountInfo &m)
 QSet<QString> networkVolumeNames()
 {
     QSet<QString> names;
+#ifdef Q_OS_LINUX
+    // 우분투 — 사용자가 건 자리(/media/<사용자> · /run/media/<사용자> · /mnt · 파일 앱의 gvfs)의 폴더 이름
+    for (const MountInfo &m : systemMounts())
+        if (isNetworkFs(m) && (m.on.startsWith(QLatin1String("/media/")) || m.on.startsWith(QLatin1String("/run/media/"))
+                               || m.on.startsWith(QLatin1String("/mnt/")) || m.on.contains(QLatin1String("/gvfs/"))))
+            names.insert(m.on.section(QLatin1Char('/'), -1));
+#else
     for (const MountInfo &m : systemMounts())
         if (isNetworkFs(m) && m.on.startsWith(QLatin1String("/Volumes/")))
             names.insert(m.on.mid(9));
+#endif
     return names;
 }
 
@@ -2518,13 +2798,22 @@ QString consRootOfSource(const QString &source, const QString &platform)
         QStringLiteral("fanbox"), QStringLiteral("tumblr"), QStringLiteral("youtube"), QStringLiteral("niconico"),
         QStringLiteral("discord"), QStringLiteral("spinspin"), QStringLiteral("asked"), QStringLiteral("x"), QStringLiteral("bsky")};
     const QString want = platform.trimmed().isEmpty() ? QString() : consPlatCanon(platform);
+#ifdef Q_OS_LINUX
+    // 리눅스는 글자의 모양(NFC · NFD)이 다르면 다른 폴더다 — 맥에서 온 디스크의 NFD 이름을 고쳐 적으면 그 폴더를 찾지 못한다
+    const QString clean = QDir::cleanPath(source);
+    static const QRegularExpression notRoot(QStringLiteral("^/(home|mnt|media(/[^/]+)?|run(/media(/[^/]+)?)?)$"));   // 사용자 · 디스크의 윗자리
+#else
     const QString clean = QDir::cleanPath(source.normalized(QString::NormalizationForm_C));
+#endif
     const QStringList parts = clean.split(QLatin1Char('/'));
     for (int i = 1; i < parts.size(); ++i) {
         const QString &n = parts.at(i);
         if (!dirs.contains(n) || (!want.isEmpty() && consPlatCanon(n) != want)) continue;
         const QString root = parts.mid(0, i).join(QLatin1Char('/'));
         if (root.isEmpty() || root == QLatin1String("/Volumes") || root == QLatin1String("/Users")) continue;
+#ifdef Q_OS_LINUX
+        if (notRoot.match(root).hasMatch()) continue;
+#endif
         return root;
     }
     return QFileInfo(clean).absolutePath();
@@ -2536,6 +2825,69 @@ QString pathIdentity(const QString &path)
     if (path.isEmpty() || ::stat(QFile::encodeName(path).constData(), &st) != 0) return QString();
     return QString::number(qulonglong(st.st_dev)) + QLatin1Char(':') + QString::number(qulonglong(st.st_ino));
 }
+
+// 볼륨의 고유 번호 — 'u<UUID>' 또는 네트워크 디스크의 'n<요약값>'. 없으면 빈 것
+static QString stableVolumeId(const QByteArray &path)
+{
+#ifdef Q_OS_MACOS
+    struct statfs fs{};
+    if (::statfs(path.constData(), &fs) != 0) return QString();
+    if (!(fs.f_flags & MNT_LOCAL)) {   // 서버의 공유 이름(//사용자@서버/공유) — 이름이 들었으니 요약값으로만 적는다
+        const QByteArray from(fs.f_mntfromname);
+        return from.isEmpty() ? QString()
+                              : QLatin1Char('n') + QString::fromLatin1(QCryptographicHash::hash(from, QCryptographicHash::Sha256).toHex().left(24));
+    }
+    struct attrlist want{};
+    want.bitmapcount = ATTR_BIT_MAP_COUNT;
+    want.volattr = ATTR_VOL_INFO | ATTR_VOL_UUID;
+    struct { quint32 length; uuid_t uuid; } __attribute__((aligned(4), packed)) got{};
+    if (::getattrlist(fs.f_mntonname, &want, &got, sizeof(got), 0) != 0 || got.length < sizeof(got)) return QString();
+    const QByteArray id(reinterpret_cast<const char *>(got.uuid), sizeof(got.uuid));
+    if (id.count('\0') == id.size()) return QString();
+    return QLatin1Char('u') + QString::fromLatin1(id.toHex());
+#elif defined(Q_OS_LINUX)
+    // 그 경로를 품는 가장 깊은 마운트 → 그 장치의 /dev/disk/by-uuid 이름(파일 시스템의 고유 번호)
+    const QString p = QFileInfo(QFile::decodeName(path)).canonicalFilePath();
+    if (p.isEmpty()) return QString();
+    MountInfo best;
+    for (const MountInfo &m : systemMounts())
+        if (m.on.size() >= best.on.size() && (m.on == QLatin1String("/") || p == m.on || p.startsWith(m.on + QLatin1Char('/')))) best = m;
+    if (best.on.isEmpty()) return QString();
+    if (isNetworkFs(best)) {   // 서버의 공유 이름 — 이름이 들었으니 요약값으로만 적는다(맥과 같은 모양)
+        return best.from.isEmpty() ? QString()
+            : QLatin1Char('n') + QString::fromLatin1(QCryptographicHash::hash(best.from.toUtf8(), QCryptographicHash::Sha256).toHex().left(24));
+    }
+    // ★ FAT · exFAT 는 파일 번호(inode)를 걸 때마다(때로는 도는 중에도) 새로 매긴다 — 적어 두었다 견줄 수 없으므로 '번호 없는 볼륨' 으로 본다
+    if (best.fstype == QLatin1String("vfat") || best.fstype == QLatin1String("msdos") || best.fstype == QLatin1String("exfat")) return QString();
+    const QString dev = QFileInfo(best.from).canonicalFilePath();       // /dev/mapper/… → /dev/dm-0
+    if (dev.isEmpty()) return QString();
+    const QFileInfoList ids = QDir(QStringLiteral("/dev/disk/by-uuid")).entryInfoList(QDir::AllEntries | QDir::System | QDir::NoDotAndDotDot);
+    for (const QFileInfo &l : ids)
+        if (l.canonicalFilePath() == dev) return QLatin1Char('u') + l.fileName().toLower().remove(QLatin1Char('-'));
+    return QString();
+#else
+    Q_UNUSED(path);
+    return QString();
+#endif
+}
+
+QString pathHoldId(const QString &path)
+{
+    const QByteArray p = QFile::encodeName(path);
+    struct stat st{};
+    if (path.isEmpty() || ::stat(p.constData(), &st) != 0) return QString();
+    const QString ino = QString::number(qulonglong(st.st_ino)), vol = stableVolumeId(p);
+    return QString::number(qulonglong(st.st_dev)) + QLatin1Char(':') + ino + QLatin1Char(' ')
+           + (vol.isEmpty() ? QString() : vol + QLatin1Char(':') + ino);
+}
+
+static QString stablePart(const QString &holdId)
+{
+    const int at = holdId.indexOf(QLatin1Char(' '));
+    return at < 0 ? QString() : holdId.mid(at + 1);
+}
+
+QString pathStableId(const QString &path) { return stablePart(pathHoldId(path)); }
 
 QStringList pathIdentityChain(const QString &path)
 {
@@ -2625,16 +2977,29 @@ static QString consNormPath(const QString &p)
     QString x = p.trimmed();
     if (x.startsWith(QLatin1Char('~'))) x.replace(0, 1, QDir::homePath());
     if (x.isEmpty()) return QString();
+#ifdef Q_OS_LINUX
+    return QDir::cleanPath(QFileInfo(x).absoluteFilePath());   // 글자의 모양이 다르면 다른 폴더다(consRootOfSource 설명) — 이 경로로 디스크도 본다
+#else
     return QDir::cleanPath(QFileInfo(x).absoluteFilePath()).normalized(QString::NormalizationForm_C);
+#endif
 }
 
-// 보류의 뿌리와 같은 곳인가 — 정체(dev:ino)가 같거나(다른 철자 · 링크) 글자가 같으면. ★ 검토 12회차 — 정체가 달라도 글자가 같으면 같다:
-//   적어 둔 정체는 그때의 것이라 디스크를 뺐다 다시 붙이면 st_dev 가 바뀐다(붙인 차례로 매긴다). 예전엔 정체만 견줘, 다시 붙은 받은
-//   곳(같은 경로)을 보류가 아니라고 보았다. 보류는 감시를 쉬게 하는 쪽이라 넓게 잡는 편이 안전하다
-static bool consSamePath(const QString &a, const QString &idA, const QString &b, const QString &idB)
+// 보류의 뿌리와 같은 곳인가. 글자가 같으면 같다 — 보류는 감시를 쉬게 하는 쪽이라 넓게 잡는 편이 안전하다(검토 12회차). 글자가 다르면(다른 철자 · 링크 ·
+//   다른 이름으로 붙은 디스크) 정체로 견주되, ★ 적어 둔 정체는 볼륨의 고유 번호로 적은 것만 믿는다(검토 15회차). 예전엔 장치 번호(st_dev)로 적어, 디스크 A 를
+//   빼고 B 를 꽂으면 B 가 같은 번호를 받아 B 를 받는 감시가 쉬고, 이어 한 옮기기에서는 B 의 보류가 A 와 겹친다며 버려졌다. 옛 모양(dev:ino)으로
+//   적힌 것은 없는 것으로 본다 — 지금 다시 잰다
+static bool consStoredIs(const QString &stored, const QString &now)
 {
-    if (!idA.isEmpty() && !idB.isEmpty() && idA == idB) return true;
-    return !a.isEmpty() && consNormPath(a) == consNormPath(b);
+    return (stored.startsWith(QLatin1Char('u')) || stored.startsWith(QLatin1Char('n'))) && stored == stablePart(now);
+}
+
+// 둘 다 이 실행에서 잰 것(pathHoldId) — 볼륨 번호가 있으면 그것으로(잰 때가 달라 그 사이 디스크를 갈았을 수 있다), 없으면 장치 번호로
+static bool consSameNow(const QString &a, const QString &b)
+{
+    if (a.isEmpty() || b.isEmpty()) return false;
+    const QString sa = stablePart(a), sb = stablePart(b);
+    if (!sa.isEmpty() && !sb.isEmpty()) return sa == sb;
+    return a.section(QLatin1Char(' '), 0, 0) == b.section(QLatin1Char(' '), 0, 0);
 }
 
 QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, const QString &mode, const QString &target)
@@ -2699,14 +3064,16 @@ QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, 
     QJsonArray allRoots = prevRoots, ids = prevIds;
     for (const QJsonValue &r : roots) {
         const QString np = consNormPath(r.toString());
-        const QString id = pathIdentity(np);
+        const QString id = pathHoldId(np), stable = stablePart(id);
         bool dup = false;
         for (int i = 0; i < allRoots.size() && !dup; ++i) {
-            if (!consSamePath(np, id, allRoots.at(i).toString(), ids.at(i).toString())) continue;
+            const QString old = ids.at(i).toString();
+            const bool sameText = consNormPath(allRoots.at(i).toString()) == np;
+            if (!sameText && !consStoredIs(old, id)) continue;   // 앞 뿌리는 다시 재지 않는다(화면 스레드 — 끊긴 NAS 일 수 있다). 둘 다 두어도 해가 없다
             dup = true;
-            if (ids.at(i).toString().isEmpty() && !id.isEmpty()) ids.replace(i, id);   // 그때 빠져 있던 디스크 — 지금 잰 정체로
+            if (!stable.isEmpty() && old != stable && (old.isEmpty() || sameText)) ids.replace(i, stable);   // 그때 빠져 있던 디스크 · 옛 모양 — 지금 잰 것으로
         }
-        if (!dup) { allRoots.append(r); ids.append(id); }
+        if (!dup) { allRoots.append(r); ids.append(stable); }
     }
     if (allRoots.isEmpty()) return out;
     QJsonArray plats;
@@ -2723,12 +3090,13 @@ QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, 
     return out;
 }
 
-bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey)
+ConsHold consHoldState(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey, const ConsIdOf &idOf)
 {
-    if (holds.isEmpty()) return false;
+    if (holds.isEmpty()) return ConsHold::No;
     const QString cp = consCanonPlatform(platform), np = consNormPath(path);
-    if (np.isEmpty()) return false;
-    const QString idP = pathIdentity(np);
+    if (np.isEmpty()) return ConsHold::No;
+    // 글자로 같은 것부터 — 디스크를 건드리지 않는다. 글자가 다른 뿌리만 정체로 견준다(링크 · 다른 철자)
+    QList<QPair<QString, QString>> rest;   // (뿌리, 적어 둔 정체 — pathStableId)
     for (const QJsonValue &v : holds) {
         const QJsonObject h = v.toObject();
         const QJsonArray plats = h.value(QStringLiteral("platforms")).toArray();
@@ -2736,16 +3104,40 @@ bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QSt
         if (!watchKey.isEmpty() && h.value(QStringLiteral("released")).toArray().contains(watchKey)) continue;
         const QJsonArray roots = h.value(QStringLiteral("roots")).toArray(), ids = h.value(QStringLiteral("ids")).toArray();
         for (int i = 0; i < roots.size(); ++i) {
-            const QString r = roots.at(i).toString();
-            QString idR = i < ids.size() ? ids.at(i).toString() : QString();
-            if (idR.isEmpty()) idR = pathIdentity(consNormPath(r));   // 그때 빠져 있던 디스크 — 지금 다시 잰다
-            if (consSamePath(np, idP, r, idR)) return true;
+            const QString r = consNormPath(roots.at(i).toString());
+            if (r.isEmpty()) continue;
+            if (r == np) return ConsHold::Yes;
+            rest.append(qMakePair(r, i < ids.size() ? ids.at(i).toString() : QString()));
         }
     }
-    return false;
+    if (rest.isEmpty()) return ConsHold::No;
+    bool known = true;
+    const QString idP = idOf(np, false, &known);
+    if (!known) return ConsHold::Unknown;
+    if (idP.isEmpty()) return ConsHold::No;   // 지금 없는 경로 — 글자로만 견준다(위에서 다 보았다)
+    for (const auto &r : std::as_const(rest))
+        if (consStoredIs(r.second, idP)) return ConsHold::Yes;
+    // ★ 적어 둔 정체와 달라도 받은 곳을 지금 다시 재어 본다(검토) — 정체를 적지 못한 뿌리(보류를 달 때 빠져 있던 디스크 · 고유 번호가 없는 볼륨)와
+    //   옛 모양(장치 번호)으로 적힌 뿌리는 여기서만 알아본다. 적어 둔 값으로만 견주면 다른 철자(링크 · 대소문자)로 적은 감시가 옮겨 간 받은 곳을
+    //   처음부터 다시 받았다
+    bool unsure = false;
+    for (const auto &r : std::as_const(rest)) {
+        bool k = true;
+        const QString idR = idOf(r.first, true, &k);
+        if (!k) { unsure = true; continue; }
+        if (consSameNow(idR, idP)) return ConsHold::Yes;
+    }
+    return unsure ? ConsHold::Unknown : ConsHold::No;
 }
 
-// dest 가 보류(moveOnly 면 옮기기 보류만)의 뿌리 <플랫폼>/… 안인가 — 뿌리는 정체(dev:ino)로, 못 보면 글자로 견준다
+bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey)
+{
+    return consHoldState(holds, platform, path, watchKey,
+                         [](const QString &p, bool, bool *known) { *known = true; return pathHoldId(p); }) == ConsHold::Yes;
+}
+
+// dest 가 보류(moveOnly 면 옮기기 보류만)의 뿌리 <플랫폼>/… 안인가 — 뿌리는 글자로, 다르면 적어 둔 정체(볼륨 번호:ino)로 견준다. 뿌리를 지금 재지는
+//   않는다(다른 디스크가 끊긴 NAS 이면 배달이 거기서 멈춘다)
 static bool consHoldsCover(const QJsonArray &holds, const QString &dest, bool moveOnly)
 {
     if (holds.isEmpty()) return false;
@@ -2753,7 +3145,7 @@ static bool consHoldsCover(const QJsonArray &holds, const QString &dest, bool mo
     // 위 폴더마다 정체를 한 번만 잰다(없으면 빈 것 — 글자로 견준다)
     QList<QPair<QString, QString>> ups;   // (경로, 정체)
     for (QString cur = QFileInfo(d).absolutePath(); !cur.isEmpty(); ) {
-        ups.append(qMakePair(cur, pathIdentity(cur)));
+        ups.append(qMakePair(cur, pathHoldId(cur)));
         if (cur == QLatin1String("/")) break;
         const QString up = QFileInfo(cur).absolutePath();
         if (up == cur) break;
@@ -2765,10 +3157,10 @@ static bool consHoldsCover(const QJsonArray &holds, const QString &dest, bool mo
         const QJsonArray plats = h.value(QStringLiteral("platforms")).toArray();
         const QJsonArray roots = h.value(QStringLiteral("roots")).toArray(), ids = h.value(QStringLiteral("ids")).toArray();
         for (int i = 0; i < roots.size(); ++i) {
-            const QString r = roots.at(i).toString();
+            const QString r = consNormPath(roots.at(i).toString());
             const QString idR = i < ids.size() ? ids.at(i).toString() : QString();
             for (const auto &u : ups) {
-                if (!consSamePath(u.first, u.second, r, idR)) continue;
+                if ((r.isEmpty() || u.first != r) && !consStoredIs(idR, u.second)) continue;
                 const QString rest = d.mid(u.first == QLatin1String("/") ? 1 : u.first.size() + 1);
                 const QString first = consCanonPlatform(rest.section(QLatin1Char('/'), 0, 0));
                 if (rest.contains(QLatin1Char('/')) && (plats.isEmpty() ? true : plats.contains(first))) return true;
@@ -2806,6 +3198,12 @@ bool consTwitterDirCurrent(const QString &userDir, const QString &twitterPath)
     return !twId.isEmpty() && pathIdentityChain(userDir).mid(1).contains(twId);   // 자기 자신(…/twitter)이 아니라 그 안
 }
 
+QString consTwitterCheckRoot(const QJsonObject &lastConfig, const QString &formPath)
+{
+    const QString last = lastConfig.value(QStringLiteral("path")).toString().trimmed();
+    return last.isEmpty() ? formPath.trimmed() : last;
+}
+
 QJsonArray consHoldsRelease(const QJsonArray &holds, const QString &runId, const QString &watchKey)
 {
     QJsonArray out;
@@ -2820,6 +3218,14 @@ QJsonArray consHoldsRelease(const QJsonArray &holds, const QString &runId, const
         out.append(h);
     }
     return out;
+}
+
+QRect fitWindowRect(const QRect &frame, const QRect &avail, const QSize &minSize)
+{
+    QRect r(frame.topLeft(), frame.size().boundedTo(avail.size()).expandedTo(minSize));
+    r.moveLeft(qBound(avail.left(), r.left(), qMax(avail.left(), avail.left() + avail.width() - r.width())));
+    r.moveTop(qBound(avail.top(), r.top(), qMax(avail.top(), avail.top() + avail.height() - r.height())));
+    return r;
 }
 
 } // namespace Common

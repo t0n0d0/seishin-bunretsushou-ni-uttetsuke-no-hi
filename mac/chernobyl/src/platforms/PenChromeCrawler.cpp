@@ -107,12 +107,12 @@ QString PenChromeCrawler::findChromeExecutable() const
                    << localAppData + "\\Microsoft\\Edge\\Application\\msedge.exe";
     }
 #else
+    // 우분투 — RealChromeCrawler::findChromeExecutable 과 같은 차례(앱에 든 것 먼저 · snap 크로미움은 넣지 않는다)
     candidates
-        << "/usr/bin/google-chrome"
+        << QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Resources/chromium/chrome-linux64/chrome")
         << "/usr/bin/google-chrome-stable"
-        << "/usr/bin/chromium"
-        << "/usr/bin/chromium-browser"
-        << "/usr/bin/microsoft-edge"
+        << "/usr/bin/google-chrome"
+        << "/usr/bin/microsoft-edge-stable"
         << "/usr/bin/brave-browser";
 #endif
     for (const QString &p : candidates) {
@@ -281,8 +281,17 @@ void PenChromeCrawler::start(std::function<void(bool)> done)
              << "--disable-accelerated-2d-canvas"
              << "--disable-accelerated-video-decode"
              << "--disable-gpu-compositing"
+#ifdef Q_OS_LINUX
+             // ★ --no-zygote 는 넣지 않는다 — 리눅스의 Chrome 은 샌드박스를 켠 채 그것을 받으면 바로 끝난다(샌드박스는 끄지 않는다).
+             //   나머지 둘의 까닭은 RealChromeCrawler::launch 와 같다(Wayland · 잠긴 키링의 창)
+             << "--ozone-platform-hint=auto"
+             << "--class=com.hanishiki.capture"
+             << "--password-store=basic"
+             << "--disable-dev-shm-usage";
+#else
              << "--disable-dev-shm-usage"
              << "--no-zygote";
+#endif
 
         // ★ SingleFile 번들 확장 로드 — 진짜 페이지 캡쳐 (모든 자원 인라인)
         QString sfDir = Common::bundledToolsDir() + "/singlefile_extension";
@@ -307,6 +316,13 @@ void PenChromeCrawler::start(std::function<void(bool)> done)
         m_chromeProc = new QProcess(this);
         m_chromeProc->setProgram(chrome);
         m_chromeProc->setArguments(args);
+#ifdef Q_OS_LINUX
+        {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.remove(QStringLiteral("LD_LIBRARY_PATH"));   // 앱의 라이브러리를 Chrome 에게 물려주지 않는다
+            m_chromeProc->setProcessEnvironment(env);
+        }
+#endif
         m_chromeProc->start();
         if (!m_chromeProc->waitForStarted(5000)) {
             if (m_backend) m_backend->log("Chrome 프로세스 시작 실패", "error", "penmirror");
@@ -370,6 +386,10 @@ void PenChromeCrawler::start(std::function<void(bool)> done)
                 // ★ webdriver 자동화 시그널 숨김 — 모든 새 문서에 사전 주입되는 JS
                 //   --disable-blink-features 플래그 대신 사용 (Chrome 보안 경고 회피)
                 {
+#ifdef Q_OS_LINUX
+                    // 우분투판은 자동화를 감추지 않는다 — 페이지를 켜기만 한다
+                    sendCommand("Page.enable", QJsonObject(), nullptr);
+#else
                     QJsonObject p;
                     p["source"] =
                         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
@@ -377,6 +397,7 @@ void PenChromeCrawler::start(std::function<void(bool)> done)
                         "Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});";
                     sendCommand("Page.enable", QJsonObject(), nullptr);
                     sendCommand("Page.addScriptToEvaluateOnNewDocument", p, nullptr);
+#endif
                 }
                 // Network 자동 활성화
                 if (!m_responseSaveDir.isEmpty()) {

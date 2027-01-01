@@ -32,6 +32,8 @@
 #ifdef Q_OS_MACOS
 #include <objc/objc.h>
 #include <objc/message.h>
+#elif defined(Q_OS_LINUX)
+#include "core/LinuxWindow.h"
 #endif
 
 // 화면에 겹치지 않게 계단식으로 놓는다 — 트랙이 여럿이면 나란히 보려는 것이 목적이다.
@@ -41,6 +43,8 @@ static void snapshotIfAsked(QWidget *w, const QString &key, const QString &tag);
 // 맥: 신호등 단추가 차지하는 왼쪽 자리(본 창 .sidebar-header 와 같은 생각) — 머리줄 글자가 그 밑에 깔리지 않게.
 #ifdef Q_OS_MACOS
 static const int kTrafficLightInset = 78;
+#elif defined(Q_OS_LINUX)
+static const int kTrafficLightInset = 10;      // 단추 셋은 머리줄의 첫 칸으로 들어간다(LinuxTitleButtons)
 #else
 static const int kTrafficLightInset = 12;
 #endif
@@ -76,6 +80,12 @@ TerminalWindow::TerminalWindow(const QString &key, const QString &title, Mode mo
     auto *hl = new QHBoxLayout(m_head);
     hl->setContentsMargins(kTrafficLightInset, 0, 10, 0);
     hl->setSpacing(10);
+#ifdef Q_OS_LINUX
+    if (!LinuxWindow::systemFrame()) {
+        hl->addWidget(new LinuxTitleButtons(m_head), 0);
+        hl->addSpacing(4);
+    }
+#endif
     // 머리줄 제목은 '앱 이름 — ' 를 뗀 짧은 이름. 창 제목(창 메뉴·미션 컨트롤)은 그대로 둔다.
     const int dash = title.indexOf(QStringLiteral(" — "));
     m_title = new QLabel(dash >= 0 ? title.mid(dash + 3) : title, m_head);
@@ -123,13 +133,21 @@ TerminalWindow::TerminalWindow(const QString &key, const QString &title, Mode mo
     // ★ 글꼴 — 맥의 고정폭부터 고른다. 한글·일본어는 CoreText 가 다른 글꼴에서
     //   가져와 그린다(윈도우 콘솔처럼 '?' 로 깨지지 않는다).
     QFont f;
+#ifdef Q_OS_LINUX
+    const QStringList prefer = { "SF Mono", "Ubuntu Mono", "Noto Sans Mono", "DejaVu Sans Mono" };     // 한글 · 일본어는 Qt 가 본고딕에서 가져온다
+#else
     const QStringList prefer = { "SF Mono", "Menlo", "Monaco" };
+#endif
     const QStringList have = QFontDatabase::families();
     for (const QString &name : prefer) {
         if (have.contains(name, Qt::CaseInsensitive)) { f.setFamily(name); break; }
     }
     f.setStyleHint(QFont::Monospace);
+#ifdef Q_OS_LINUX
+    f.setPixelSize(12);      // 맥의 1pt 는 1px, 리눅스의 1pt 는 1.33px — 포인트로 적으면 같은 숫자가 더 크게 나온다
+#else
     f.setPointSize(12);
+#endif
     m_view->setFont(f);
     lay->addWidget(m_view, 1);
 
@@ -139,6 +157,9 @@ TerminalWindow::TerminalWindow(const QString &key, const QString &title, Mode mo
         m_input->setObjectName("termInput");
         m_input->setFont(f);
         m_input->setPlaceholderText(QStringLiteral("여기에 적고 Return — 끝내려면 exit"));
+#ifdef Q_OS_LINUX
+        m_input->setPlaceholderText(QStringLiteral("여기에 적고 Enter — 끝내려면 exit"));
+#endif
         connect(m_input, &QLineEdit::returnPressed, this, [this]() {
             const QString text = m_input->text();
             m_input->clear();
@@ -158,10 +179,17 @@ TerminalWindow::TerminalWindow(const QString &key, const QString &title, Mode mo
     if (!sc) sc = QGuiApplication::primaryScreen();
     if (sc) {
         const QRect a = sc->availableGeometry();
+#ifndef Q_OS_LINUX          // Wayland 의 창은 스스로 자리를 정하지 못한다 — 데스크톱이 겹치지 않게 놓는다
         const int step = 28 * (g_spawned % 8);
         move(a.right() - width() - 40 - step, a.top() + 60 + step);
+#else
+        resize(size().boundedTo(a.size() - QSize(40, 120)));
+#endif
     }
     ++g_spawned;
+#ifdef Q_OS_LINUX
+    LinuxWindow::instance()->adopt(this, QStringLiteral("term:") + key, this, nullptr, m_head->height());
+#endif
 
     setState(Live, mode == Interactive ? QStringLiteral("대화") : QStringLiteral("진행 중"));
     restyle();
@@ -195,19 +223,23 @@ void TerminalWindow::applyTheme(const QJsonObject &pal)
 
 void TerminalWindow::restyle()
 {
-    const QString bg      = tok("bg",            "#FFFFFF", "#16181C");
-    const QString bg2     = tok("bgSecondary",   "#F7F8F9", "#1D2025");
-    const QString bg3     = tok("bgTertiary",    "#EEF0F2", "#262A30");
-    const QString card    = tok("card",          "#FFFFFF", "#1D2025");
-    const QString text    = tok("text",          "#16181C", "#E8EAED");
-    const QString text2   = tok("textSecondary", "#5A6069", "#A0A6AE");
-    const QString text3   = tok("textTertiary",  "#6C717B", "#838A94");
-    const QString border  = tok("border",        "#D8DCE0", "#333840");
-    const QString accent  = tok("accent",        "#2C5FA8", "#6E9FE0");
-    const QString success = tok("success",       "#16693F", "#5FD79A");
-    const QString danger  = tok("danger",        "#C0392B", "#F08B80");
-    const QString warning = tok("warning",       "#9A6700", "#E3B341");
-    const QString stateColor = m_stateKind == Done ? success : (m_stateKind == Stopped ? warning : accent);
+    const QString bg      = tok("bg",            "#F7F5F0", "#1F1E1D");
+    const QString bg2     = tok("bgSecondary",   "#ECE8DF", "#2A2926");
+    const QString bg3     = tok("bgTertiary",    "#ECE8DF", "#2A2926");
+    const QString card    = tok("card",          "#FAF9F5", "#262522");
+    const QString text    = tok("text",          "#1F1E1D", "#F2EFE8");
+    const QString text2   = tok("textSecondary", "#737068", "#A8A49A");
+    const QString text3   = tok("textTertiary",  "#737068", "#A8A49A");
+    const QString border  = tok("border",        "#E2DDD2", "#3A3834");
+    const QString accent  = tok("accent",        "#D97757", "#D97757");
+    const QString success = tok("success",       "#4A7350", "#8DBF8F");
+    const QString danger  = tok("danger",        "#A8423A", "#E58A7F");
+    const QString warning = tok("warning",       "#8A6416", "#D9AE5C");
+    // 도는 중 — 화면의 '강조 글씨'(--accent-txt). 테라코타(accent)는 면의 색이라 글씨로 쓰면 밝은 테마에서 2.87:1 이다(index.html 의 규칙과 같게)
+    const QString accentTxt = tok("accentTxt",   "#1F1E1D", "#F2EFE8");
+    const QString stateColor = m_stateKind == Done ? success : (m_stateKind == Stopped ? warning : accentTxt);
+    // 고른 글 — 밝은 테마는 테라코타 그대로(모래색 바탕과 2.5:1 · 위의 글씨 5.3:1). 밝게 섞은 색은 바탕과 1.18:1 이라 고른 것이 보이지 않았다
+    const QString selection = m_pal.value("dark").toBool() ? QColor(accent).lighter(60).name() : accent;
     Q_UNUSED(danger);
 
     // 창 바탕 = 앱 바탕(--bg). 머리줄도 같은 색이라 신호등 자리와 한 장으로 이어진다(일체형 제목줄).
@@ -229,7 +261,7 @@ void TerminalWindow::restyle()
         "QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}"
         "QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical{background:transparent;}")
         .arg(bg, border, text, text3, stateColor, card, bg3, bg2)
-        .arg(QColor(accent).lighter(m_pal.value("dark").toBool() ? 60 : 185).name()));
+        .arg(selection));
     Q_UNUSED(text2);
     applyNativeChrome();
 }
@@ -255,11 +287,13 @@ void TerminalWindow::applyNativeChrome()
     id appr = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSAppearance")), sel_registerName("appearanceNamed:"), nm);
     reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(win, sel_registerName("setAppearance:"), appr);
-    const QColor bg(tok("bg", "#FFFFFF", "#16181C"));
+    const QColor bg(tok("bg", "#F7F5F0", "#1F1E1D"));
     id color = reinterpret_cast<id (*)(id, SEL, double, double, double, double)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSColor")),
         sel_registerName("colorWithSRGBRed:green:blue:alpha:"), bg.redF(), bg.greenF(), bg.blueF(), 1.0);
     reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(win, sel_registerName("setBackgroundColor:"), color);
+#elif defined(Q_OS_LINUX)
+    if (auto *b = findChild<LinuxTitleButtons *>()) b->setDark(m_pal.value("dark").toBool());
 #endif
 }
 

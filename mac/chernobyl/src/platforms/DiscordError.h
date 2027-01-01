@@ -20,6 +20,9 @@
 
 inline QString describeDiscordError(const HttpResponse &resp)
 {
+    if (resp.statusCode <= 0)
+        return QStringLiteral("디스코드에 연결하지 못했습니다") + (resp.error.isEmpty() ? QString() : QStringLiteral(" — ") + resp.error);
+
     const QJsonObject o = QJsonDocument::fromJson(resp.data).object();
     const int    code = o.value("code").toInt(-1);
     const QString msg = o.value("message").toString();

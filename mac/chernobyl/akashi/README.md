@@ -23,14 +23,16 @@ python3 akashi/iso.py start                       # 격리 사본 하나 띄우�
 | 공구 | 하는 일 | 앱 | 바깥 |
 |---|---|---|---|
 | `inspect_all.py` | 정기 점검 — 사본을 띄워 아래 화면 점검을 차례로 돌리고 표로 알림 | 사본 | — |
-| `tests/run_all.py` | 기능 시험 아홉 — 캡처 Chrome 정리 · 종료 · 옛 트위터 보기 · 이어받기 · 저장 방식 · 크롤러 · 끝까지 기록 · 정리하기 · SingleFile ([기능시험](docs/기능시험.md)) | 사본 | — |
+| `tests/run_all.py` | 기능 시험 — 캡처 Chrome 정리 · 종료 · 옛 트위터 보기 · 이어받기 · 저장 방식 · 크롤러 · 끝까지 기록 · 정리하기 · 합치기 · 트위터 · 블루스카이 · 수집 깃발 · 창 두 개 · SingleFile 등 서른여덟 가지 ([기능시험](docs/기능시험.md)) | 사본 | — |
 | `bench/spa_record.py` | 끝까지 기록 벤치 — 앱의 도우미(`resources/tools/crawl_record.py`)로 실제 사이트를 받아 정답과 견줌. 정답은 `bench/misskey_truth.py`(미스키 공개 API). 받은 것은 시험 뒤 지운다 | 없음 | ↗ |
 | `iso.py` | 격리 사본 띄우기 · 끄기 · 상태 · 기록 (빌드본을 APFS 복제해서 띄움) | 사본 | — |
 | `check_console.py` | 새로 고침 뒤 모든 탭 · 설정 묶음의 JS 예외 · console.error | 사본 | — |
-| `check_layout.py` | 5폭 × 15화면 — 모드 · 열 · 시작 단추 · 옆넘침 · 잘림 · 대상 줄 높이 | 사본 | — |
-| `check_adapt.py` | 자동 배치 아홉 가지 — 좁음 자동 전환 · 완료 점 · 패널 접기·끌기 · 3열 | 사본 | — |
+| `check_layout.py` | 폭 6가지 × 화면 17개 — 모드 · 열 · 시작 단추 · 옆넘침 · 잘림 · 대상 줄 높이 | 사본 | — |
+| `check_adapt.py` | 자동 배치 열여섯 가지 — 좁음 자동 전환 · 완료 점 · 패널 접기·끌기 · 3열 · 핸드폰 폭의 아래 단추 · 채널 시트와 대화 상자(알림 띠를 일부러 띄운 채 · 창 끌기 자리에 든 단추도 눌리는가) | 사본 | — |
+| `check_contrast.py` | 글자 대비 — 그려진 모든 글자와 그 밑 바탕의 밝기 비(탭 전부와 대화 상자 여덟 × 두 테마 × 375 · 1180px) | 사본 | — |
 | `check_forms.py` | 폼 저장 — 바뀐 칸만 · 합치기 · 모든 창 알림 · 포커스 칸 보호 | 사본 | — |
 | `shots.py` | 탭 × 폭 × 테마 그림과 한눈에 보는 `contact.html` | 사본 | — |
+| `check_x.py` | X 가 바뀌었는지 — 서명 · 앱이 쓰는 요청 번호 열둘 · 새 플래그 · 손님 요청 두 번(로그인하지 않는다 · 10초쯤). X 쪽을 고치기 전과 판을 내기 전에 | 없음 | ↗ |
 | `hotfix_lab.py` | 고침 꾸러미 실험실 — 서명 · 바꿔치기 · 판 번호 여덟 가지를 앱에 먹여 봄 | 사본 | — |
 | `drag_watch.py` | 창 끌기 — 사람이 끄는 동안 `[창 끌기]` 기록을 보여 주고 요약 | 사본 | — |
 | `doctor.py` | 정비 점검 — 서명 · 번들 도구 · 파이썬 모듈 · 아키텍처 · 자원 · 자료 폴더 (읽기만) | 없음 | — |
@@ -49,7 +51,7 @@ python3 akashi/iso.py start                       # 격리 사본 하나 띄우�
 |---|---|
 | [정비수칙](docs/정비수칙.md) | 지킬 것 — 비밀 · 허락 · 사용자의 앱 · 이름으로 죽이지 않기 · 빌드·설치·판 순서 |
 | [수리법](docs/레시피.md) | 증상 → 확인 → 고치기 → 다시 확인 |
-| [기능시험](docs/기능시험.md) | 기능을 실제로 돌리는 시험 다섯 — 살피는 것 · 생긴 까닭 · 옛 판과 견주기 · 시험 더하기 |
+| [기능시험](docs/기능시험.md) | 기능을 실제로 돌리는 시험 — 살피는 것 · 생긴 까닭 · 옛 판과 견주기 · 시험 더하기 |
 | [화면배치](docs/화면배치.md) | 액자 · 벽돌 쌓기 · 자동 배치 세 단계 · 대상 한 줄 |
 | [창끌기](docs/창끌기.md) | 창 서버에 맡기는 끌기와 확인법 |
 | [폼저장](docs/폼저장.md) | 창이 여럿일 때 계정이 지워지던 것과 지금의 규칙 |
@@ -65,6 +67,17 @@ python3 akashi/iso.py start                       # 격리 사본 하나 띄우�
 - 비밀은 이름과 길이만. 경로는 `paths.short()` 로. 사람 이름을 박지 않는다.
 - 바깥으로 나가는 일은 묻고, `--dry-run` 을 둔다.
 - 올리기 전에 `privacy_scan.py`.
+
+## 우분투에서
+
+`iso.py` · `inspect_all.py` · `check_*.py` · `shots.py` · `tests/run_all.py` 가 우분투판에서도 돈다. 앱은 `/opt/hanishiki`, 없으면
+`linux/out/stage/opt/hanishiki` 다. 번들을 복제하지 않고 홈 · XDG 폴더 · TMPDIR 만 떼어 낸다(앱은 제 폴더에 쓰지 못한다).
+파이썬은 번들의 것으로 부른다 — 시스템 파이썬에는 httpx · openpyxl 이 없다.
+
+    /opt/hanishiki/Resources/python_env/bin/python3 -B mac/chernobyl/akashi/tests/run_all.py
+    linux/ci-session.sh --size 2560x1600 --scale 2 -- <위의 명령>      # 모니터 없는 GNOME 세션 안에서(러너)
+
+서명 · DMG · Mach-O 를 보는 공구(`install` · `release` · `arch_gate` · `doctor` · `hotfix_lab` 의 서명)는 맥에서만 쓴다.
 
 ## 윈도우에서
 

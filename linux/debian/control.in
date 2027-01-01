@@ -1,0 +1,25 @@
+# .deb 의 control 이 될 틀 — build-deb.sh 가 @…@ 를 채우고 # 줄을 지운다.
+#   @SHLIBS@ 에는 링크된 라이브러리의 꾸러미가 들어간다(dpkg-shlibdeps). 그 뒤의 것은 도는 중에 부르는 것이라 손으로 적는다:
+#     ca-certificates  HTTPS 의 인증서          perl        exiftool(사진 정보)
+#     libssl3t64       Qt 가 도는 중에 여는 TLS   libgtk-3-0t64 · libnss3 · libasound2t64   Chrome 이 도는 중에 여는 것
+#     libegl1 · libgl1 창을 합성하는 OpenGL       libxcb-cursor0  X11(XWayland)로 물러설 때     xdg-utils  기본 앱으로 열기
+#     apparmor         샌드박스를 여는 프로필      libdbus-1-3  Qt 가 도는 중에 여는 D-Bus(알림 · 한글 입력 · 어두운 화면)
+#     curl             팬박스 수집기가 부른다     procps · lsof  돌고 있는 도우미와 열린 포트를 살핀다
+#     unzip            내려받은 묶음을 푼다          libglib2.0-bin  gio — 서버(WebDAV · SFTP)를 파일 앱처럼 붙인다
+#   Recommends 는 우분투 데스크톱에 이미 있는 것뿐이다 — 없어도 앱은 뜬다(일본어 · 한국어 글꼴, 파일 앱의 미리보기, 저장 창, 서버 연결).
+Package: hanishiki
+Version: @VERSION@
+Architecture: amd64
+Maintainer: ishikawa-Illusion <noreply@hanishiki.invalid>
+Installed-Size: @SIZE@
+Depends: @SHLIBS@, ca-certificates, perl, xdg-utils, libssl3t64, libgtk-3-0t64, libnss3, libasound2t64, libegl1, libgl1, libxcb-cursor0, libdbus-1-3, apparmor, curl, procps, lsof, unzip, libglib2.0-bin
+Recommends: fonts-noto-cjk, xdg-desktop-portal, gvfs-backends, gvfs-fuse
+Section: net
+Priority: optional
+Description: ハンイシキ — 웹의 글과 사진 · 영상을 내 폴더에 모아 두는 앱
+ X(트위터) · 블루스카이 · 유튜브 · 니코니코 등에서 글과 사진 · 영상을 받아
+ 내 폴더에 정리해 둡니다. 앱 목록에서 한이시키(ハンイシキ)를 찾아 켭니다.
+ .
+ Qt · Chrome for Testing · 파이썬 · ffmpeg 등 필요한 것이 모두 들어 있어
+ /opt/hanishiki 한 곳에만 깔립니다. 모은 자료와 설정은 홈 폴더에 두며,
+ 이 꾸러미를 지워도 그대로 남습니다.

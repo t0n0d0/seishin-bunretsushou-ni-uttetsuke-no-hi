@@ -59,7 +59,10 @@ public:
     QString proxyServerUsed() const { return m_proxyServerUsed; }   // 이 Chrome 이 뜬 출구(빈 값 = 직접)
 
     // 1) Chrome 시작 + CDP 연결 (콜백 ok=true면 성공)
+    //    콜백은 꼭 한 번 온다 — 붙기 전에 stop() 하면 그 자리에서 false 로. stop() 한 뒤에는 다시 start() 할 수 있다.
     void start(std::function<void(bool)> done);
+    // 마지막 start · navigate 가 안 된 까닭(없으면 빈 글)
+    QString problem() const { return m_problem; }
 
     // 2) URL로 이동 + onLoad 콜백
     void navigate(const QString &url, std::function<void(bool)> done);
@@ -114,8 +117,14 @@ public:
     void setBypassCsp(bool on);
     void reloadPage();
 
-    // 종료
-    void stop();
+    // 15) 페이지가 띄우는 알림 창(alert · confirm)을 바로 닫고 그 글을 남긴다. 닫지 않으면 페이지가 그 자리에 서서 아무 명령에도 답하지 않는다.
+    //     사용자가 그 창에서 로그인하기도 하는 캡처 Chrome 은 켜지 않는다(알림을 봐야 한다).
+    void setDismissDialogs(bool b) { m_dismissDialogs = b; }
+    QString dialogText() const { return m_dialogText; }
+
+    // 종료 — Chrome 이 끝나기를 길어야 3초 기다린다(그동안 메인 스레드가 멈춘다)
+    //   gone 을 주면 기다리지 않고 돌아오고, Chrome 이 정말 끝난 뒤 그것을 한 번 부른다. 그 사이 이 객체를 지워도 된다.
+    void stop(std::function<void()> gone = nullptr);
     bool isReady() const { return m_ready; }
 
     // 캡처된 응답을 디스크에 저장하기 시작 (start 후 enableNetwork 자동 호출)
@@ -137,7 +146,13 @@ public:
     static QString findChromeExecutable();
 
 private:
-    QString resolveDebuggerWsUrl(int port) const;  // /json/version 파싱
+    void launch(const QString &chrome, bool attach);
+    void askPageSocket(std::function<void(const QString &wsUrl)> then);   // /json/list 에 한 번 묻는다
+    void askLater();
+    void notYet();
+    void openSocket(const QString &wsUrl);
+    void startFailed(const QString &why);
+    void finishStart(bool ok);
     int sendCommand(const QString &method, const QJsonObject &params,
                     std::function<void(const QJsonValue &result, const QJsonValue &error)> cb);
     void handleEvent(const QString &method, const QJsonObject &params);
@@ -150,6 +165,12 @@ private:
     int m_debugPort = 9223;
     bool m_useUserProfile = false;
     bool m_ready = false;
+    std::function<void(bool)> m_startDone;   // 아직 답하지 않은 start 의 콜백
+    int m_startRound = 0;                    // stop() 마다 오른다 — 앞 시작의 답 · 타이머가 다음 시작을 건드리지 않게
+    int m_probes = 0;                        // 이번 시작에서 헛물은 횟수
+    QString m_problem;
+    bool m_dismissDialogs = false;
+    QString m_dialogText;                    // 마지막으로 닫은 알림 창의 글
     int m_nextCmdId = 1;
     QMap<int, std::function<void(const QJsonValue &, const QJsonValue &)>> m_pendingCmds;
     void failAllPending(const QString &why);   // 기다리던 CDP 명령을 모두 오류로 끝낸다(끊김 · 탭이 떨어짐 · 죽음)
@@ -164,6 +185,6 @@ private:
     QString m_responseSaveDir; // Network 응답 저장 디렉토리
     QStringList m_capturedRespFiles;
 
-    // requestId → URL/method 매핑 (Network.requestWillBeSent에서 채움)
-    QMap<QString, QJsonObject> m_requestMeta;
+    // 저장할 JSON 응답 가운데 본문이 아직 다 오지 않은 것 (requestId → 응답)
+    QMap<QString, QJsonObject> m_awaitedBodies;
 };

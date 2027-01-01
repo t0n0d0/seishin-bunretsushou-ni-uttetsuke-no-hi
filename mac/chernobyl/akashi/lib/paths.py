@@ -25,7 +25,32 @@ DATA_DIR_NAME = "Hanishiki"          # ~/Library/Application Support/<이름>
 CONFIG_NAME = "hanishiki_config.json"
 
 
+LINUX = sys.platform.startswith("linux")
+# 우분투판 — '앱' 은 .app 번들이 아니라 /opt/hanishiki 모양의 폴더다(bin/Hanishiki · Resources/ — linux/build-deb.sh).
+LINUX_INSTALLED = Path("/opt/hanishiki")
+LINUX_STAGE = REPO / "linux" / "out" / "stage" / "opt" / "hanishiki"
+
+
+def resources(app) -> Path:
+    """앱의 자원 폴더(html · tools · python_env …) — 두 판의 안쪽 모양은 같다."""
+    return Path(app) / "Resources" if LINUX else Path(app) / "Contents" / "Resources"
+
+
+def programs(app) -> Path:
+    """실행 파일들(앱 · ffmpeg · ffprobe · deno)이 있는 폴더."""
+    return Path(app) / "bin" if LINUX else Path(app) / "Contents" / "MacOS"
+
+
 def info_plist(app) -> dict:
+    if LINUX:       # Info.plist 가 없다 — 같은 칸을 폴더에서 읽어 준다
+        if not (programs(app) / "Hanishiki").is_file() or not (resources(app) / "html").is_dir():
+            return {}
+        try:
+            ver = (resources(app) / "VERSION").read_text("utf-8").strip()
+        except OSError:
+            ver = "?"
+        return {"CFBundleIdentifier": "com.hanishiki.app", "CFBundleExecutable": "Hanishiki",
+                "CFBundleShortVersionString": ver, "CFBundleVersion": ver}
     try:
         with open(Path(app) / "Contents" / "Info.plist", "rb") as f:
             return plistlib.load(f)
@@ -43,7 +68,7 @@ def is_our_app(app) -> bool:
 
 def exe_of(app) -> Path:
     name = info_plist(app).get("CFBundleExecutable") or Path(app).stem
-    return (Path(app) / "Contents" / "MacOS" / name).resolve()
+    return (programs(app) / name).resolve()
 
 
 def version_of(app) -> str:
@@ -57,6 +82,8 @@ BUILD_DIRS = {"arm64": "build", "x86_64": "build-x86_64"}
 
 
 def find_build_app(arch: str = "arm64"):
+    if LINUX:       # 깔린 것 먼저 — 샌드박스를 여는 AppArmor 프로필이 그 자리에만 듣는다
+        return next((p for p in (LINUX_INSTALLED, LINUX_STAGE) if is_our_app(p)), None)
     for c in sorted(glob.glob(str(CHERNOBYL / BUILD_DIRS.get(arch, "build") / "*.app"))):
         if is_our_app(c):
             return Path(c)
@@ -65,6 +92,8 @@ def find_build_app(arch: str = "arm64"):
 
 def build_apps() -> list:
     """두 판의 빌드본(있는 것만) — 설치본 · 켜진 앱 찾기에서 뺄 때 쓴다."""
+    if LINUX:
+        return [LINUX_STAGE.resolve()] if is_our_app(LINUX_STAGE) else []
     return [b.resolve() for b in (find_build_app(k) for k in BUILD_DIRS) if b is not None]
 
 
@@ -79,7 +108,7 @@ def running_apps() -> list:
     for name in ("Hanishiki", "Miyo", "Predormition"):
         for pid in proc.pids_named(name):
             exe = proc.pid_path(pid)
-            app = next((q for q in Path(exe or "/").parents if q.suffix == ".app"), None)
+            app = Path(exe or "/").parent.parent if LINUX else next((q for q in Path(exe or "/").parents if q.suffix == ".app"), None)
             if not app or not is_our_app(app) or "akashi-iso" in str(app):
                 continue
             if app.resolve() in builds:      # ★ 인텔판 빌드본(build-x86_64/)도 설치본이 아니다
@@ -92,7 +121,7 @@ def running_apps() -> list:
 def find_installed_apps() -> list:
     """켜져 있는 것 먼저, 그다음 /Applications · ~/Applications · ~/Documents(사용자가 쓰는 곳) 의 설치본. 외장 디스크는 보지 않는다."""
     home = real_home()
-    pats = ["/Applications/*.app", str(home / "Applications" / "*.app"), str(home / "Documents" / "*.app")]
+    pats = [str(LINUX_INSTALLED)] if LINUX else ["/Applications/*.app", str(home / "Applications" / "*.app"), str(home / "Documents" / "*.app")]
     env = os.environ.get("HANISHIKI_APP")
     out = [Path(env)] if env and is_our_app(env) else []
     builds = build_apps()
@@ -121,7 +150,7 @@ def data_dir(home=None) -> Path:
 
 
 def bundled_python(app):
-    p = Path(app) / "Contents" / "Resources" / "python_env" / "bin" / "python3"
+    p = resources(app) / "python_env" / "bin" / "python3"
     return p if p.exists() else None
 
 

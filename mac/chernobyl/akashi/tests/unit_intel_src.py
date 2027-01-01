@@ -406,14 +406,80 @@ def nested_sign_behaviour() -> None:
         (fw / "Versions" / "Current").symlink_to("A")
         for n in ("F", "Resources", "Helpers"):
             (fw / n).symlink_to("Versions/Current/" + n)
-        r = subprocess.run(["/bin/bash", str(CHERNOBYL / "codesign_app.sh"), str(app)], capture_output=True, text=True,
-                           env=dict(os.environ, SIGN_ID="-", ALLOW_ADHOC="1", STRICT_SIGN="1"), timeout=300)
+        # 홑 파일들 — 빌드에서는 넷씩 동시에 서명한다. 이름이 별난 것(빈칸 · 한글 · 일본어 · file 의 '여러 아키텍처' 줄과 닮은 것)도 빠짐없이
+        plain = [app / "Contents" / d / n for d, n in (
+            ("Frameworks", "liba.dylib"), ("Frameworks", "lib b.dylib"), ("Frameworks", "라이브러리.dylib"), ("Frameworks", "ドラマ.dylib"),
+            ("Resources/tools", "t1"), ("Resources/tools", "t2 (for architecture x86_64)"), ("Resources/tools/깊은 곳", "t3.so"),
+            ("PlugIns/x", "p1.dylib"), ("MacOS", "helper"))]
+        for q in plain:
+            exe(q)
+        (app / "Contents" / "Resources" / "글.txt").write_text("Mach-O 라고 적힌 보통 글")
+        signed = lambda q: subprocess.run(["codesign", "--verify", "--strict", str(q)], capture_output=True, timeout=60).returncode == 0
+        env = dict(os.environ, SIGN_ID="-", ALLOW_ADHOC="1")
+        sign = lambda **kw: subprocess.run(["/bin/bash", str(CHERNOBYL / "codesign_app.sh"), str(app)], capture_output=True, text=True,
+                                           env=dict(env, **kw), timeout=300)
+        # 빌드 안의 CMake 서명은 건너뛴다 — 다만 마지막의 엄격한 서명(STRICT_SIGN=1)은 그 값이 남아 있어도 한다
+        r = sign(HANISHIKI_BUILD_SIGNS_LATER="1")
+        check(r.returncode == 0 and "VERIFIED OK" not in r.stdout and not any(signed(q) for q in plain),
+              "codesign_app: 빌드 도중의 서명은 건너뛴다 — 'VERIFIED OK' 도 찍지 않는다 (%d)" % r.returncode)
+        r = sign(STRICT_SIGN="1", HANISHIKI_BUILD_SIGNS_LATER="1")
         out = r.stdout + r.stderr
+        miss = [q.name for q in plain if not signed(q)]
+        check(r.returncode == 0 and "홑 파일 %d개를 넷씩" % len(plain) in out and not miss,
+              "codesign_app: 홑 파일 %d개를 동시에 서명 — 별난 이름도 빠짐없이 (%d · 빠진 것 %s)" % (len(plain), r.returncode, miss or "없음"))
         ok_c = subprocess.run(["codesign", "--verify", "--strict", str(c)], capture_output=True, timeout=60).returncode == 0
         ok_h = subprocess.run(["codesign", "--verify", "--strict", str(h)], capture_output=True, timeout=60).returncode == 0
         check(r.returncode == 0 and ok_c and ok_h and "Resources 안 번들 모두 검증됨" in out,
               "codesign_app: Resources 안 Chrome 꼴 번들을 안쪽부터 서명 · STRICT 검증 통과 (%d · C %s · H %s)"
               % (r.returncode, ok_c, ok_h))
+        # 한꺼번에 훑기가 안 되면(도구 실패) 예전 방식으로 — 그래도 모두 서명된다
+        fake = Path(td) / "bin"
+        fake.mkdir()
+        (fake / "file").write_text('#!/bin/bash\nfor a in "$@"; do [ "$a" = "-0" ] && exit 3; done\nexec /usr/bin/file "$@"\n')
+        (fake / "file").chmod(0o755)
+        for q in plain:
+            subprocess.run(["codesign", "--remove-signature", str(q)], capture_output=True, timeout=30)
+        r = sign(STRICT_SIGN="1", PATH="%s:%s" % (fake, os.environ.get("PATH", "/usr/bin:/bin")))
+        out = r.stdout + r.stderr
+        miss = [q.name for q in plain if not signed(q)]
+        check(r.returncode == 0 and "예전처럼 하나씩" in out and not miss,
+              "codesign_app: 한꺼번에 못 훑으면 하나씩 — 빠진 것 없음 (%d · 빠진 것 %s)" % (r.returncode, miss or "없음"))
+        # 시간 도장 — 도장 없이 서명된 파일이 하나라도 있으면 멈추는가. 인증서 · 도장 서버 대신 가짜 codesign: 신원을 임시 서명으로 바꾸고,
+        #   --timestamp 로 서명한 파일을 장부에 적어 두었다가 -dvv 에 'Timestamp=' 줄로 답한다. $AK_MISS 라는 이름의 파일만 적지 않는다.
+        #   ★ '예전처럼 하나씩' 으로 돌아간 길에서도 세는지가 요점이다 — 예전엔 거기서 세지 않아 'VERIFIED OK' 가 됐다(r59 검토)
+        book = Path(td) / "stamped.txt"
+        ts = Path(td) / "ts"
+        ts.mkdir()
+        (ts / "codesign").write_text("""#!/bin/bash
+case " $* " in *" -dvv "*)
+    for f in "$@"; do [ -e "$f" ] || continue; echo "Executable=$f" >&2; grep -qxF "$f" '%(b)s' 2>/dev/null && echo "Timestamp=Dec 23, 2026" >&2; done
+    exit 0 ;; esac
+out=(); prev=""; stamp=0; signing=0
+for a in "$@"; do
+    case "$prev" in --sign|-s) out+=("-"); prev=""; signing=1; continue ;; esac
+    prev="$a"; [ "$a" = "--timestamp" ] && { stamp=1; continue; }
+    out+=("$a")
+done
+/usr/bin/codesign "${out[@]}" || exit $?
+[ "$signing$stamp" = "11" ] && [ "$(basename "$prev")" != "${AK_MISS:-}" ] && printf '%%s\n' "$prev" >> '%(b)s'
+exit 0
+""" % {"b": book})
+        (ts / "codesign").chmod(0o755)
+        base = os.environ.get("PATH", "/usr/bin:/bin")
+        for how, path in (("넷씩 동시에", "%s:%s" % (ts, base)), ("하나씩", "%s:%s:%s" % (ts, fake, base))):
+            for miss_name in ("", "lib b.dylib"):
+                book.write_text("")
+                r = subprocess.run(["/bin/bash", str(CHERNOBYL / "codesign_app.sh"), str(app)], capture_output=True, text=True, timeout=300,
+                                   env=dict(os.environ, SIGN_ID="A" * 40, STRICT_SIGN="1", PATH=path, AK_MISS=miss_name))
+                out = r.stdout + r.stderr
+                slow = "예전처럼 하나씩" in out
+                if miss_name:
+                    check(r.returncode == 1 and slow == (how == "하나씩") and "시간 도장이 없는 실행 파일이 있습니다" in out
+                          and "[codesign]    Contents/Frameworks/lib b.dylib" in out and "VERIFIED OK" not in out,
+                          "codesign_app: 도장 없는 파일 하나 — %s 서명한 길에서 멈추고 이름을 댄다 (%d)" % (how, r.returncode))
+                else:
+                    check(r.returncode == 0 and slow == (how == "하나씩") and "모두 시간 도장이 있습니다" in out and "VERIFIED OK" in out,
+                          "codesign_app: 모두 도장이 있으면 통과 — %s 서명한 길 (%d · %s)" % (how, r.returncode, out.strip().splitlines()[-1][-60:]))
         # 서명 뒤에 안쪽 Helper 를 깨면 STRICT 검증이 잡는가 — 메인 --deep 은 이것을 자료로만 본다
         (h / "Contents" / "MacOS" / "H (GPU)").write_bytes((h / "Contents" / "MacOS" / "H (GPU)").read_bytes() + b"x")
         deep = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], capture_output=True, timeout=60)
@@ -575,7 +641,10 @@ def main() -> int:
           "codesign_app: Resources 안 번들을 안쪽부터(-depth) · STRICT_SIGN 이면 남은 실패 · 안쪽 검증 실패에 멈춘다")
     check("--timestamp" in cs and "NO_TIMESTAMP" in cs, "codesign_app: 빌드는 시간 도장을 받는다(못 받으면 멈춤 · NO_TIMESTAMP 로만 끈다)")
     for b in ("build.sh", "build-x86_64.sh"):
-        check("STRICT_SIGN=1 bash" in (CHERNOBYL / b).read_text(encoding="utf-8"), "%s: STRICT_SIGN=1 로 서명한다" % b)
+        bt = (CHERNOBYL / b).read_text(encoding="utf-8")
+        check("STRICT_SIGN=1 bash" in bt, "%s: STRICT_SIGN=1 로 서명한다" % b)
+        check(-1 < bt.find("HANISHIKI_BUILD_SIGNS_LATER=1 cmake --build") < bt.find("STRICT_SIGN=1 bash"),
+              "%s: 빌드 도중에는 서명하지 않고 끝에서 한 번만 한다" % b)
     check('env.insert("PIP_PREFER_BINARY", "1")' in cm and not guarded(cm, '"PIP_PREFER_BINARY"', "__x86_64__"),
           "Common: pip 은 휠을 먼저(PIP_PREFER_BINARY) — 두 판 모두")
     check("metadataChangeTime()" in sr, "SelfRepair: 재서명 건너뛰기 열쇠에 ctime(다시 깔면 바뀐다)")

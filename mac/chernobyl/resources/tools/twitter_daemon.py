@@ -19,6 +19,9 @@ import time
 import subprocess
 import platform
 
+# HANISHIKI-LINUX — 우분투 갈래가 들어 있다(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
+_LINUX = platform.system() == "Linux"
+
 
 # ── GraphQL hash auto-repair ──────────────────────────────────────────────
 # X.com rotates GraphQL queryIds every few weeks. When we get 404,
@@ -40,8 +43,9 @@ ENDPOINT_NAMES = [
 #   이름을 받아 경로를 다시 조립하는 한 이 고장은 계속 돌아온다.
 #   → 앱이 완성된 경로를 HANISHIKI_DATA_DIR 로 넘겨 준다. 그것만 쓴다.
 _app_name = os.environ.get("HANISHIKI_APP_NAME") or os.environ.get("MIYO_APP_NAME") or "Hanishiki"
-_data_dir = os.environ.get("HANISHIKI_DATA_DIR") or os.path.join(
-    os.path.expanduser("~"), "Library", "Application Support", _app_name)
+_data_dir = os.environ.get("HANISHIKI_DATA_DIR") or (
+    os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), _app_name) if _LINUX
+    else os.path.join(os.path.expanduser("~"), "Library", "Application Support", _app_name))
 _hash_cache_path = os.path.join(_data_dir, "graphql_hashes.json")
 os.makedirs(_data_dir, exist_ok=True)
 
@@ -406,31 +410,41 @@ def _scan_js_for_hashes(js_text, hashes):
     return added
 
 
-# ★ 지연(lazy) chunk 가운데 빠진 op(Bookmarks·Favoriters·Retweeters 등)를 담을 만한 이름만 받는다.
-#   어느 chunk 가 그걸 담는지는 확실치 않으므로(bundle.Bookmarks 엔 없다 — shared~ 합본으로 보인다) 상한을 둬
-#   틀린 짐작이어도 공개 요청 몇 번만 낭비하게 한다.
-_LAZY_KEEP = re.compile(r'Bookmark|UserLists|ListHandler|Communit|HomeTimeline|Conversation|Favoriter|Retweeter')
+# ★ main.js 에 없는 작업은 그것을 쓰는 화면의 지연(lazy) chunk 에 있다. X 의 묶음 이름은 그 chunk 를 함께 쓰는 화면들을
+#   '~' 로 이은 것이라(shared~bundle.BookmarkFolders~bundle.Bookmarks~bundle.History), 화면 이름이 든 chunk 만 보면 된다 — 작업마다 두셋이다.
+#   예전엔 이름이 비슷한 chunk 를 지도에 적힌 차례로 여덟 개만 받아 봤다. 후보 27개 가운데 맞는 것은 21번째였고 좋아요 · 리트윗한
+#   유저의 것은 후보에도 없어, X 가 번호를 바꾸면 북마크 · 좋아요한 유저 · 리트윗한 유저 · 리스트가 스스로 고쳐지지 않았다
+#   (2026-12-31 공개 번들로 확인). HomeTimeline 들은 앱이 쓰지 않고, 커뮤니티의 작업은 X 의 번들에서 사라졌다 — 찾지 않는다.
+_LAZY_ROUTES = {
+    "Bookmarks": ("bundle.Bookmarks",),
+    "Favoriters": ("bundle.TweetActivity", "bundle.TweetEditHistory"),
+    "Retweeters": ("bundle.TweetActivity", "bundle.TweetEditHistory"),
+    "ListLatestTweetsTimeline": ("JetfuelWrapper", "loader.ListHandler", "bundle.UserLists"),
+}
 
 
-def _lazy_chunk_urls(html, limit=8):
-    """HTML 의 chunk 지도에서 '지연 로드' 번들 URL 을 푼다(r57 P4 iii). [(id, name, url), …], keep 정규식·최대 limit 개.
+def _lazy_ops(name, missing=None):
+    """이 이름의 chunk 가 담고 있을 만한 작업들(missing 을 주면 그 가운데서)"""
+    parts = name.split("~")
+    return [op for op in (_LAZY_ROUTES if missing is None else missing)
+            if any(r in parts for r in _LAZY_ROUTES.get(op, ()))]
+
+
+def _lazy_chunk_urls(html, limit=16, missing=None):
+    """HTML 의 chunk 지도에서 빠진 작업을 담고 있을 만한 번들 URL 을 푼다(r57 P4 iii). [(id, name, url), …], 최대 limit 개.
     이름: [,{]<id>:"(bundle|shared~|loader)…"  (이름에 '~' 를 허용 — shared~bundle.A~bundle.B 같은 합본 chunk)
     해시: [,{]<id>:"[0-9a-f]{8,}"
-    → https://abs.twimg.com/responsive-web/client-web/<name>.<hash>a.js"""
+    → https://abs.twimg.com/responsive-web/client-web/<name>.<hash>a.js
+    차례: 작업은 여러 화면이 나눠 쓰는 합본(shared~)에 있는 것이 보통이라 그것부터, 이어진 화면이 적은 것부터."""
     names = {}
     for cid, cname in re.findall(r'[,{](\d+):"((?:bundle|shared~|loader)[^"]*)"', html):
         names.setdefault(cid, cname)
     hashes = {}
     for cid, h in re.findall(r'[,{](\d+):"([0-9a-f]{8,})"', html):
         hashes.setdefault(cid, h)
-    out = []
-    for cid, cname in names.items():
-        if not _LAZY_KEEP.search(cname):
-            continue
-        h = hashes.get(cid)
-        if not h:
-            continue
-        out.append((cid, cname, f"https://abs.twimg.com/responsive-web/client-web/{cname}.{h}a.js"))
+    out = [(cid, cname, f"https://abs.twimg.com/responsive-web/client-web/{cname}.{hashes[cid]}a.js")
+           for cid, cname in names.items() if hashes.get(cid) and _lazy_ops(cname, missing)]
+    out.sort(key=lambda c: (not c[1].startswith("shared~"), c[1].count("~")))
     return out[:limit]
 
 
@@ -521,12 +535,12 @@ async def fetch_current_hashes(http_client, user_agent, auth_token=None, ct0=Non
         except Exception:
             continue
 
-    # ★ P4(iii): main.js 뒤에도 빠진 op 는 HTML 의 chunk 지도에서 지연 chunk 를 풀어 쿠키 없이 받는다(최대 8개).
-    #   어느 chunk 가 Bookmarks·Favoriters·Retweeters 를 담는지는 확실치 않다 — 못 찾으면 공개 요청 몇 번만 쓰고 만다.
-    if any(n not in hashes for n in ENDPOINT_NAMES):
-        for cid, cname, curl in _lazy_chunk_urls(html, limit=8):
-            if all(n in hashes for n in ENDPOINT_NAMES):
-                break
+    # ★ P4(iii): main.js 뒤에도 빠진 op 는 HTML 의 chunk 지도에서 지연 chunk 를 풀어 쿠키 없이 받는다(최대 16개 — 다 찾으면 멈춘다)
+    missing = [n for n in _LAZY_ROUTES if n not in hashes]
+    if missing:
+        for cid, cname, curl in _lazy_chunk_urls(html, missing=missing):
+            if all(n in hashes for n in _lazy_ops(cname, missing)):
+                continue
             try:
                 cr = await cookieless.get(curl, headers={"User-Agent": user_agent})
                 _scan_js_for_hashes(cr.text, hashes)
@@ -668,6 +682,94 @@ def _aes_cbc_decrypt(key, data):
     return None
 
 
+def _linux_keyring_password(timeout):
+    """우분투 — 로그인 키링(Secret Service)에서 Chrome 의 'Chrome Safe Storage' 암호를 읽는다. (암호 bytes, '') 또는 (None, 까닭).
+
+    ★ jeepney(browser_cookie3 가 리눅스에서 끌고 오는 순수 파이썬 D-Bus)만 쓴다. 키링이 잠겨 있으면 잠금 해제 창을 한 번 띄우고
+      timeout 초까지만 기다린다(자동 로그인이면 키링이 잠겨 있다) — 답이 없으면 창을 거두고 까닭을 돌려준다.
+    """
+    try:
+        from jeepney import DBusAddress, MatchRule, MessageType, new_method_call
+        from jeepney.io.blocking import open_dbus_connection
+    except ImportError:
+        return None, '이 파이썬(%s)에는 로그인 키링을 읽을 모듈(jeepney)이 없습니다' % sys.executable
+    until = time.monotonic() + timeout
+    name, pre = 'org.freedesktop.secrets', 'org.freedesktop.Secret.'
+
+    def left():
+        n = until - time.monotonic()
+        if n <= 0:
+            raise TimeoutError
+        return n
+
+    conn = None
+    try:
+        os.environ.setdefault('DBUS_SESSION_BUS_ADDRESS', 'unix:path=/run/user/%d/bus' % os.getuid())
+        conn = open_dbus_connection(bus='SESSION')
+
+        def call(path, iface, member, sig=None, body=()):
+            msg = new_method_call(DBusAddress(path, bus_name=name, interface=iface), member, sig, body)
+            r = conn.send_and_get_reply(msg, timeout=left())
+            if r.header.message_type == MessageType.error:
+                raise RuntimeError(str(r.body[0])[:160] if r.body else '키링이 거절했습니다')
+            return r.body
+
+        svc = '/org/freedesktop/secrets'
+        session = call(svc, pre + 'Service', 'OpenSession', 'sv', ('plain', ('s', '')))[1]
+
+        def unlock(items):
+            """잠긴 것들을 한 번에 연다 — 필요하면 잠금 해제 창 하나. 사용자가 취소하면 False"""
+            done, prompt = call(svc, pre + 'Service', 'Unlock', 'ao', (items,))
+            if prompt == '/' or not set(items) - set(done):
+                return True
+            rule = MatchRule(type='signal', interface=pre + 'Prompt', member='Completed', path=prompt)
+            try:
+                with conn.filter(rule) as answers:
+                    call(prompt, pre + 'Prompt', 'Prompt', 's', ('',))
+                    return not conn.recv_until_filtered(answers, timeout=left()).body[0]
+            except TimeoutError:
+                try:   # 아무도 답하지 않은 창을 남겨 두지 않는다
+                    conn.send(new_method_call(DBusAddress(prompt, bus_name=name, interface=pre + 'Prompt'), 'Dismiss'))
+                except Exception:
+                    pass
+                raise
+
+        def named(items):
+            """이름이 Chrome 의 것인 하나. ★ 잠긴 것의 이름은 빈 글로 온다(gnome-keyring 은 이름도 암호화해 둔다) — 연 뒤에만 부른다"""
+            for p in items:
+                if call(p, 'org.freedesktop.DBus.Properties', 'Get', 'ss', (pre + 'Item', 'Label'))[0][1] == 'Chrome Safe Storage':
+                    return p
+            return None
+
+        item, closed = None, []
+        for want in ({'xdg:schema': 'chrome_libsecret_os_crypt_password_v2', 'application': 'chrome'},
+                     {'application': 'chrome'}):
+            opened, shut = call(svc, pre + 'Service', 'SearchItems', 'a{ss}', (want,))
+            item = named(opened)
+            if item:
+                break
+            closed += [p for p in shut if p not in closed]
+        if not item and closed:
+            if not unlock(closed):
+                return None, '로그인 키링의 잠금 해제를 취소해 Chrome 쿠키 열쇠를 읽지 못했습니다'
+            item = named(closed)
+        if not item:
+            return None, "로그인 키링에 Chrome 의 쿠키 열쇠('Chrome Safe Storage')가 없습니다"
+        secret = bytes(call(item, pre + 'Item', 'GetSecret', 'o', (session,))[0][2])
+        return (secret, '') if secret else (None, '로그인 키링에 든 Chrome 의 쿠키 열쇠가 비어 있습니다')
+    except TimeoutError:
+        return None, ('로그인 키링이 %d초 안에 열리지 않아 Chrome 쿠키 열쇠를 읽지 못했습니다 — 키링 잠금 해제 창에 로그인 암호를 넣으면 '
+                      '로그아웃할 때까지 다시 묻지 않습니다' % timeout)
+    except Exception as e:
+        return None, '로그인 키링에서 Chrome 쿠키 열쇠를 읽지 못했습니다(%s)' % (str(e)[:160] or type(e).__name__)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
     """Chrome 의 쿠키 DB 에서 auth_token · ct0 를 꺼낸다. (auth_token, ct0) 또는 (None, None).
 
@@ -688,7 +790,9 @@ def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
         return bool((current_auth and a == current_auth) or (exp_uid and uid == exp_uid))
 
     try:
-        if platform.system() == "Darwin":
+        if platform.system() == "Darwin" or _LINUX:
+            # 우분투(_LINUX)도 이 길을 함께 쓴다. 다른 것은 셋뿐이다 — 자리(~/.config/google-chrome), 열쇠(되풀이 1번 · 'v10' 은 정해진 글
+            #   'peanuts' · 'v11' 은 로그인 키링의 암호), 묻는 때('v11' 값이 있을 때만 키링을 연다). 누구의 쿠키를 받는가는 똑같다.
             # macOS: 쿠키 값은 키체인의 'Chrome Safe Storage' 로 만든 키(PBKDF2)로 AES-CBC 암호화('v10').
             #   ★ 앞으로의 Chrome · macOS 에 대비한다 —
             #     (1) 쿠키 파일이 <프로필>/Network/Cookies 로 옮겨 갈 수 있다(윈도우 · 리눅스는 이미 그렇다) — 둘 다 · 모든 프로필을 본다
@@ -708,6 +812,9 @@ def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
                                   % sys.executable)
                     return None, None
             base = os.path.expanduser("~/Library/Application Support/Google/Chrome")
+            if _LINUX:
+                base = os.path.join(os.environ.get('CHROME_CONFIG_HOME') or os.environ.get('XDG_CONFIG_HOME')
+                                    or os.path.expanduser('~/.config'), 'google-chrome')
             dbs = []
             for pdir in [os.path.join(base, 'Default')] + sorted(glob.glob(os.path.join(base, 'Profile *'))):
                 for rel in ('Network/Cookies', 'Cookies'):
@@ -722,10 +829,11 @@ def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
                     return 0
             dbs.sort(key=_mtime, reverse=True)   # 가장 최근에 쓴 프로필부터
             if not dbs:
-                _cookie_error('Chrome 쿠키 파일을 찾지 못했습니다(~/Library/Application Support/Google/Chrome/<프로필>/(Network/)Cookies)')
+                _cookie_error('Chrome 쿠키 파일을 찾지 못했습니다(%s/<프로필>/(Network/)Cookies)'
+                              % ('~/.config/google-chrome' if _LINUX else '~/Library/Application Support/Google/Chrome'))
                 return None, None
             # 키체인은 쿠키 파일이 있을 때만 · 데몬이 사는 동안 한 번만 연다
-            if _CHROME_KEY is None:
+            if _CHROME_KEY is None and not _LINUX:
                 try:
                     raw_key = subprocess.check_output(['security', 'find-generic-password', '-w',
                                                        '-s', 'Chrome Safe Storage', '-a', 'Chrome'],
@@ -739,6 +847,20 @@ def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
                     return None, None
                 _CHROME_KEY = hashlib.pbkdf2_hmac('sha1', raw_key, b'saltysalt', 1003, dklen=16)
             dk = _CHROME_KEY
+            keyring_err = None      # 우분투 — 키링을 열지 못한 까닭(한 번만 묻는다)
+
+            def _linux_keys(tag):
+                """우분투 — 그 표시(v10 · v11)의 값을 풀 수 있는 열쇠들. 빈 암호는 Chrome 이 한때 키링 없이 적던 값을 위한 것(Chrome 도 그렇게 읽는다)"""
+                nonlocal keyring_err
+                global _CHROME_KEY
+                derive = lambda pw: hashlib.pbkdf2_hmac('sha1', pw, b'saltysalt', 1, dklen=16)  # noqa: E731
+                if tag == b'v10':
+                    return [derive(b'peanuts'), derive(b'')]
+                if _CHROME_KEY is None and keyring_err is None:
+                    pw, keyring_err = _linux_keyring_password(_KEYCHAIN_TIMEOUT)
+                    if pw:
+                        _CHROME_KEY = derive(pw)
+                return ([_CHROME_KEY] if _CHROME_KEY else []) + [derive(b'')]
             now_us = int((time.time() + 11644473600) * 1000000)   # Chrome 의 시각: 1601년부터의 마이크로초
             unknown = set()
             read_errs, read_ok, dec_ok, dec_fail, others = [], 0, 0, 0, 0
@@ -785,10 +907,19 @@ def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
                 for name, enc_val, host in rows:
                     if not enc_val or len(enc_val) < 4:
                         continue
-                    if enc_val[:3] != b'v10':
+                    if enc_val[:3] != b'v10' and not (_LINUX and enc_val[:3] == b'v11'):
                         unknown.add(enc_val[:3].decode('latin-1', 'replace'))
                         continue
-                    plain = _aes_cbc_decrypt(dk, enc_val[3:])
+                    if _LINUX:
+                        # 틀린 열쇠로도 256번에 한 번쯤은 꼬리(PKCS7)가 맞는다 — 판 24 부터는 앞의 도메인 해시까지 맞아야 푼 것이다
+                        plain = None
+                        for k in _linux_keys(enc_val[:3]):
+                            p = _aes_cbc_decrypt(k, enc_val[3:])
+                            if p is not None and (meta_ver < 24 or p[:32] == hashlib.sha256((host or '').encode()).digest()):
+                                plain = p
+                                break
+                    else:
+                        plain = _aes_cbc_decrypt(dk, enc_val[3:])
                     if plain is None:
                         dec_fail += 1
                         continue
@@ -818,6 +949,10 @@ def extract_chrome_twitter_cookies(current_auth=None, expected_uid=None):
                               % ', '.join(sorted(unknown)) + detail)
             elif read_errs and not read_ok:
                 _cookie_error('Chrome 쿠키 DB 를 읽지 못했습니다 — ' + '; '.join(read_errs[:3]))
+            elif keyring_err:
+                _cookie_error(keyring_err + detail)
+            elif dec_fail and not dec_ok and _LINUX:
+                _cookie_error('Chrome 쿠키를 풀지 못했습니다(로그인 키링의 열쇠가 바뀌었을 수 있습니다 — 다음에 다시 읽습니다)' + detail)
             elif dec_fail and not dec_ok:
                 _cookie_error('Chrome 쿠키를 풀지 못했습니다(키체인의 키가 바뀌었을 수 있습니다 — 다음에 다시 읽습니다)' + detail)
             else:
@@ -1053,7 +1188,7 @@ async def main():
         _hints = dict(getattr(client, "_client_hints", {}) or {})
     _ua_major = re.search(r"Chrome/(\d+)", client._user_agent or "")
     print(json.dumps({"info": "브라우저 흉내: %s Chrome %s" % (
-        "맥" if "Macintosh" in (client._user_agent or "") else "윈도우" if "Windows" in (client._user_agent or "") else "?",
+        "맥" if "Macintosh" in (client._user_agent or "") else "리눅스" if "X11; Linux" in (client._user_agent or "") else "윈도우" if "Windows" in (client._user_agent or "") else "?",
         _ua_major.group(1) if _ua_major else "?")}), flush=True)
     client.set_cookies({
         "auth_token": auth_token,
@@ -1386,7 +1521,7 @@ async def main():
                             result = await handle_command(client, args, Endpoint, FEATURES, USER_FEATURES, flatten_params)
                     except Exception as _re:
                         print(json.dumps({"info": f"TID 재초기화 실패: {_re}"}), flush=True)
-            elif result.get("status") == 404:
+            elif result.get("status") == 404 and result.get("_cause") != "op_gone":
                 consecutive_404 += 1
                 can_repair = (
                     repair_count < 5 and  # Max 5 auto-repairs per session
@@ -1988,7 +2123,12 @@ async def handle_command(client, args, Endpoint, FEATURES, USER_FEATURES, flatte
             if args.get("cursor"):
                 variables["cursor"] = args["cursor"]
             data, response = await _gql_request(client, Endpoint.COMMUNITY_TWEETS_TIMELINE, variables, FEATURES, flatten_params)
-            return _api_reply(response, data)
+            out = _api_reply(response, data)
+            # ★ X 는 2026-05 에 커뮤니티를 닫았고 이 작업은 웹 앱의 번들에서도 사라졌다 — 404 는 번호가 바뀐 것이 아니라 없어진 것이다.
+            #   요청 번호를 다시 긁어도 소용없으니 그렇다고 알린다(예전엔 번들을 다섯 번 다시 받고 '번호를 확인하십시오' 라고 했다)
+            if out.get("status") == 404:
+                out["_cause"] = "op_gone"
+            return out
 
         elif action == "account_status":
             # ★ 이 계정이 X 에서 어떤 상태인가(r56) — 정지된 계정은 검색만 막히고(200 + 'DenySuspendedUsers') 타임라인 · 사용자 조회는

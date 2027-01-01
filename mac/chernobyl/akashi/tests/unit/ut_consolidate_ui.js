@@ -643,4 +643,98 @@ check('27 이어 하기로 끝낸 뒤 — 단추가 켜지고 눌러 바꾼다 �
 onConsolidateHolds(JSON.stringify({ holds: [], held: [] }));
 backend = null;
 _consRunning = false;
+
+// ── 28. 검토 15회차 — 시작하기 전에 거절한 되돌리기(refused — 받은 곳의 디스크가 빠짐): 아무것도 되돌리지 않았으니 그 판 · 되돌리기 단추 ·
+//   <저장 경로 바꾸기> 가 그대로다. 앱이 끝나며 '되돌림' 을 못 받은 판은 도우미의 답(이미 되돌렸습니다)으로 맞춘다
+reset();
+backend = null;
+consConf.target = '/T';
+el('twitter-path').value = '/A';
+ev({ ev: 'start', cmd: 'run', runId: 'r28', target: '/T', mode: 'copy', sources: ['/A'], platforms: ['twitter'], home: '/H' });
+ev({ ev: 'done', cmd: 'run', ok: true, did: true, runId: 'r28', counts: { placed: 3 }, sources: ['/A'], platforms: ['twitter'], home: '/H' });
+_consRunning = false;
+const last28 = JSON.stringify(consConf.last);
+LOGS.length = 0;
+ev({ ev: 'done', cmd: 'undo', ok: false, refused: true, counts: { restored: 0, removed: 0, conflicts: 0, errors: 0 }, why: '받은 곳의 디스크가 없어 되돌리지 않았습니다' });
+_consButtons();
+check('28 거절한 되돌리기 — 되돌리지 않았다고 알리고 그 판 · 단추 · 저장 경로 바꾸기는 그대로',
+      el('cons-meta').textContent === '되돌리지 않음' && JSON.stringify(consConf.last) === last28 && el('cons-after').hidden === false
+      && el('cons-undo-btn').disabled === false && LOGS.some(l => l.indexOf('디스크가 없어') >= 0), [el('cons-meta').textContent, consConf.last, el('cons-after').hidden, LOGS]);
+ev({ ev: 'done', cmd: 'undo', ok: true, runId: 'r28', counts: {}, why: '이 합치기는 이미 되돌렸습니다' });
+_consRunning = false;
+_consButtons();
+check('28 이미 되돌린 판 — 되돌림으로 맞춘다(단추 꺼짐)', consConf.last.undone === true && el('cons-undo-btn').disabled === true && el('cons-after').hidden === true, consConf.last);
+// ── 29. 검토 16회차 21 — 되돌리는 중에 앱이 끝난 판: 되돌리기를 시작할 때 '반쯤 되돌림'(undoPartial)을 먼저 적어 두고, 아무것도 되돌리지 않은
+//   답이면 앞의 값으로 돌린다. 도우미가 '되돌리다 만 판' 이라고 알려 주면(undoing) 이어 하기의 답이든 거절이든 적는다
+var ORDER29 = [], SAVED29 = [];
+const saver29 = { consolidateUndo() { ORDER29.push('undo'); }, consolidateResume() { ORDER29.push('resume'); }, consolidateHoldRelease() {}, consolidateHolds() {},
+                  saveConfig(j) { ORDER29.push('save'); SAVED29.push(JSON.parse(j).consolidate); } };
+const fin29 = more => Object.assign({ runId: 'r29', target: '/T', mode: 'move', at: 1, stopped: false, undone: false, sources: ['/A'], platforms: ['twitter'], home: '/H', did: true }, more || {});
+function open29(last) {   // 앱을 막 켠 화면 — 저장된 설정을 되살린다
+    reset();
+    _consRunning = false;
+    backend = saver29;
+    el('cons-after').hidden = true;
+    consolidateRestore({ consolidate: { target: '/T', mode: 'move', sources: [], platforms: ['twitter'], last: last } });
+    ORDER29.length = 0;
+    SAVED29.length = 0;
+}
+function go29(last, how, answer) {   // 되돌리기 · 이어 하기를 눌러 그 답을 받는다
+    open29(last);
+    if (how === 'undo') consolidateUndoNow(); else consolidateResumeNow();
+    if (answer) consolidateEvent(JSON.stringify(Object.assign({ ev: 'done', cmd: how, ok: false, counts: {} }, answer)));
+    _consButtons();
+    const s = SAVED29[SAVED29.length - 1];
+    return { after: el('cons-after').hidden === false, undo: !el('cons-undo-btn').disabled, resume: !el('cons-resume-btn').disabled, block: _consRepathBlock(consConf.last),
+             half: !!(consConf.last && consConf.last.undoPartial), kept: !!(s && s.last && s.last.undoPartial), last: consConf.last };
+}
+const press29 = go29(fin29(), 'undo', null);
+check("29 끝난 판을 되돌리기 시작하면 '반쯤 되돌림' 을 먼저 저장하고 나서 보낸다(알림의 단추가 보는 판 기록에도)", ORDER29[0] === 'save' && ORDER29[ORDER29.length - 1] === 'undo'
+      && SAVED29[0].last.undoPartial === true && SAVED29[0].runs.r29.undoPartial === true, [ORDER29, SAVED29]);
+const quit29 = SAVED29[SAVED29.length - 1];
+_consRunning = false;
+if (quit29) consolidateRestore(JSON.parse(JSON.stringify({ consolidate: quit29 })));
+check('29 그 사이에 앱이 끝났다 켜져도 — 저장 경로 바꾸기를 내밀지 않고 되돌리기는 다시 누를 수 있다', !!quit29 && el('cons-after').hidden === true
+      && _consRepathBlock(consConf.last).indexOf('반쯤') === 0 && el('cons-undo-btn').disabled === false, [press29, consConf.last]);
+const none29 = [['수집 중이라 막힘', { ev: 'busy', why: '트위터 수집이 돌고 있습니다' }], ['받은 곳의 디스크가 없음', { refused: true, why: 'x' }],
+                ['이어 하기가 먼저', { partial: true, needResume: true, runId: 'r29', why: 'x' }]].map(x => [x[0], go29(fin29(), 'undo', x[1])]);
+check('29 아무것도 되돌리지 않은 답(막힘 · 거절 · 이어 하기 먼저)이면 앞의 값으로 — 저장된 것도, 저장 경로 바꾸기도 그대로',
+      none29.every(x => !x[1].half && !x[1].kept && x[1].after && x[1].undo), none29);
+check("29 끝난 판으로 적혀 있어도 '이어 하기가 먼저' 라는 답이면 이어 하기 단추가 켜진다", none29[2][1].resume === true && !none29[0][1].resume, none29[2]);
+const was29 = go29(fin29({ undoPartial: true }), 'undo', { refused: true, why: 'x' });
+check("29 앞서 '반쯤 되돌림' 이던 판은 거절돼도 그대로다", was29.half && !was29.after && was29.undo, was29);
+const ref29 = go29(fin29(), 'undo', { refused: true, undoing: true, runId: 'r29', why: 'x' });
+check('29 거절했지만 앞서 되돌리다 만 판이라고 알려 오면(refused · undoing) 적어 두고 저장 경로 바꾸기를 숨긴다', ref29.half && ref29.kept && !ref29.after && ref29.undo, ref29);
+const lost29 = [{ stopped: true, why: '멈췄습니다' }, { failed: true, why: '도우미가 끝을 알리지 못했습니다' }].map(a => go29(fin29(), 'undo', a));
+check('29 어떻게 됐는지 모르는 끝(도우미를 내림 · 죽음 — runId 없음)은 반쯤 되돌린 것으로 둔다', lost29.every(x => x.half && x.kept && !x.after && x.undo), lost29);
+const cut29 = go29(fin29(), 'undo', { partial: true, undoing: true, runId: 'r29', why: '되돌리는 중에 받은 곳의 디스크가 빠졌습니다' });
+check('29 되돌리는 중에 디스크가 빠진 답(partial · undoing — 숫자는 아직 0) — 반쯤 되돌린 판으로', cut29.half && cut29.kept && !cut29.after && !cut29.last.undone && cut29.undo, cut29);
+const all29 = go29(fin29(), 'undo', { ok: true, runId: 'r29', counts: { restored: 3 } });
+check("29 다 되돌리면 '되돌림' 만 남는다", all29.last.undone === true && !all29.half && !all29.kept && !all29.after && !all29.undo, all29);
+// 멈춘 판을 되돌리다 앱이 끝난 뒤 이어 하기 — 도우미는 '되돌리는 중에 멈췄다' 고 답한다(찾아낸 시나리오 그대로)
+const half29 = go29(fin29({ stopped: true }), 'resume', { finished: true, undone: false, undoing: true, did: true, runId: 'r29', sources: ['/A'], platforms: ['twitter'], home: '/H',
+    why: '이 합치기는 되돌리는 중에 멈췄습니다 — 되돌리기를 다시 누르면 이어서 되돌립니다' });
+check("29 멈춘 판의 이어 하기에 '되돌리다 만 판'(undoing) — 끝난 판으로 보지 않는다: 저장 경로 바꾸기는 숨기고 되돌리기만", half29.half && half29.kept && !half29.after && half29.undo && !half29.resume
+      && half29.block.indexOf('반쯤') === 0 && el('cons-meta').textContent === '되돌리다 만 판' && SAVED29[SAVED29.length - 1].runs.r29.undoPartial === true, [half29, el('cons-meta').textContent]);
+const end29 = go29(fin29({ stopped: true }), 'resume', { finished: true, undone: false, did: true, runId: 'r29', sources: ['/A'], platforms: ['twitter'], home: '/H', why: 'x' });
+check('29 정말 끝나 있던 판이면 저장 경로 바꾸기가 보인다', !end29.half && end29.after && !end29.resume && el('cons-meta').textContent === '끝나 있던 판', [end29, el('cons-meta').textContent]);
+const keep29 = go29(fin29({ stopped: true, undoPartial: true }), 'resume', { finished: true, undone: false, did: true, runId: 'r29', sources: ['/A'], platforms: ['twitter'], home: '/H', why: 'x' });
+check("29 끝나 있던 판으로 다시 적을 때 '반쯤 되돌림' 을 잃지 않는다", keep29.half && !keep29.after, keep29);
+const fb29 = go29(fin29({ stopped: true, did: false, fallback: fin29({ runId: 'r28' }) }), 'resume', { finished: true, undone: false, undoing: true, did: false, runId: 'r29', why: 'x' });
+check('29 거의 다 되돌린 판(남은 것 없음)도 앞 판으로 넘어가지 않는다 — 되돌리기를 마저 할 수 있게', fb29.last.runId === 'r29' && fb29.half && fb29.undo, fb29);
+// 모을 곳의 디스크가 빠짐 — 까닭만 온다
+el('cons-progress-fill').style.width = '37%';
+const away29 = go29(fin29({ stopped: true }), 'resume', { why: '모을 곳이 비어 있습니다(디스크가 빠졌을 수 있습니다)' });
+check('29 모을 곳의 디스크가 빠진 이어 하기(까닭만) — 판은 그대로 · 이어 하기 켜짐 · 막대를 채우거나 끝이라고 하지 않는다', away29.last.stopped === true && away29.resume && away29.undo && !away29.after
+      && el('cons-progress-fill').style.width === '0%' && el('cons-meta').textContent === '하지 못함' && LOGS.some(l => l.indexOf('모을 곳이 비어') >= 0),
+      [away29, el('cons-progress-fill').style.width, el('cons-meta').textContent]);
+// 화면이 모르는 판(설정이 없음)을 도우미가 골라 되돌렸다
+const new29 = go29(null, 'undo', { partial: true, needResume: true, runId: 'r30', why: 'x' });
+check("29 모르던 판에 '이어 하기가 먼저' — 멈춘 판으로 적어 이어 하기 · 되돌리기가 모두 켜진다", new29.last && new29.last.runId === 'r30' && new29.last.stopped === true && new29.last.needResume === true
+      && new29.resume && new29.undo && !new29.after, new29);
+const new29b = go29(null, 'undo', { partial: true, stopped: true, undoing: true, runId: 'r31', mode: 'move', counts: { restored: 2 }, why: 'x' });
+check('29 모르던 판을 되돌리다 멈춤 — 반쯤 되돌린 판으로(되돌리기만 켜진다)', new29b.last && new29b.last.runId === 'r31' && new29b.half && new29b.kept && !new29b.last.undone && new29b.undo && !new29b.resume
+      && new29b.block.indexOf('반쯤') === 0, new29b);
+backend = null;
+_consRunning = false;
 print('END');

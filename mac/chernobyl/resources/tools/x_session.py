@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """
 x_session.py — twikit 없이 X(트위터)에 붙는 얇은 세션 계층.
 
@@ -56,6 +57,16 @@ DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 def installed_chrome_major() -> str:
     """맥에 설치된 Chrome 의 큰 판 번호. 못 읽으면 빈 글."""
+    if sys.platform == "linux":
+        # 우분투 — 패키지가 깐 Chrome 에게 묻는다(창을 띄우지 않고 한 줄만 찍고 끝난다)
+        import subprocess
+        try:
+            out = subprocess.run(["/usr/bin/google-chrome-stable", "--version"], stdin=subprocess.DEVNULL,
+                                 capture_output=True, text=True, timeout=6).stdout
+            m = re.search(r"(\d{3,})\.\d+\.\d+", out or "")
+            return m.group(1) if m else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
     if sys.platform != "darwin":
         return ""
     import plistlib
@@ -87,6 +98,10 @@ def default_identity():
     ★ 맥에서 '윈도우 Chrome 153' 이라 말하면 쿠키를 만든 맥 Chrome 과 어긋난다 — 그 자체가 자동화 신호다.
       맥이면 설치된 Chrome 의 판으로 만든다."""
     major = installed_chrome_major()
+    if sys.platform == "linux":
+        # 우분투판은 이 컴퓨터를 있는 그대로 적고(앱의 Common::browserUserAgent 와 같은 글자), 브라우저가 스스로 붙이는 힌트는 지어내지 않는다
+        return ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/%s.0.0.0 Safari/537.36" % (major or "140")), {}
     if major:
         return mac_chrome_identity(major)
     return DEFAULT_UA, {}
@@ -102,24 +117,24 @@ class Endpoint:
       여기 값은 그 갱신이 실패했을 때의 바닥값이다.
     """
     BASE = "https://x.com/i/api/graphql"
-    # ★ 2026-11-27 X 번들에서 긁은 값으로 바닥값을 새로 맞췄다(r57). 2026-11-28 확인: 옛 바닥값 8개 중 7개가
-    #   지금 번들과 달랐다 — 긁기가 실패했을 때 쓰는 값이라 틀린 채로 두면 '서명은 되는데 404' 가 조용히 이어진다.
+    # ★ 2026-12-31 X 번들에서 긁은 값(r59). 바닥값은 긁기가 실패했을 때 쓰는 값이라 틀린 채로 두면 '서명은 되는데 404' 가
+    #   해시 만료와 구별되지 않는다. 11월 말의 값 열네 개 가운데 열세 개가 한 달 사이에 바뀌어 있었다 — akashi/check_x.py 가 견준다.
     USER_BY_SCREEN_NAME = BASE + "/AMIBMjtxEEATh4z8V9GtRg/UserByScreenName"
-    USER_TWEETS = BASE + "/D6z-FJI2pKuwEeYYxVIGbg/UserTweets"
+    USER_TWEETS = BASE + "/mN2hRhHZqFTDnh7vOo1O7A/UserTweets"
     # ★ apply_hashes_to_endpoint 가 긁은 UserTweetsAndReplies · UserMedia 를 버리지 않게 바닥값 칸을 둔다(r57 P5).
-    USER_TWEETS_AND_REPLIES = BASE + "/FmuxExUC21Xn_C2NwtX5sQ/UserTweetsAndReplies"
-    USER_MEDIA = BASE + "/iTSlWbsmD00dAE7Sk9xvIw/UserMedia"
-    SEARCH_TIMELINE = BASE + "/vLHjqbDv7TPFMBkIIO1nOA/SearchTimeline"   # 2026-11-27 X 번들에서 긁은 값(r56) — 지금도 맞음
-    USER_LIKES = BASE + "/ZjyvI1V9gajq5eclHCObzA/Likes"
-    BOOKMARKS = BASE + "/qToeLeMs43Q8cr7tRYXmaQ/Bookmarks"
-    FOLLOWERS = BASE + "/Xe3y9_ndZ9-RtWz8zd_wpg/Followers"
-    FOLLOWING = BASE + "/eDqlbOS46zda8jDT8dEQ_Q/Following"
-    TWEET_DETAIL = BASE + "/dQDdKtt882nl-Km98FJGSQ/TweetDetail"
-    RETWEETERS = BASE + "/X-XEqG5qHQSAwmvy00xfyQ/Retweeters"
-    FAVORITERS = BASE + "/LLkw5EcVutJL6y-2gkz22A/Favoriters"
-    USER_HIGHLIGHTS_TWEETS = BASE + "/vukXwNm6argozncYmHqZDQ/UserHighlightsTweets"
-    LIST_LATEST_TWEETS_TIMELINE = BASE + "/HjsWc-nwwHKYwHenbHm-tw/ListLatestTweetsTimeline"
-    COMMUNITY_TWEETS_TIMELINE = BASE + "/mhwSsmub4JZgHcs0dtsjrw/CommunityTweetsTimeline"
+    USER_TWEETS_AND_REPLIES = BASE + "/JttRpZ1SFc67ffAiIdivOw/UserTweetsAndReplies"
+    USER_MEDIA = BASE + "/o3AFZstutfMe1EMu7T_Rqg/UserMedia"
+    SEARCH_TIMELINE = BASE + "/sWZ1gDRWJeyq091NSuyu8A/SearchTimeline"
+    USER_LIKES = BASE + "/T3d9dQSqYsXq277yhUgNJQ/Likes"
+    BOOKMARKS = BASE + "/-o3LMml9J5Q8INq3-2dxlw/Bookmarks"
+    FOLLOWERS = BASE + "/RE3xM4v1QcKYtlhEEcEuig/Followers"
+    FOLLOWING = BASE + "/28TzLNUpOoduwH1w8n3vlw/Following"
+    TWEET_DETAIL = BASE + "/lAupyVZsL-_LtGuRfwzAaQ/TweetDetail"
+    RETWEETERS = BASE + "/7jk5HUlv3Xm8zqRCWo8S_Q/Retweeters"
+    FAVORITERS = BASE + "/diuvnEjS_ktAbqk2OK9HtA/Favoriters"
+    USER_HIGHLIGHTS_TWEETS = BASE + "/j7E8uutJpI4SGW0nCl-h3g/UserHighlightsTweets"
+    LIST_LATEST_TWEETS_TIMELINE = BASE + "/7yT614JXCjkdG42WhigQ6A/ListLatestTweetsTimeline"
+    COMMUNITY_TWEETS_TIMELINE = BASE + "/mhwSsmub4JZgHcs0dtsjrw/CommunityTweetsTimeline"   # X 가 2026-05 에 커뮤니티를 닫았다 — 지금 번들에는 없다
 
 
 # X 가 요구하는 기능 플래그 — 이것도 twikit 에서 그대로 읽어 왔다.
@@ -176,6 +191,8 @@ FEATURES = {
     "responsive_web_grok_imagine_annotation_enabled": True,
     "responsive_web_made_on_x_label_enabled": False,
     "responsive_web_grok_community_note_auto_translation_is_enabled": True,
+    # 2026-12-31 번들의 목록 작업이 모두 새로 적은 것(웹 앱의 기본값 False)
+    "responsive_web_jetfuel_supplementary_frame_enabled": False,
 }
 
 USER_FEATURES = {

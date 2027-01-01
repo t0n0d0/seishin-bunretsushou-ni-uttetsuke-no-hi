@@ -16,7 +16,7 @@ def main() -> int:
     if not C.iso_start():
         return 2
     home = C.ISO / "home"
-    data = home / "Library" / "Application Support" / "Hanishiki"
+    data = C.paths.data_dir(home)
     ov = data / "script_overrides"
     ov.mkdir(parents=True, exist_ok=True)
     shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")

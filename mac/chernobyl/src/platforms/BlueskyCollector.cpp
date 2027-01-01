@@ -1,6 +1,7 @@
 #include "BlueskyCollector.h"
 #include "core/HanishikiBackend.h"
 #include "core/Common.h"
+#include "utils/FileHelper.h"
 
 #include <QThread>
 #include <QDir>
@@ -12,12 +13,24 @@
 #include <QDirIterator>
 #include <QDateTime>
 #include <QFileInfo>
+#include <QHash>
 #include <QMap>
+#include <QUrl>
 #include <QCoreApplication>
 #include <QStandardPaths>
 #include <QElapsedTimer>
 #include <QNetworkCookie>
 #include "xlsxdocument.h"
+
+// 종류의 이름 — 기록에 적는다. 도우미(bluesky_daemon.py)가 아는 것만 있다. 모르는 종류는 빈 글
+static QString bskyKindName(const QString &kind)
+{
+    static const QHash<QString, QString> names = {
+        {"posts", "포스트"}, {"media", "미디어"}, {"replies", "답글"}, {"likes", "좋아요"}, {"comments", "댓글"}, {"followers", "팔로워"},
+        {"following", "팔로잉"}, {"profile", "프로필"}, {"blocks", "차단 목록"}, {"mutes", "뮤트 목록"}, {"notifications", "알림"},
+        {"messages", "DM"}, {"search", "검색"}};
+    return names.value(kind);
+}
 
 BlueskyCollector::BlueskyCollector(HanishikiBackend *backend, QObject *parent)
     : QObject(parent)
@@ -264,7 +277,7 @@ void BlueskyCollector::processOutputLines(const QByteArray &data)
 
 QJsonObject BlueskyCollector::sendCommand(const QJsonObject &cmd, const std::atomic<bool> &isRunning, int timeoutMs)
 {
-    if (!m_daemon || !m_daemonReady) return {{"error", "Daemon not available"}};
+    if (!m_daemon || !m_daemonReady) return {{"error", "블루스카이 도우미가 떠 있지 않습니다"}};
 
     int lastCount = 0, lastMedia = 0;  // 마지막 progress 값 (중지 시 반환용)
     // 마지막 progress 의 새 글 수 · 가장 새 제 글(중지 · 시간 초과 때도 대상 목록에 남기려고). 기본 QJsonValue 는 Null 이라
@@ -286,9 +299,9 @@ QJsonObject BlueskyCollector::sendCommand(const QJsonObject &cmd, const std::ato
 
         if (!m_daemon->waitForReadyRead(qMin(remaining, 500))) {
             if (m_daemon->state() != QProcess::Running) {
-                m_backend->log("Daemon died", "error", "bluesky");
+                if (!isRunning) break;   // [중지] 가 끈 것이다 — 아래에서 중지로 돌려준다
                 stopDaemon();
-                return {{"error", "Daemon died"}};
+                return {{"error", "블루스카이 도우미가 도중에 꺼졌습니다"}};
             }
             continue;
         }
@@ -344,7 +357,7 @@ QJsonObject BlueskyCollector::sendCommand(const QJsonObject &cmd, const std::ato
         if (!lastNewest.isUndefined()) r["newest"] = lastNewest;
         return r;
     }
-    QJsonObject t{{"error", "Timeout"}};
+    QJsonObject t{{"error", "하루가 지나도 끝나지 않아 멈췄습니다"}};
     if (!lastFresh.isUndefined()) t["new_count"] = lastFresh;
     if (!lastNewest.isUndefined()) t["newest"] = lastNewest;
     return t;
@@ -354,10 +367,19 @@ QJsonObject BlueskyCollector::sendCommand(const QJsonObject &cmd, const std::ato
 
 void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool> &isRunning)
 {
+    forgetCheck();
+    // ★ 판의 끝은 모두 여기로 온다 — 까닭(why)이 없으면 '완료'(새것이 없어도), 있으면 그 줄을 적고 '오류'. 중지한 판은 백엔드가 '중단됨' 으로 적는다.
+    //   예전에는 로그인하지 못했거나 대상을 읽지 못한 판이 끝 상태 없이 돌아갔고, 끊긴 판 · 엑셀을 못 쓴 판도 '완료' 였다(검토 16회차)
+    auto endRun = [&](int posts, int media, const QString &why = QString()) {
+        if (!why.isEmpty() && isRunning) m_backend->log(why, "error", "bluesky");
+        m_backend->updateStats(posts, media, why.isEmpty() ? QStringLiteral("완료") : QStringLiteral("오류"), "bluesky");
+        stopDaemon();
+    };
+
     // Read first account from accounts array
     QJsonArray accounts = config["accounts"].toArray();
     if (accounts.isEmpty()) {
-        m_backend->log("계정을 먼저 추가하세요", "error", "bluesky");
+        endRun(0, 0, QStringLiteral("블루스카이 계정이 없습니다 — 계정을 먼저 추가하십시오"));
         return;
     }
 
@@ -366,14 +388,25 @@ void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool
     QString password = firstAccount["password"].toString();
 
     if (handle.isEmpty() || password.isEmpty()) {
-        m_backend->log("핸들과 앱 비밀번호를 입력하세요", "error", "bluesky");
+        endRun(0, 0, QStringLiteral("첫 계정에 핸들이나 앱 비밀번호가 없습니다 — 그 계정을 지우고 다시 추가하십시오"));
+        return;
+    }
+
+    QString type = config["type"].toString("posts");
+    // ★ 화면의 '미디어만' 은 media_only 로 오는데 데몬은 media 만 안다 — 'Unknown action' 으로 아무것도 안 받았다
+    if (type == QLatin1String("media_only")) type = QStringLiteral("media");
+    if (type != QLatin1String("all") && bskyKindName(type).isEmpty()) {
+        // 화면이 한때 내놓던 종류 — 대상의 옵션에 아직 남아 있을 수 있다. 도우미가 모르는 것이라 띄우지 않고 거절한다
+        static const QHash<QString, QString> gone = {{"known_followers", "공통 팔로워"}, {"lists", "리스트"}, {"feeds", "피드 제너레이터"},
+                                                     {"starter_packs", "스타터팩"}};
+        endRun(0, 0, QString("블루스카이의 '%1' 은(는) 받을 수 없는 종류입니다 — 수집 유형을 바꾼 뒤 다시 시작하십시오").arg(gone.value(type, type)));
         return;
     }
 
     // Start Python daemon with all accounts
     m_backend->log(handle + " 로그인 중... (계정 " + QString::number(accounts.size()) + "개)", "info", "bluesky");
     if (!startDaemonMulti(accounts)) {
-        m_backend->log("Bluesky daemon start failed", "error", "bluesky");
+        endRun(0, 0, QStringLiteral("블루스카이에 로그인하지 못했습니다 — 위의 까닭을 보고 계정의 핸들 · 앱 비밀번호와 인터넷 연결을 확인하십시오"));
         return;
     }
 
@@ -382,24 +415,50 @@ void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool
     target = target.trimmed();
     if (target.startsWith("@")) target = target.mid(1);
 
-    QString type = config["type"].toString("posts");
-    // ★ 화면의 '미디어만' 은 media_only 로 오는데 데몬은 media 만 안다 — 'Unknown action' 으로 아무것도 안 받았다
-    if (type == QLatin1String("media_only")) type = QStringLiteral("media");
     // ★ 대상 목록의 다중 수집은 replies · reposts 로 보낸다(단일은 includeReplies · includeReposts) — 둘 다 읽는다.
     //   예전엔 다중 수집에서 대상별 '답글포함' · '리포스트' 가 먹지 않았다.
     const bool incReplies = config.contains("includeReplies") ? config["includeReplies"].toBool(true) : config["replies"].toBool(true);
     const bool incReposts = config.contains("includeReposts") ? config["includeReposts"].toBool(true) : config["reposts"].toBool(true);
     // 이미 받은 글이 이만큼 이어지면 그 종류를 끝냄(0 = 끝까지) — 데몬이 엑셀로 '이미 받은 글' 을 안다
     const int stopAfterKnown = qMax(0, config["stopAfterKnown"].toInt(0));
-    // 데몬이 돌려준 이번 판 결과를 대상 목록에 남긴다(새 글 수 · 가장 새 제 글 · 일찍 멈춤 · API 오류)
-    auto noteResult = [this](const QJsonObject &result, const QString &what) {
+    // 데몬이 돌려준 이번 판 결과를 대상 목록에 남긴다(새 글 수 · 가장 새 제 글 · 일찍 멈춤)
+    auto noteResult = [this](const QJsonObject &result) {
         if (result.contains("new_count")) m_backend->noteTrackFresh(result["new_count"].toInt(0));
         const qint64 newest = static_cast<qint64>(result["newest"].toDouble(0));
         if (newest > 0) m_backend->noteTrackNewest(newest);
         if (result["stopped_known"].toInt(0) > 0) m_backend->noteTrackEarlyStop(result["stopped_known"].toInt(0));
-        if (result.contains("api_error"))
-            m_backend->log(QString("%1: 블루스카이가 도중에 오류로 답해 거기까지만 받았습니다 — %2").arg(what, result["api_error"].toString().left(200)),
-                           "error", "bluesky");
+    };
+
+    // ── [새글확인](검토 15회차) — 지난 판이 시작한 뒤에 올라온 것만 본다. 글 · 미디어 · 답글은 올린 때로, 좋아요는 받아 둔 것이 이어지는 데까지
+    const bool checkNew = config["checkNew"].toBool(false);
+    const bool period = config["mode"].toString() == QLatin1String("period");
+    auto checkable = [period](const QString &kind) {
+        if (kind == QLatin1String("posts") || kind == QLatin1String("media") || kind == QLatin1String("replies")) return true;
+        return kind == QLatin1String("likes") && !period;   // 누른 때를 알 수 없어, 기간으로 고른 판은 어디까지 받았는지 알 수 없다
+    };
+    auto addCheck = [&config, checkNew](QJsonObject &c) {
+        if (!checkNew) return;
+        c["check_new"] = true;
+        c["check_since"] = config["checkSince"].toDouble(0);
+    };
+    QStringList sawKinds;      // 끊기지 않고 끝난 종류
+    bool sawAll = true;        // 이어 볼 수 있는 종류가 모두 그렇게 끝났나 — 하나라도 끊기면 이 판의 때로 옮기지 않는다(그 사이의 글을 놓친다)
+    int newPosts = 0;
+    auto finishKind = [&](const QString &kind, const QJsonObject &r) {
+        newPosts += qMax(0, r["new_count"].toInt(0));
+        if (!checkable(kind) || r["skipped"].toBool(false)) return;
+        // ★ 요청 제한에 걸려 끝난 판 · 엑셀을 쓰지 못한 판도 끊긴 판이다 — 예전에는 그 판의 때로 옮겨, 그 사이의 글을 두고 '새 글 없음' 이라고 했다(검토 16회차)
+        const bool cut = r.contains("error") || r.contains("gone") || r.contains("api_error") || r.contains("cut") || r.contains("ledger_error")
+                      || (checkNew && !r["whole"].toBool(false));
+        if (cut) sawAll = false; else sawKinds << kind;
+    };
+    auto sayNew = [this, &newPosts]() {
+        m_backend->log(newPosts > 0 ? QString("새 글 %1개").arg(newPosts) : QStringLiteral("새 글 없음"), newPosts > 0 ? "success" : "info", "bluesky");
+    };
+    auto keepCheck = [&]() {
+        if (!sawAll || sawKinds.isEmpty()) return;
+        m_checkTarget = target;
+        m_checkKinds = sawKinds;
     };
 
     // Rate Limit 옵션
@@ -408,23 +467,102 @@ void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool
     if (m_rateLimitWaitMins < 1) m_rateLimitWaitMins = 1;
     if (m_rateLimitWaitMins > 60) m_rateLimitWaitMins = 60;
 
+    // 종류 하나의 결말 — 기록에 적고, 통째로 실패했으면 그 까닭을 돌려준다(적는 것은 부르는 쪽). 빈 글이면 다 받았거나, 볼 수 없는 것이거나, 도중에 끊겼다.
+    //   ★ 끊긴 것도 오류 줄로 적는다 — 대상 목록이 그 대상을 '오류 난 것만 다시' 에 넣는다. 받은 것은 남고 다시 시작하면 나머지를 받으므로 판은 '완료' 다.
+    //     엑셀을 쓰지 못한 것은 '오류' 다 — 사람이 손을 써야 한다.
+    QStringList cutKinds;      // 도중에 끊긴 종류의 이름
+    auto closeKind = [&](const QString &kind, const QJsonObject &r, int count, int media) -> QString {
+        noteResult(r);         // 중지 · 시간 초과여도 그때까지의 새 글 수 · 가장 새 글은 남긴다
+        if (!isRunning) {
+            m_backend->log("중지했습니다 — 엑셀에 담지 못한 글은 다음 판에 다시 받습니다", "warning", "bluesky");   // 데몬은 명령 끝에서야 엑셀을 쓴다
+            return QString();
+        }
+        const QString name = bskyKindName(kind);
+        const bool dead = r.contains("error"), limited = r.contains("cut");   // dead — 목록을 묻지도 못했다(프로필을 읽지 못함 · 도우미가 꺼짐)
+        const bool broke = dead || limited || r.contains("api_error");
+        const bool got = !dead && r["count"].toInt(r["posts"].toInt(0)) > 0;
+        if (!dead && (got || !broke)) m_backend->noteTrackReached();          // 대상에 닿았다(r58)
+
+        QString why = limited ? QStringLiteral("요청 제한(Rate Limit)에 걸렸습니다") : (dead ? r["error"] : r["api_error"]).toString().left(200);
+        const QString again = limited ? QStringLiteral("조금 뒤에 다시 시작하") : QStringLiteral("다시 시작하");
+        const QString ledger = r["ledger_error"].toString().left(300);
+        QStringList lost;
+        if (broke && got) {
+            cutKinds << name;
+            m_backend->log(QString("%1: 도중에 끊겨 끝까지 받지 못했습니다 — %2. %3%4면 나머지를 받습니다%5")
+                               .arg(name, why, ledger.isEmpty() ? QStringLiteral("받은 것은 저장했고, ") : QString(), again,
+                                    limited && type != QLatin1String("all") && !m_rateLimitWait
+                                        ? QStringLiteral("('Rate Limit 시 대기 후 재시도' 를 켜면 기다렸다가 이어 받습니다)") : QString()),
+                           "error", "bluesky");
+        } else if (broke) {
+            lost << QString("%1: 받지 못했습니다 — %2. %3십시오").arg(name, why, again);
+        }
+        if (!ledger.isEmpty())
+            lost << QString("%1: 엑셀을 저장하지 못했습니다(%2) — 그 파일이 열려 있으면 닫고 디스크에 빈 곳이 있는지 본 뒤 다시 시작하십시오(다시 받아 적습니다)").arg(name, ledger);
+        if (r["skipped"].toBool(false))
+            m_backend->log(QString("%1: 블루스카이는 본인의 좋아요만 보여 줍니다 — @%2 (으)로 로그인한 계정이 없어 건너뛰었습니다").arg(name, target), "warning", "bluesky");
+        else if (!broke && lost.isEmpty())
+            m_backend->log(QString("%1 완료: %2건, 미디어 %3개").arg(name).arg(count).arg(media), "success", "bluesky");
+        return lost.join(QStringLiteral(" · "));
+    };
+    // 없는 계정(r58) — 대상 목록이 표시하고 다음 판부터 한동안 건너뛴다. 목록의 줄에서는 실패가 아니라 '없음' 이고, 한 대상만 시작한 판은 받은 것이
+    //   없으므로 '오류' 다(트위터와 같다)
+    auto endGone = [&](const QString &g) {
+        m_backend->noteTrackGone(g);
+        const QString why = g == QLatin1String("deleted") ? QString("없는 계정입니다: @%1 (지워졌거나 핸들이 바뀜)").arg(target)
+                                                          : QString("볼 수 없는 계정입니다: @%1 (%2)").arg(target, g);
+        const RunTally *run = RunTally::here();
+        if (run && run->key.contains(QLatin1Char('#'))) {
+            m_backend->log(why + QStringLiteral(" · 다음 판부터 한동안 건너뜁니다(대상 목록에 표시)"), "warning", "bluesky");
+            endRun(0, 0);
+        } else {
+            endRun(0, 0, why);
+        }
+    };
+
     // Build save path
     QString basePath = config["path"].toString();
+#ifdef Q_OS_LINUX
+    // 한국어 우분투의 받는 폴더는 '~/다운로드' 다 — 이름을 박지 않고 물어본다
+    if (basePath.isEmpty()) basePath = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+#else
     if (basePath.isEmpty()) basePath = QDir::homePath() + "/Downloads";
+#endif
     basePath.replace("~", QDir::homePath());
+#ifdef Q_OS_LINUX
+    // 핸들은 대소문자를 가리지 않는데 우분투의 디스크는 가린다 — 이미 있는 계정 폴더의 이름을 쓴다(트위터와 같다). 폴더 이름은 도우미의
+    //   norm_handle 과 같이 '.bsky.social' 을 뗀 것이다
+    {
+        const QString tail = QStringLiteral(".bsky.social");
+        const bool full = target.endsWith(tail);
+        target = FileHelper::reuseExistingName(basePath + "/bluesky", full ? target.chopped(tail.size()) : target) + (full ? tail : QString());
+    }
+#endif
 
     // ── ALL: 전체 수집 모드 ──
     if (type == "all") {
-        m_backend->log("═══ 전체 수집 모드 (Rate Limit 자동 대기) ═══", "success", "bluesky");
         QStringList subTypes = {"posts", "replies", "likes", "comments", "followers", "following", "profile"};
+        if (checkNew) {   // 지난 판에서 이어 볼 수 있게 끝난 종류만 — 댓글 · 팔로워 같은 것은 '새 것만' 이 없다
+            QStringList kinds;
+            for (const auto &v : config["checkKinds"].toArray()) if (subTypes.contains(v.toString()) && checkable(v.toString())) kinds << v.toString();
+            subTypes = kinds.isEmpty() ? QStringList{"posts", "replies"} : kinds;
+            m_backend->log(QString("새 글 확인 — @%1 (Rate Limit 자동 대기)").arg(target), "info", "bluesky");
+        } else {
+            m_backend->log("═══ 전체 수집 모드 (Rate Limit 자동 대기) ═══", "success", "bluesky");
+        }
         int step = 0;
-        int totalCount = 0, totalMedia = 0;
+        QString gone;
+        QStringList failedKinds;   // 통째로 실패한 종류의 이름 — 끝에 댄다
+        const QStringList notPosts = {"followers", "following", "profile"};
 
         for (const auto &subType : subTypes) {
             step++;
-            if (!isRunning) break;
+            if (!isRunning) { if (checkable(subType)) sawAll = false; break; }
 
-            m_backend->log(QString("▶ [%1/%2] %3 수집...").arg(step).arg(subTypes.size()).arg(subType), "info", "bluesky");
+            // ★ 종류마다 하위 판 하나 — 그 끝은 이 판의 끝이 아니다. 장부가 저마다라 수는 더한다. 사람 목록 · 프로필의 수는 글 수에 넣지 않는다
+            NestedRun part(notPosts.contains(subType) ? QString() : subType);
+            const QString name = bskyKindName(subType);
+            m_backend->log(QString("▶ [%1/%2] %3 수집...").arg(step).arg(subTypes.size()).arg(name), "info", "bluesky");
 
             QJsonObject cmd;
             cmd["action"] = subType;
@@ -448,43 +586,42 @@ void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool
                 cmd["until"] = config["until"].toString();
             }
 
+            addCheck(cmd);
+
             QJsonObject result = sendCommand(cmd, isRunning, 24 * 3600 * 1000);
+            finishKind(subType, result);
+
+            if (result.contains("gone")) { gone = result["gone"].toString(); break; }
 
             // count/media는 error 시에도 있을 수 있음 (중지 시 마지막 progress)
-            int count = result["count"].toInt(result["posts"].toInt(0));
-            int media = result["media"].toInt(0);
-            totalCount += count;
-            totalMedia += media;
-            noteResult(result, subType);
-
-            if (result.contains("gone")) {
-                // ★ 없는 계정(r58) — 오류가 아니라 '없음'. 대상 목록이 표시하고 다음 판부터 한동안 건너뛴다.
-                const QString g = result["gone"].toString();
-                m_backend->noteTrackGone(g);
-                m_backend->log(QString("@%1 — %2 · 이 계정은 다음 판부터 한동안 건너뜁니다(대상 목록에 표시)")
-                                   .arg(target, g == "deleted" ? QStringLiteral("없는 계정") : QStringLiteral("볼 수 없는 계정(") + g + ")"),
-                               "warning", "bluesky");
+            const int count = checkNew ? qMax(0, result["new_count"].toInt(0)) : result["count"].toInt(result["posts"].toInt(0));
+            const int media = result["media"].toInt(0);
+            const QString why = closeKind(subType, result, count, media);
+            if (!why.isEmpty()) m_backend->log(why, "error", "bluesky");
+            m_backend->updateStats(count, media, why.isEmpty() ? QStringLiteral("완료") : QStringLiteral("오류"), "bluesky");
+            if (part.failed()) failedKinds << name;
+            if (isRunning && !m_daemonReady) {   // 도우미가 꺼졌다 — 뒤의 종류도 받을 수 없다
+                if (step < subTypes.size() && !failedKinds.isEmpty()) failedKinds.last() += QStringLiteral("부터 그 뒤의 것 모두");
                 break;
             }
-            if (result.contains("error")) {
-                QString err = result["error"].toString();
-                if (count > 0)
-                    m_backend->log(QString("%1 중단: %2건").arg(subType).arg(count), "warning", "bluesky");
-                else
-                    m_backend->log(subType + " 오류: " + err, "warning", "bluesky");
-                if (err.contains("Profile not found") || err.contains("not found") || err.contains("InvalidRequest")) {
-                    m_backend->log("❌ 사용자를 찾을 수 없습니다. 핸들을 확인해주세요.", "error", "bluesky");
-                    break;
-                }
-            } else {
-                m_backend->log(QString("%1 완료: %2건").arg(subType).arg(count), "success", "bluesky");
-                m_backend->noteTrackReached();   // 대상에 닿았다(r58)
-            }
         }
+        if (!gone.isEmpty()) { endGone(gone); return; }
 
-        m_backend->log(QString("═══ 전체 수집 완료! 합계: %1건, 미디어: %2 ═══").arg(totalCount).arg(totalMedia), "success", "bluesky");
-        m_backend->updateStats(totalCount, totalMedia, "완료", "bluesky");
-        stopDaemon();
+        keepCheck();
+        QString why;
+        if (isRunning) {
+            if (checkNew && (newPosts > 0 || (failedKinds.isEmpty() && cutKinds.isEmpty()))) sayNew();   // 끊긴 확인은 '새 글 없음' 이라고 하지 않는다
+            if (!failedKinds.isEmpty())
+                why = QString("%1: %2 — 위의 오류를 본 뒤 다시 시작하십시오")
+                          .arg(checkNew ? QStringLiteral("새 글을 확인하지 못한 것") : QStringLiteral("전체 수집에서 받지 못한 것"), failedKinds.join(QStringLiteral(" · ")));
+            else if (!cutKinds.isEmpty())
+                m_backend->log(QString("%1: %2 — 다시 시작하면 나머지를 받습니다")
+                                   .arg(checkNew ? QStringLiteral("새 글을 끝까지 확인하지 못한 것") : QStringLiteral("전체 수집을 마쳤지만 끝까지 받지 못한 것"),
+                                        cutKinds.join(QStringLiteral(" · "))), "warning", "bluesky");
+            else if (const RunTally *run = RunTally::here(); run && !checkNew)
+                m_backend->log(QString("═══ 전체 수집 완료! 합계: %1건, 미디어: %2 ═══").arg(run->posts()).arg(run->media()), "success", "bluesky");
+        }
+        endRun(0, 0, why);
         return;
     }
 
@@ -514,32 +651,21 @@ void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool
         cmd["query"] = config["query"].toString();
     }
 
-    m_backend->log(type + " 수집 시작 → " + target, "info", "bluesky");
+    addCheck(cmd);
+    m_backend->log(checkNew ? QString("새 글 확인 — @%1").arg(target) : bskyKindName(type) + " 수집 시작 → " + target, "info", "bluesky");
 
     // Send command and wait for completion (can take hours)
     QJsonObject result = sendCommand(cmd, isRunning, 24 * 3600 * 1000);  // 24h timeout
+    finishKind(type, result);
+    keepCheck();
 
-    if (result.contains("gone")) {
-        // ★ 없는 계정(r58) — 위 '전체' 와 같다
-        const QString g = result["gone"].toString();
-        m_backend->noteTrackGone(g);
-        m_backend->log(QString("@%1 — %2 · 이 계정은 다음 판부터 한동안 건너뜁니다(대상 목록에 표시)")
-                           .arg(target, g == "deleted" ? QStringLiteral("없는 계정") : QStringLiteral("볼 수 없는 계정(") + g + ")"),
-                       "warning", "bluesky");
-    } else if (result.contains("error")) {
-        noteResult(result, type);   // 중지 · 시간 초과여도 그때까지의 새 글 수 · 가장 새 글은 남긴다
-        if (result["error"].toString() == QLatin1String("Stopped by user"))
-            m_backend->log("중지했습니다 — 엑셀에 담지 못한 글은 다음 판에 다시 받습니다", "warning", "bluesky");   // 데몬은 명령 끝에서야 엑셀을 쓴다
-        else
-            m_backend->log("오류: " + result["error"].toString(), "error", "bluesky");
-    } else {
-        noteResult(result, type);
-        m_backend->noteTrackReached();   // 대상에 닿았다(r58)
-        int count = result["count"].toInt(result["posts"].toInt(0));
-        int media = result["media"].toInt(0);
-        m_backend->log(QString("완료! %1: %2, Media: %3").arg(type).arg(count).arg(media), "success", "bluesky");
-        m_backend->updateStats(count, media, "완료", "bluesky");
+    if (result.contains("gone")) { endGone(result["gone"].toString()); return; }
 
+    const int count = checkNew ? qMax(0, result["new_count"].toInt(0)) : result["count"].toInt(result["posts"].toInt(0));
+    const int media = result["media"].toInt(0);
+    const QString why = closeKind(type, result, count, media);
+    if (checkNew && isRunning && (newPosts > 0 || (why.isEmpty() && cutKinds.isEmpty()))) sayNew();   // 끊긴 확인은 '새 글 없음' 이라고 하지 않는다
+    if (why.isEmpty()) {
         // ★ 진짜 페이지 캡쳐 — 데몬이 만든 Excel에서 post_url 추출 → 브라우저로 방문해서 저장
         if (config["realCapture"].toBool(true) && isRunning) {
             QString shortHandle = target;
@@ -622,61 +748,51 @@ void BlueskyCollector::collect(const QJsonObject &config, const std::atomic<bool
         }
     }
 
-    stopDaemon();
+    endRun(count, media, why);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
 // generateMediaGallery — 사용자 폴더 통째 스캔 → gallery.html 생성
 //   모든 jpg/png/gif/webp/mp4/webm 그리드. lightbox 클릭. lazy loading.
+//   ★ 파일 이름에는 남이 쓴 글이 들어간다. 예전에는 작은따옴표 속성에 넣어(toHtmlEscaped 는 작은따옴표를 바꾸지 않는다) 이름 속의 ' 하나로 속성을 벗어나
+//     스크립트를 심을 수 있었고, 크게 보기는 주소를 HTML 로 이어 붙였다. '#' · '?' · '%' 가 든 이름은 주소가 거기서 끊겨 열리지도 않았다(검토 16회차).
+//     그래서 속성은 큰따옴표로, 주소는 조각마다 퍼센트로, 스크립트에 넣는 목록은 JSON 으로 적고, 크게 보기는 요소를 만들어 붙인다.
+//     .arg() 를 잇따라 부르지 않는다 — 퍼센트로 적은 주소의 '%20' 을 다음 .arg() 가 제 자리로 읽는다.
 // ═════════════════════════════════════════════════════════════════════════
-void BlueskyCollector::generateMediaGallery(const QString &userDir, const QString &handle)
+struct GalleryItem { QString relPath; bool video; qint64 size; };
+
+static QString galleryUrl(const QString &relPath)
 {
-    QStringList imageExts = {"jpg", "jpeg", "png", "gif", "webp", "avif"};
-    QStringList videoExts = {"mp4", "webm", "mov", "m4v"};
+    QStringList parts = relPath.split(QLatin1Char('/'));
+    for (QString &part : parts) part = QString::fromLatin1(QUrl::toPercentEncoding(part));
+    return parts.join(QLatin1Char('/'));
+}
 
-    struct MediaItem { QString relPath; QString type; QString folder; qint64 size; };
-    QList<MediaItem> items;
-
-    QDirIterator it(userDir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
-    while (it.hasNext()) {
-        QString full = it.next();
-        QString rel = QDir(userDir).relativeFilePath(full);
-        if (rel.startsWith("gallery") || rel.endsWith(".html") || rel.endsWith(".xlsx")
-            || rel.endsWith(".json") || rel.endsWith(".txt") || rel.endsWith(".log")) continue;
-        QString ext = QFileInfo(full).suffix().toLower();
-        QString type;
-        if (imageExts.contains(ext)) type = "image";
-        else if (videoExts.contains(ext)) type = "video";
-        else continue;
-        MediaItem mi;
-        mi.relPath = rel;
-        mi.type = type;
-        mi.folder = QFileInfo(rel).path();
-        mi.size = QFileInfo(full).size();
-        items.append(mi);
+static QString galleryHtml(const QString &handle, const QString &madeAt, const QMap<QString, QList<GalleryItem>> &folders)
+{
+    QJsonArray list;      // 크게 보기가 쓰는 목록 — 화면의 차례 그대로
+    QString groups;
+    for (auto it = folders.constBegin(); it != folders.constEnd(); ++it) {
+        groups += "<div class=\"group\"><div class=\"group-title\">📁 " + it.key().toHtmlEscaped() + " (" + QString::number(it.value().size())
+                + "개)</div><div class=\"grid\">";
+        for (const GalleryItem &g : it.value()) {
+            const QString url = galleryUrl(g.relPath);
+            const QString size = g.size > 1024 * 1024 ? QString::number(g.size / 1024.0 / 1024.0, 'f', 1) + "M" : QString::number(g.size / 1024) + "K";
+            groups += "<div class=\"item\" data-name=\"" + g.relPath.section(QLatin1Char('/'), -1).toHtmlEscaped() + "\" onclick=\"openLb("
+                    + QString::number(list.size()) + ")\">"
+                    + (g.video ? "<video preload=\"metadata\" muted src=\"" + url + "\"></video><span class=\"badge\">🎬 "
+                               : "<img loading=\"lazy\" src=\"" + url + "\" alt=\"\"><span class=\"badge\">")
+                    + size + "</span></div>";
+            list.append(QJsonObject{{"path", url}, {"video", g.video}});
+        }
+        groups += "</div></div>";
     }
+    // '<' 를 \\u003c 로 — 목록 속의 '</script>' 가 스크립트를 끝내지 않게
+    const QString json = QString::fromUtf8(QJsonDocument(list).toJson(QJsonDocument::Compact)).replace(QLatin1Char('<'), QLatin1String("\\u003c"));
 
-    if (items.isEmpty()) {
-        m_backend->log("🖼 갤러리: 미디어 없음 — 생성 안 함", "info", "bluesky");
-        return;
-    }
-
-    // 폴더별 그룹 (replies / posts / likes 등)
-    QMap<QString, QList<MediaItem>> grouped;
-    for (const auto &mi : items) grouped[mi.folder].append(mi);
-
-    QString galleryPath = userDir + "/gallery.html";
-    QFile f(galleryPath);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        m_backend->log(QString("🖼 갤러리 생성 실패: %1").arg(galleryPath), "warning", "bluesky");
-        return;
-    }
-
-    QString html;
-    html += "<!DOCTYPE html><html><head><meta charset=utf-8>";
-    html += "<title>Bluesky 미디어 갤러리 — @" + handle.toHtmlEscaped() + "</title>";
-    html += "<meta name=viewport content='width=device-width,initial-scale=1'>";
-    html += R"(<style>
+    const QString who = handle.toHtmlEscaped();
+    return "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Bluesky 미디어 갤러리 — @" + who + "</title>"
+           "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" + R"(<style>
         body{font-family:-apple-system,BlinkMacSystemFont,system-ui,sans-serif;background:#0e0e10;color:#e7e7ea;margin:0;padding:20px;}
         h1{font-size:20px;margin:0 0 8px;color:#7c5cff;}
         .meta{color:#888;font-size:13px;margin-bottom:24px;}
@@ -694,63 +810,18 @@ void BlueskyCollector::generateMediaGallery(const QString &userDir, const QStrin
         .nav button{background:rgba(124,92,255,0.2);color:#7c5cff;border:1px solid #7c5cff44;padding:6px 12px;border-radius:6px;cursor:pointer;font-size:12px;}
         .nav button:hover{background:rgba(124,92,255,0.4);}
         #filter input{background:#1a1a1d;color:#fff;border:1px solid #333;padding:6px 10px;border-radius:6px;width:240px;font-size:13px;}
-    </style></head><body>)";
-    html += "<h1>🦋 Bluesky 미디어 갤러리 — @" + handle.toHtmlEscaped() + "</h1>";
-    html += QString("<div class=meta>미디어 %1개 · %2 그룹 · 생성 %3</div>")
-        .arg(items.size()).arg(grouped.size()).arg(Common::jstNow().toString());
-    html += "<div class=nav><div id=filter><input type=text id=q placeholder='파일명 검색...' oninput='filterItems()'></div></div>";
-
-    int totalIdx = 0;
-    for (auto it = grouped.constBegin(); it != grouped.constEnd(); ++it) {
-        const QString &folder = it.key();
-        const QList<MediaItem> &list = it.value();
-        html += "<div class=group>";
-        html += QString("<div class=group-title>📁 %1 (%2개)</div>").arg(folder.toHtmlEscaped()).arg(list.size());
-        html += "<div class=grid>";
-        for (const auto &mi : list) {
-            QString relEsc = mi.relPath.toHtmlEscaped();
-            QString fileEsc = QFileInfo(mi.relPath).fileName().toHtmlEscaped();
-            QString sizeStr = mi.size > 1024 * 1024
-                ? QString::number(mi.size / 1024.0 / 1024.0, 'f', 1) + "M"
-                : QString::number(mi.size / 1024) + "K";
-            if (mi.type == "image") {
-                html += QString("<div class=item data-name='%1' onclick='openLb(%2)'>")
-                    .arg(fileEsc).arg(totalIdx);
-                html += QString("<img loading=lazy src='%1' alt=''>").arg(relEsc);
-                html += QString("<span class=badge>%1</span></div>").arg(sizeStr);
-            } else {
-                html += QString("<div class=item data-name='%1' onclick='openLb(%2)'>")
-                    .arg(fileEsc).arg(totalIdx);
-                html += QString("<video preload=metadata muted src='%1'></video>").arg(relEsc);
-                html += QString("<span class=badge>🎬 %1</span></div>").arg(sizeStr);
-            }
-            totalIdx++;
-        }
-        html += "</div></div>";
-    }
-
-    // Lightbox + JS
-    html += R"(<div class=lightbox id=lb onclick='closeLb()'><div id=lbInner></div></div><script>
-        const items=[)";
-    bool first = true;
-    for (auto it = grouped.constBegin(); it != grouped.constEnd(); ++it) {
-        for (const auto &mi : it.value()) {
-            if (!first) html += ",";
-            html += QString("{path:'%1',type:'%2'}")
-                .arg(mi.relPath.toHtmlEscaped().replace("'", "\\'"))
-                .arg(mi.type);
-            first = false;
-        }
-    }
-    html += R"(];
+    </style></head><body>)" + "<h1>🦋 Bluesky 미디어 갤러리 — @" + who + "</h1><div class=\"meta\">미디어 " + QString::number(list.size()) + "개 · "
+           + QString::number(folders.size()) + " 그룹 · 생성 " + madeAt.toHtmlEscaped() + "</div>"
+           "<div class=\"nav\"><div id=\"filter\"><input type=\"text\" id=\"q\" placeholder=\"파일명 검색...\" oninput=\"filterItems()\"></div></div>"
+           + groups + "<div class=\"lightbox\" id=\"lb\" onclick=\"closeLb()\"><div id=\"lbInner\"></div></div><script>\n        const items=" + json + R"(;
         let cur=0;
         function openLb(i){cur=i;render();document.getElementById('lb').classList.add('show');}
-        function closeLb(){document.getElementById('lb').classList.remove('show');document.getElementById('lbInner').innerHTML='';}
+        function closeLb(){document.getElementById('lb').classList.remove('show');document.getElementById('lbInner').replaceChildren();}
         function render(){
-            const m=items[cur];
-            const el=document.getElementById('lbInner');
-            if(m.type==='image') el.innerHTML='<img src="'+m.path+'">';
-            else el.innerHTML='<video src="'+m.path+'" autoplay controls></video>';
+            const m=items[cur], el=document.createElement(m.video?'video':'img');
+            if(m.video){el.autoplay=true;el.controls=true;}
+            el.src=m.path;
+            document.getElementById('lbInner').replaceChildren(el);
         }
         document.addEventListener('keydown',e=>{
             if(!document.getElementById('lb').classList.contains('show'))return;
@@ -765,8 +836,43 @@ void BlueskyCollector::generateMediaGallery(const QString &userDir, const QStrin
             });
         }
     </script></body></html>)";
-    f.write(html.toUtf8());
+}
+
+void BlueskyCollector::generateMediaGallery(const QString &userDir, const QString &handle)
+{
+    QStringList imageExts = {"jpg", "jpeg", "png", "gif", "webp", "avif"};
+    QStringList videoExts = {"mp4", "webm", "mov", "m4v"};
+
+    QMap<QString, QList<GalleryItem>> folders;   // 폴더별 그룹 (replies / posts / likes 등)
+    int found = 0;
+
+    QDirIterator it(userDir, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        QString full = it.next();
+        QString rel = QDir(userDir).relativeFilePath(full);
+        if (rel.startsWith("gallery") || rel.endsWith(".html") || rel.endsWith(".xlsx")
+            || rel.endsWith(".json") || rel.endsWith(".txt") || rel.endsWith(".log")) continue;
+        QString ext = QFileInfo(full).suffix().toLower();
+        const bool video = videoExts.contains(ext);
+        if (!video && !imageExts.contains(ext)) continue;
+        folders[QFileInfo(rel).path()].append({rel, video, QFileInfo(full).size()});
+        ++found;
+    }
+
+    if (!found) {
+        m_backend->log("🖼 갤러리: 미디어 없음 — 생성 안 함", "info", "bluesky");
+        return;
+    }
+
+    QString galleryPath = userDir + "/gallery.html";
+    QFile f(galleryPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        m_backend->log(QString("🖼 갤러리 생성 실패: %1").arg(galleryPath), "warning", "bluesky");
+        return;
+    }
+
+    f.write(galleryHtml(handle, Common::jstNow().toString(), folders).toUtf8());
     f.close();
-    m_backend->log(QString("🖼 갤러리 생성: %1 (미디어 %2개)").arg(galleryPath).arg(items.size()),
+    m_backend->log(QString("🖼 갤러리 생성: %1 (미디어 %2개)").arg(galleryPath).arg(found),
                    "success", "bluesky");
 }

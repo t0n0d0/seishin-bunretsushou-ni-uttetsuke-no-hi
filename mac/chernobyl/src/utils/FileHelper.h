@@ -12,7 +12,7 @@ namespace FileHelper {
 void setFileTimes(const QString &filePath, const QDateTime &timestamp);
 void setFileTimes(const QString &filePath, const QString &timestampStr);
 
-// Add macOS Finder comment
+// Add macOS Finder comment (우분투는 확장 속성 user.xdg.comment — 파일 앱의 속성 창에는 나오지 않지만 파일을 따라다닌다)
 void setFinderComment(const QString &filePath, const QString &comment);
 // Finder 메모를 못 달았을 때(자동화 허락 없음 등) 한 번 알릴 곳 — 앱이 켤 때 기록 함수를 건다
 std::function<void(const QString &)> &finderCommentFailureHook();
@@ -31,13 +31,16 @@ QString sanitizeFilename(const QString &name, int maxLength = 200);
 //   그 자리에서 막힌다. 실측: 보충 안에 4묶음.
 QString reuseExistingName(const QString &parentDir, const QString &name);
 
-// ★ rootDir 아래 모든 이름을 디스크에 NFC 로 적는다(맥 전용 — 다른 OS 는 0 을 돌려준다).
+// ★ rootDir 아래 모든 이름을 디스크에 NFC 로 적는다(맥 · 우분투 — 윈도우는 0 을 돌려준다).
 //   맥 Qt 는 파일을 만들 때 이름을 늘 NFD(자모 분리)로 적는다 — 디스크 이미지로 확인했다.
 //   윈도우(NTFS)·리눅스 NAS(ext4·Btrfs)는 NFC 가 표준이라, 그대로 옮기면 한글이 'ㅎㅏㄴ' 처럼
 //   보이고, 윈도우판이 받은 같은 파일(NFC)과 ext4·Btrfs 에서 '다른 이름' 으로 나란히 생긴다.
 //   APFS 는 두 형태를 같은 이름으로 찾으므로 바꿔도 앱의 경로는 그대로 통한다.
 //   ★ 대소문자 구분 APFS 에서는 정규화만 다른 이름으로의 rename 이 '성공' 하고 아무것도 안 바뀐다 —
 //     임시 이름을 한 번 거친다. 안쪽부터 바꾼다. 바꾼 개수를 돌려준다.
+//   ★ 우분투는 스스로 NFD 를 적지 않지만, 맥에서 쓰던 디스크(exFAT · NTFS)에는 남아 있을 수 있다. 리눅스는 이름을 바이트로 찾으므로
+//     그런 파일은 '없는 것' 으로 보여 다시 받고 둘이 나란히 생긴다. 같은 NFC 이름이 이미 있으면 건드리지 않고, rootDir 자신의
+//     이름은 그대로 둔다(바꾸면 부른 쪽이 든 경로가 없는 곳이 된다).
 int normalizeNamesToNfc(const QString &rootDir);
 
 // ★ 어느 파일시스템에 저장해도 같은 이름이 되게 다듬는다 (윈도우판 4b87220 과 같은 규칙).
@@ -56,6 +59,19 @@ int normalizeNamesToNfc(const QString &rootDir);
 //     그런 자리는 본문 쪽을 미리 줄여서 맞춘다(downloadTweetMedia 가 그렇게 한다).
 QString portableName(const QString &name, int maxBytes = 255);
 
+// ★ 우분투 — 완성된 파일 이름(확장자까지)을 디스크가 받는 길이로 줄인다. 맥 · 윈도우에서는 받은 이름 그대로 돌려준다.
+//   리눅스의 이름 한 칸은 255 '바이트' 까지다. 맥(APFS)은 255 '글자' 라 한글 · 일본어 이름이 세 배 길게 들어간다 —
+//   같은 이름을 그대로 쓰면 "File name too long" 으로 파일이 만들어지지 않는다.
+//     · maxBytes(기본 239)는 도구가 뒤에 붙이는 임시 꼬리('_exiftool_tmp' 13 · '.XXXXXX' 7 …)까지 255 안에 들게 잡은 값
+//     · 넘칠 때만 앞을 남기고 '_' + 이름의 해시 8자 + 확장자로 끝낸다 — 앞이 같은 두 이름이 하나로 겹치지 않고, 늘 같은 이름이 된다
+//     · dir 에 그 이름의 파일이 이미 있으면 그대로 돌려준다(맥에서 받아 온 exFAT · NTFS 디스크에는 더 긴 이름이 있다)
+QString fitFileName(const QString &dir, const QString &name, int maxBytes = 239);
+
+// ★ 우분투 — path 가 놓인 디스크가 윈도우 계열(FAT · exFAT · NTFS · SMB)인가. 그런 곳은 : * ? " < > | \ 가 든 이름을 만들지 못한다.
+//   맥은 드라이버가 알아서 바꿔 적어 주지만 리눅스는 저장이 실패한다 — '유닉스 원문 보존'(setUnixFilenames)을 쓸 수 없는 자리다.
+//   맥 · 윈도우에서는 늘 false.
+bool diskNeedsWindowsNames(const QString &path);
+
 // ★ 산출물을 최종 저장 위치로 안전하게 옮긴다.
 //   QFile::rename 만 쓰면 두 경우에 실패한다 — (1) 대상이 다른 디스크(NAS·외장)일 때,
 //   (2) 같은 이름이 이미 있을 때. 실패를 확인하지 않으면 원본까지 지워 파일이 유실된다.
@@ -69,11 +85,21 @@ bool moveFileSafe(const QString &srcPath, const QString &dstPath, QString *err =
 //   true 로 켜서 특수문자를 원문 그대로 보존한다.
 void setUnixFilenames(bool on);
 bool unixFilenames();
+#ifdef Q_OS_LINUX
+// 이 스레드에서 짓는 이름의 규칙 — 판마다 받는 디스크가 다를 수 있다. 앱의 규칙은 하나라, ext4 로 원문 이름을 쓰며 도는 판이 있는데 exFAT 로
+//   받는 판이 시작하면 앞 판의 이름까지 도중에 전각 문자로 바뀌어 이미 받은 것을 못 알아봤다.
+struct ThreadNameRule {
+    explicit ThreadNameRule(bool unixNames);
+    ~ThreadNameRule();
+    ThreadNameRule(const ThreadNameRule &) = delete;
+    ThreadNameRule &operator=(const ThreadNameRule &) = delete;
+};
+#endif
 
 // Ensure directory exists
 bool ensureDir(const QString &path);
 
-// macOS 다운로드 메타데이터 설정 (xattr — QProcess 없이 직접 syscall)
+// macOS 다운로드 메타데이터 설정 (xattr — QProcess 없이 직접 syscall). 우분투는 user.xdg.origin.url(크롬이 받은 파일에 다는 것과 같은 자리)
 void setDownloadMeta(const QString &filePath, const QString &url);
 
 // ──────────────────────────────────────────────────────────

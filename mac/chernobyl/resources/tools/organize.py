@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """정리하기 — 받은 파일을 사용자의 정리 기준대로 '따로' 모은다. 원본은 그대로 둔다.
 
     정리할 곳/                                   ← 대상마다 사용자가 고른 최상위 폴더(예: gaekkin)
@@ -244,6 +245,119 @@ def _lib():
     return _libc or None
 
 
+# ── 우분투 — 디스크의 자리 · 종류 · 배타적 이름 바꾸기 ───────────────────────────────────────
+LINUX = sys.platform == 'linux'
+_FAT = frozenset({'vfat', 'msdos', 'exfat'})
+_lx_c = None
+_fat_devs: dict = {}
+_no_xattr_told: set = set()
+
+
+def lx_mounts() -> list:
+    """[(자리, 종류, 원천, '주:부' 장치 번호)] — /proc/self/mountinfo. 커널이 바로 주는 글이라 끊긴 서버에도 막히지 않는다.
+    자리 이름의 빈칸 · 탭 · 줄바꿈 · \\ 는 \\040 처럼 여덟진 세 자리로 온다."""
+    out = []
+    try:
+        with open('/proc/self/mountinfo', 'rb') as f:
+            lines = f.read().split(b'\n')
+    except OSError:
+        return out
+
+    def plain(b: bytes) -> str:
+        return os.fsdecode(re.sub(rb'\\([0-3][0-7]{2})', lambda m: bytes([int(m.group(1), 8)]), b))
+    for ln in lines:
+        a, dash, b = ln.partition(b' - ')
+        a, b = a.split(b' '), b.split(b' ')
+        if dash and len(a) >= 5 and len(b) >= 2:
+            out.append((plain(a[4]), b[0].decode('ascii', 'replace').lower(), plain(b[1]), a[2].decode('ascii', 'replace')))
+    return out
+
+
+def lx_mount_top(p: str):
+    """우분투 — 붙였다 뗐다 하는 자리 ('volume' | 'cloud', 그 자리) 또는 (None, None). Common.cpp volumeTopOf 와 같은 규칙.
+    /media/<사용자>/<디스크> · /run/media/<사용자>/<디스크> · /mnt/<이름> 은 디스크, 파일 앱이 붙인 서버(…/gvfs/<공유>)는 붙어 있는 동안만
+    그 폴더가 보인다. 지금 걸려 있으면 커널의 자리를, 아니면(뽑힌 디스크) 자리의 모양으로 짚는다."""
+    m = re.match(r'^(/run/user/\d+/gvfs/[^/]+)', p)
+    if m:
+        return 'cloud', m.group(1)
+    for root, depth in (('/media', 2), ('/run/media', 2), ('/mnt', 1)):
+        if p != root and not p.startswith(root + '/'):
+            continue
+        on = [x[0] for x in lx_mounts() if (x[0] == root or x[0].startswith(root + '/')) and (p == x[0] or p.startswith(x[0] + '/'))]
+        if on:
+            return 'volume', max(on, key=len)
+        parts = [x for x in p[len(root):].split('/') if x]
+        return ('volume', '/'.join([root] + parts[:depth])) if len(parts) >= depth else (None, None)
+    return None, None
+
+
+def lx_fstype(path: str) -> str:
+    """우분투 — path 가 놓인 디스크의 종류('ext4' · 'exfat' …). 모르면 ''."""
+    p = os.path.realpath(path)
+    best = ('', '')
+    for on, kind, _src, _dev in lx_mounts():
+        if (on == '/' or p == on or p.startswith(on + '/')) and len(on) >= len(best[0]):
+            best = (on, kind)
+    return best[1]
+
+
+def ino(st) -> int:
+    """'같은 파일이 그대로인가' 를 견줄 파일 번호. ★ 리눅스의 FAT · exFAT 는 번호를 메모리에 올릴 때마다 새로 매긴다 — 견주면 손대지 않은
+    파일이 '그 사이 바뀜' 으로 보여 옮기기가 받은 곳에 두고, 디스크를 다시 꽂을 때마다 모든 지문을 다시 잰다. 그런 디스크에서는 0."""
+    if not LINUX:
+        return st.st_ino
+    fat = _fat_devs.get(st.st_dev)
+    if fat is None:
+        dev = '%d:%d' % (os.major(st.st_dev), os.minor(st.st_dev))
+        fat = _fat_devs[st.st_dev] = any(x[3] == dev and x[1] in _FAT for x in lx_mounts())
+    return 0 if fat else st.st_ino
+
+
+def lx_rename_excl(tmp: str, dst: str):
+    """우분투 — renameat2(RENAME_NOREPLACE). True 달았다 · False 이미 있다 · None 이 디스크(또는 커널)가 모른다. 그 밖은 OSError."""
+    global _lx_c
+    if _lx_c is None:
+        try:
+            _lx_c = ctypes.CDLL(None, use_errno=True).renameat2
+            _lx_c.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            _lx_c.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            _lx_c = False
+    if not _lx_c:
+        return None
+    if _lx_c(-100, os.fsencode(tmp), -100, os.fsencode(dst), 1) == 0:   # AT_FDCWD · RENAME_NOREPLACE
+        return True
+    e = ctypes.get_errno()
+    if e == errno.EEXIST:
+        return False
+    if e in (errno.EINVAL, errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+        return None
+    raise OSError(e, os.strerror(e), dst)
+
+
+def _losable(a: dict, dst: str) -> dict:
+    """우분투 — dst 의 디스크가 확장 속성을 받지 않으면(exFAT · FAT · 일부 서버) 이 앱이 단 것(받은 곳 주소 · 메모 · EXIF 표시)은 빼고 돌려준다.
+    ★ 맥은 그런 디스크에도 '._' 파일로 속성을 남기지만 리눅스는 그런 길이 없다. 이것 때문에 옮기기를 막으면 exFAT 외장 디스크로는 한 파일도
+      옮길 수 없다 — 같은 주소가 엑셀에 있으므로 잃어도 되는 것으로 보고, 디스크마다 한 번 알린다. 다른 프로그램이 단 속성은 그대로 지킨다."""
+    mine = [n for n in a if n in ('user.xdg.origin.url', 'user.xdg.comment') or n.startswith('user.com.hanishiki.')]
+    if not LINUX or not mine:
+        return a
+    try:
+        os.getxattr(dst, 'user.xdg.origin.url', follow_symlinks=False)
+        return a
+    except OSError as ex:
+        if ex.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS):
+            return a
+    try:
+        dev = os.lstat(dst).st_dev
+    except OSError:
+        dev = 0
+    if dev not in _no_xattr_told:
+        _no_xattr_told.add(dev)
+        log('이 디스크는 파일의 확장 속성(받은 곳 주소 · 메모)을 받지 않아 그것 없이 둡니다 — 같은 주소가 엑셀에 있습니다 (%s)' % os.path.dirname(dst))
+    return {n: v for n, v in a.items() if n not in mine}
+
+
 # ── 확장 속성(xattr) — 파인더 설명(Finder comment) · kMDItemWhereFroms(글 주소) · com.hanishiki.exif(EXIF 를 다 쓴 표시) ·
 #   폴더의 com.hanishiki.profile_url / banner_url 같은 것. ★ 다른 디스크로의 복사(clonefile 이 안 되는 곳)는 예전엔 데이터만 옮겨
 #   이것들을 모두 잃었다(검토 9회차) — copyfile(3) 로 메타데이터(확장 속성 · 플래그 · 권한 · 시각)를 함께 옮긴다.
@@ -292,7 +406,8 @@ def xattrs(path: str) -> dict:
             return out
         try:
             for n in os.listxattr(path, follow_symlinks=False):
-                if n not in XATTR_SKIP:
+                # 리눅스 — 프로그램이 달 수 있는 것은 'user.' 뿐이다(system. · security. 는 디스크 · 시스템의 것이라 옮길 수 없다)
+                if n not in XATTR_SKIP and (not LINUX or n.startswith('user.')):
                     out[n] = os.getxattr(path, n, follow_symlinks=False)
         except OSError as ex:
             if ex.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
@@ -362,26 +477,38 @@ def xattr_diff(src: str, dst: str) -> list:
         a = xattrs(src)
         if not a:
             return []
+        a = _losable(a, dst)
         b = xattrs(dst)
     except OSError as ex:
         return ['?%s' % (ex.strerror or ex)]
     return sorted(n for n, v in a.items() if b.get(n) != v)
 
 
-def carry_xattrs(src: str, dst: str) -> tuple:
-    """src 의 확장 속성 중 dst 에 없는 것만 dst 에 단다(있는 값은 덮지 않는다). ({단 이름: 값}, 값이 달라 두고 온 이름들)."""
-    a = xattrs(src)
+def carry_xattrs(src: str, dst: str, note=None) -> tuple:
+    """src 의 확장 속성 중 dst 에 없는 것만 dst 에 단다(있는 값은 덮지 않는다). ({단 이름: 값}, 값이 달라 두고 온 이름들).
+    note({이름: 값}) — 달기 '전에' 부른다. 합치기가 일지에 먼저 적어, 단 뒤 끊겨도 되돌리기가 뗀다(검토 15회차)."""
+    a = _losable(xattrs(src), dst)
     if not a:
         return {}, []
     b = xattrs(dst)
-    added, differ = {}, []
-    for n, v in sorted(a.items()):
-        if n not in b:
-            set_xattr(dst, n, v)
-            added[n] = v
-        elif b[n] != v:
-            differ.append(n)
+    added = {n: v for n, v in sorted(a.items()) if n not in b}
+    differ = [n for n in sorted(a) if n in b and b[n] != a[n]]
+    if added and note:
+        note(added)
+    for n, v in added.items():
+        set_xattr(dst, n, v)
     return added, differ
+
+
+def drop_locks(path: str) -> None:
+    """잠금(uchg — 파인더의 '잠금') · 덧붙이기만(uappnd) 플래그를 뗀다. 우리가 만든 사본에만 쓴다."""
+    try:
+        fl = getattr(os.lstat(path), 'st_flags', 0)
+        lock = fl & (stat.UF_IMMUTABLE | stat.UF_APPEND | getattr(stat, 'SF_IMMUTABLE', 0) | getattr(stat, 'SF_APPEND', 0))
+        if lock:
+            os.chflags(path, fl & ~lock, follow_symlinks=False)
+    except (OSError, AttributeError, NotImplementedError):
+        pass
 
 
 def copy_meta(src: str, dst: str) -> None:
@@ -402,13 +529,7 @@ def copy_meta(src: str, dst: str) -> None:
             shutil.copystat(src, dst, follow_symlinks=False)
         except OSError:
             pass
-    try:
-        fl = getattr(os.lstat(dst), 'st_flags', 0)
-        lock = fl & (stat.UF_IMMUTABLE | stat.UF_APPEND | getattr(stat, 'SF_IMMUTABLE', 0) | getattr(stat, 'SF_APPEND', 0))
-        if lock:
-            os.chflags(dst, fl & ~lock, follow_symlinks=False)
-    except (OSError, AttributeError, NotImplementedError):
-        pass
+    drop_locks(dst)
 
 
 def clone_or_copy(src: str, tmp: str) -> str:
@@ -416,13 +537,22 @@ def clone_or_copy(src: str, tmp: str) -> str:
     시각은 원본대로. 'clone' | 'copy'."""
     lib = _lib()
     if lib is not None:
+        made = False
         try:
             if lib.clonefile(os.fsencode(src), os.fsencode(tmp), 0x0001) == 0:   # CLONE_NOFOLLOW
+                made = True
+                # ★ clonefile 은 파인더의 '잠금'(uchg)도 옮긴다 — 그대로면 시각을 맞출 수도, 이름을 달 수도, 치울 수도 없어 그 파일은 늘
+                #   'File exists' 로 실패하고 잠긴 임시 파일이 판마다 하나씩 남았다(검토 15회차). 복사(copy_meta)와 같이 뗀다
+                drop_locks(tmp)
                 st = os.stat(src)
                 os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
                 return 'clone'
         except (AttributeError, OSError):
-            pass
+            if made:   # 반쯤 만든 사본을 치우고 바이트 복사로
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
     with open(src, 'rb') as fi, open(tmp, 'xb') as fo:
         while True:
             if STOP.is_set():
@@ -451,10 +581,12 @@ def publish(tmp: str, dst: str) -> bool:
             return False
         if e not in (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS):
             raise OSError(e, os.strerror(e), dst)
+    if LINUX:
+        got = lx_rename_excl(tmp, dst)
+        if got is not None:
+            return got
     try:   # renamex_np 가 안 되는 파일 시스템(일부 NAS) — 하드 링크는 '없을 때만' 성공한다
         os.link(tmp, dst)
-        os.unlink(tmp)
-        return True
     except FileExistsError:
         return False
     except OSError:
@@ -462,6 +594,20 @@ def publish(tmp: str, dst: str) -> bool:
             return False
         os.rename(tmp, dst)
         return True
+    try:
+        os.unlink(tmp)
+    except OSError:
+        # ★ 새 이름은 달았는데 옛 이름을 지울 수 없다(받은 곳 폴더가 읽기 전용) — 옮긴 것이 아니다. 새 이름을 거두고 알린다. 예전엔 '이름이
+        #   이미 있다' 로 답해, 휴지통으로 보내기가 '1 (2).jpg' '1 (3).jpg' … 를 끝없이 만들었다(검토 15회차).
+        #   옛 이름이 이미 없으면(NFS 는 지운 뒤에도 '없음' 으로 답할 때가 있다) 옮긴 것이다 — 새 이름이 유일한 이름이니 건드리지 않는다
+        if not os.path.lexists(tmp):
+            return True
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
+    return True
 
 
 def wanted(name: str, captures: bool) -> bool:
@@ -581,6 +727,8 @@ _DEAD_LOGGED: set = set()
 def _net_mount(path: str):
     """경로가 놓인 붙였다 뗐다 하는 자리 — ('volume' | 'duck' | 'cloud', 그 자리) 또는 (None, None)."""
     p = os.path.abspath(os.path.expanduser(path))
+    if LINUX:
+        return lx_mount_top(p)
     m = re.match(r'^(/Volumes/[^/]+)', p)
     if m:
         return 'volume', m.group(1)
@@ -595,7 +743,7 @@ def _probe_alive(mp: str, timeout: float = 8.0) -> bool:
     """★ 따로 띄운 stat 으로 본다(앱의 probeMountAlive 와 같은 방식) — 끊긴 네트워크 마운트에 이 프로세스가 stat 을 걸면
     커널에서 끝없이 기다려 정리 전체가 멈춘다. 시간 안에 답이 없으면 떨어진 것으로 본다."""
     try:
-        r = subprocess.run(['/usr/bin/stat', '-f', '%z', mp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        r = subprocess.run(['/usr/bin/stat', '-c' if LINUX else '-f', '%s' if LINUX else '%z', mp], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
         return r.returncode == 0
     except subprocess.TimeoutExpired:
         return False
@@ -617,7 +765,7 @@ def root_state(path: str):
         res = (False, '%s — %s' % (NOT_ATTACHED, mp))
     elif kind == 'volume':
         real = os.path.realpath(mp)   # '/Volumes/Macintosh HD' 는 / 로 가는 링크 — 마운트 자리가 아니어도 붙어 있다
-        if real.startswith('/Volumes/') and not os.path.ismount(real):
+        if (LINUX or real.startswith('/Volumes/')) and not os.path.ismount(real):
             res = (False, '%s — %s' % (NOT_ATTACHED, mp))
     elif kind == 'duck':
         try:   # 연결이 끊긴 Mountain Duck 자리는 빈 폴더로 남는다
@@ -756,7 +904,8 @@ def find_sources(rule: dict, info=None):
             exact = [n for n in names if _nfc(n).lower() in want]
             if exact and not (plat in ID_JOINED and numeric):
                 # ★ 블루스카이는 'alice' 와 'alice.bsky.social' 이 같은 계정이다(뗀 이름 · 다 쓴 이름 — 둘 다 있으면 둘 다 받은 곳)
-                found.extend(os.path.join(base, n) for n in (sorted(exact) if plat == 'bluesky' else exact[:1]))
+                #   우분투의 디스크는 큰/작은 글자 · NFC/NFD 가 다르면 다른 폴더다(맥에서 온 디스크) — 그것도 같은 계정이라 모두 받은 곳이다
+                found.extend(os.path.join(base, n) for n in (sorted(exact) if plat == 'bluesky' or LINUX else exact[:1]))
                 continue
             cand = []
             if plat in ID_JOINED:
@@ -1169,10 +1318,10 @@ class Index:
     def src_digest(self, path: str, st, key: str) -> str:
         c = self.src.get(key)
         self.seen.add(key)
-        if c and c[:4] == [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino]:
+        if c and c[:4] == [st.st_size, st.st_mtime_ns, st.st_ctime_ns, ino(st)]:
             return c[4]
         h = sha256_of(path)
-        self.src[key] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino, h] + (c[5:6] if c and len(c) > 5 else [])
+        self.src[key] = [st.st_size, st.st_mtime_ns, st.st_ctime_ns, ino(st), h] + (c[5:6] if c and len(c) > 5 else [])
         return h
 
     def link(self, key: str, rel: str) -> None:
@@ -1390,6 +1539,10 @@ def run_rule(i: int, rule: dict, captures: bool, dry: bool) -> dict:
     m = re.match(r'^(/Volumes/[^/]+)', os.path.realpath(os.path.dirname(dest.rstrip('/')) or dest))
     if m and not os.path.ismount(m.group(1)):
         return fail('%s 가 붙어 있지 않습니다 — 디스크를 연결한 뒤 다시' % m.group(1))
+    if LINUX:
+        kind, mp = lx_mount_top(os.path.realpath(os.path.dirname(dest.rstrip('/')) or dest))
+        if mp and not (os.path.ismount(mp) if kind == 'volume' else os.path.isdir(mp)):
+            return fail('%s 가 붙어 있지 않습니다 — 디스크를 연결한 뒤 다시' % mp)
     if not os.path.isdir(dest):
         # 최상위 폴더(예: …/gaekkin) 하나는 만들어 준다 — 바로 위 폴더가 있을 때만. 깊은 경로를 통째로 만들지 않는다
         parent = os.path.dirname(dest.rstrip('/'))
