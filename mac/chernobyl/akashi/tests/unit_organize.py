@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import ast
+import ctypes
 import errno
 import importlib.util
 import json
@@ -143,6 +144,59 @@ def run(r, i=0):
 
 def logs(level=None):
     return [e['msg'] for e in EVENTS if e.get('ev') == 'log' and (level is None or e.get('level') == level)]
+
+
+def publish_cases(check, d: Path) -> None:
+    """publish — 있는 이름을 덮지 않고 옮긴다. renamex_np 를 모르는 디스크(일부 NAS)는 하드 링크로 한다(검토 15회차).
+    ★ 옛 이름을 지울 수 없으면 옮긴 것이 아니다 — 새 이름을 거두고 오류로 알린다. 예전엔 '이름이 이미 있다' 로 답해, 휴지통으로 보내기가
+      '1 (2).jpg' '1 (3).jpg' … 를 끝없이 만들었다. 옛 이름이 이미 없으면(NFS 는 지운 뒤에도 '없음' 으로 답할 때가 있다) 옮긴 것이다 —
+      새 이름이 유일한 이름이니 지우면 자료가 사라진다."""
+    class NoRename:      # 이 디스크는 renamex_np 를 모른다
+        @staticmethod
+        def renamex_np(_a, _b, _flags):
+            ctypes.set_errno(errno.ENOTSUP)
+            return -1
+
+    real_lib, real_excl, real_link, real_unlink = org._lib, org.lx_rename_excl, os.link, os.unlink
+
+    def go(name: str, taken=False):
+        a, b = mk(d / name / 'from.jpg', b'NEW'), d / name / 'to.jpg'
+        if taken:
+            mk(b, b'OLD')
+        try:
+            r = org.publish(str(a), str(b))
+        except OSError as e:
+            r = 'err%d' % (e.errno or 0)
+        return r, a.read_bytes() if a.exists() else None, b.read_bytes() if b.exists() else None
+
+    def refuse(path, *_a, **_k):
+        raise OSError(errno.EACCES, 'no', path)
+
+    def gone_twice(path, *_a, **_k):
+        real_unlink(path)
+        raise FileNotFoundError(errno.ENOENT, 'gone', path)
+
+    def no_link(a, _b, **_k):
+        raise OSError(errno.ENOTSUP, 'no link', a)
+
+    got = [go('plain'), go('plain-taken', True)]
+    check('publish — 빈 이름이면 옮기고, 있는 이름은 덮지 않는다', got == [(True, None, b'NEW'), (False, b'NEW', b'OLD')], got)
+    try:
+        org._lib = lambda: NoRename
+        org.lx_rename_excl = lambda *_a: None        # 우분투의 같은 길(renameat2)도 모르는 디스크로 친다
+        got = [go('link'), go('link-taken', True)]
+        check('publish — renamex_np 를 모르는 디스크도 같다(하드 링크)', got == [(True, None, b'NEW'), (False, b'NEW', b'OLD')], got)
+        os.unlink = lambda p, *a, **k: refuse(p) if str(p).endswith('from.jpg') else real_unlink(p, *a, **k)
+        got = go('link-stuck')
+        check('publish — 옛 이름을 지울 수 없으면 새 이름을 거두고 오류로 알린다', got == ('err%d' % errno.EACCES, b'NEW', None), got)
+        os.unlink = lambda p, *a, **k: gone_twice(p) if str(p).endswith('from.jpg') else real_unlink(p, *a, **k)
+        got = go('link-gone')
+        check('publish — 옛 이름이 이미 없으면 옮긴 것이다(유일한 이름을 지우지 않는다)', got == (True, None, b'NEW'), got)
+        os.unlink, os.link = real_unlink, no_link
+        got = [go('rename'), go('rename-taken', True)]
+        check('publish — 하드 링크도 안 되는 디스크는 이름을 보고 옮긴다', got == [(True, None, b'NEW'), (False, b'NEW', b'OLD')], got)
+    finally:
+        org._lib, org.lx_rename_excl, os.link, os.unlink = real_lib, real_excl, real_link, real_unlink
 
 
 def main() -> int:
@@ -362,6 +416,7 @@ def main() -> int:
     got = sorted(os.path.relpath(p, tmpw) for p, _st in org.walk_files(str(tmpw), False, 'me', errs))
     check('plat 없이 부르면 예전 규칙(_complete 도 그대로 · 남의 프로필 빼기)',
           got == ['media/_complete/a.jpg', 'profiles/target/Me(@me)/profile_20261003.jpg'], got)
+    publish_cases(check, work / 'publish')
     return check.summary()
 
 

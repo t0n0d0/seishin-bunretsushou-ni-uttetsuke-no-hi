@@ -33,6 +33,20 @@ if [ -z "$PYTHONPATH" ]; then
 fi
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# ★ 우분투판 — 앱이 알려 준 파이썬, 아니면 이 꾸러미의 것(옆 · 설치된 자리)만 쓴다. 시스템 파이썬에는 yt_dlp 가 없다.
+#   덧씌우기는 pypkgs_linux(Common.cpp userPyOverlayDir) — 맥에서 옮겨 온 pypkgs 는 맥용 모듈이라 보지 않는다.
+if [ "$(uname -s 2>/dev/null)" = "Linux" ]; then
+  if [ -z "$PYTHONPATH" ]; then
+    _OV="$(ls -1dt "${XDG_DATA_HOME:-$HOME/.local/share}"/*/pypkgs_linux "${XDG_DATA_HOME:-$HOME/.local/share}"/*/*/pypkgs_linux 2>/dev/null | head -1)"
+    [ -n "$_OV" ] && [ -d "$_OV" ] && PYTHONPATH="$_OV" && export PYTHONPATH
+  fi
+  for P in "$HANISHIKI_PYTHON" "$DIR/../python_env/bin/python3" /opt/hanishiki/Resources/python_env/bin/python3; do
+    [ -n "$P" ] && [ -x "$P" ] && exec "$P" -m yt_dlp "$@"
+  done
+  echo "앱에 든 파이썬을 찾지 못했습니다 — 앱을 다시 설치하십시오" >&2
+  exit 1
+fi
+
 # ★ 앱이 불렀으면 앱이 번들 파이썬 경로를 알려 준다 — 그것부터 쓴다.
 #   아래의 '/Applications 훑기' 는 앱이 외장 디스크에 있으면 번들을 못 찾아 시스템 파이썬(3.9)으로
 #   떨어졌다 → "unsupported version of Python" 으로 죽었다(실측 2026-09-19).

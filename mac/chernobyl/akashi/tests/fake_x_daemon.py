@@ -40,12 +40,20 @@ r56 media fixtures (optional, all keys may be absent — then nothing changes):
   "media_base": "http://127.0.0.1:PORT"    # media URLs point at the test's fake media server (serve_media below)
   "followers" / "following": [{"id": "...", "sn": "..."}], "followers_fail_from_page": 3   # HTTP 500 from that page on
   "conversations": {"<tweet id>": [own-like items with "author"]}                         # TweetDetail replies (Phase 4)
+runs side by side (run_flags.py; optional — without these keys nothing changes):
+  "who": true                         # every logged request also names the target its process looked up last (one process = one run)
+  "hold": [{"action": "search", "who": "tgt", "secs": 6}]   # such a request logs {"hold": secs} and answers only after secs; SIGTERM is
+                                      # ignored meanwhile, so a stopped run lingers. "who" is optional (absent = any run)
+  "dead_tokens": ["tok", ...]         # accounts (auth_token) whose login is dead: every API request answers 401
+one kind that fails (twitter_check.py 12; optional):
+  "fail": ["likes", ...]              # these actions always answer HTTP 500, every other action works
 """
-import json, os, re, sys
+import json, os, re, signal, sys, time
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/fake_x")
 TOKEN = ""   # 이 데몬이 받은 계정(가짜 auth_token) — 정지 계정 흉내(suspended_tokens)에 쓴다. 값은 어디에도 적지 않는다
+WHO = None   # 이 데몬이 마지막으로 찾은 대상(state 의 who 를 켰을 때만) — 데몬 하나가 판 하나라, 나란히 도는 판의 요청을 가린다
 STATE = os.path.join(HOME, "state.json")
 REQLOG = os.path.join(HOME, "requests.jsonl")
 
@@ -56,6 +64,8 @@ def state():
 
 
 def logreq(o):
+    if WHO is not None:
+        o = dict(o, who=WHO)
     with open(REQLOG, "a", encoding="utf-8") as f:
         f.write(json.dumps(o, ensure_ascii=False) + "\n")
 
@@ -405,14 +415,18 @@ def do_follow_list(st, args, a):
     if chunk and off + page < len(users):
         entries.append(cursor_entry(str(off + page)))
     logreq({"action": a, "off": off, "page": pno, "n": len(chunk)})
-    return {"status": 200, "body": {"data": {"user": {"result": {"timeline": {"timeline": {
-        "instructions": [{"type": "TimelineAddEntries", "entries": entries}]}}}}}}}
+    ins = {"timeline": {"instructions": [{"type": "TimelineAddEntries", "entries": entries}]}}
+    if a in ("favoriters", "retweeters"):      # 글 하나의 명단 — 사람이 아니라 <이름>_timeline 아래에 온다
+        return {"status": 200, "body": {"data": {a + "_timeline": ins}}}
+    return {"status": 200, "body": {"data": {"user": {"result": {"timeline": ins}}}}}
 
 
-def serve_media(port=0, fail_once=(), log_path=None):
+def serve_media(port=0, fail_once=(), log_path=None, slow=None):
     """시험의 가짜 미디어 서버(127.0.0.1) — 어떤 경로든 작은 그림 · 영상 바이트를 준다. fail_once 의 글자를 품은 경로는
-    처음 한 번만 503. 돌려주는 값: (서버, 포트). 시험이 끝나면 server.shutdown()."""
+    처음 한 번만 503. 돌려주는 값: (서버, 포트). 시험이 끝나면 server.shutdown().
+    slow = {경로에 든 글자: 초} — 그만큼 늦게 답한다(시험이 도중에 바꿔도 된다). srv.fail_once 에 더 넣으면 그것도 한 번 503."""
     import threading
+    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     pending = set(fail_once)
     lock = threading.Lock()
@@ -430,6 +444,7 @@ def serve_media(port=0, fail_once=(), log_path=None):
             if log_path:
                 with open(log_path, "a", encoding="utf-8") as f:
                     f.write(json.dumps({"path": self.path, "failed": bool(hit)}) + "\n")
+            time.sleep(max([v for k, v in (slow or {}).items() if k in path] or [0]))
             if hit:
                 self.send_response(503)
                 self.send_header("Content-Length", "0")
@@ -444,13 +459,44 @@ def serve_media(port=0, fail_once=(), log_path=None):
             self.wfile.write(body)
 
     srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    srv.fail_once = pending
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, srv.server_address[1]
+
+
+def note_who(st, a, args):
+    """state 의 who — 요청마다 '누구의 판인가' 를 함께 적는다. 켜지 않으면 기록의 꼴이 예전 그대로다."""
+    global WHO
+    if not st.get("who"):
+        WHO = None
+    elif a == "user_by_screen_name":
+        WHO = args.get("screen_name") or ""
+    elif WHO is None:
+        WHO = ""
+
+
+def hold(st, a):
+    """state 의 hold — 중지를 눌러도 곧 끝나지 않는 일꾼(엑셀 저장 · 답 기다림)의 흉내. 그동안 SIGTERM 을 못 들은 척한다."""
+    for h in st.get("hold", []):
+        if h.get("action") == a and h.get("who", WHO) == WHO:
+            before = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            logreq({"action": a, "hold": h["secs"]})
+            time.sleep(h["secs"])
+            signal.signal(signal.SIGTERM, before)
+            return
 
 
 def handle(args):
     st = state()
     a = args.get("action", "")
+    note_who(st, a, args)
+    if TOKEN and TOKEN in st.get("dead_tokens", []):
+        logreq({"action": a, "dead": True})
+        return {"status": 401, "body": {}}
+    hold(st, a)
+    if a in st.get("fail", []):          # 이 동작만 늘 거절한다 — '전체' 에서 한 종류만 실패하는 판을 만든다
+        logreq({"action": a, "failed": True})
+        return {"status": 500, "body": {}}
     if st.get("rate_limit_once") == a:   # 이 동작의 다음 요청 하나만 429 — 계정이 도는 길을 시험한다
         st.pop("rate_limit_once")
         with open(STATE, "w", encoding="utf-8") as f:
@@ -478,7 +524,7 @@ def handle(args):
         return do_bookmarks(st, args)
     if a == "tweet_detail":
         return do_tweet_detail(st, args)
-    if a in ("followers", "following") and a in st:
+    if a in ("followers", "following", "favoriters", "retweeters") and a in st:
         return do_follow_list(st, args, a)
     logreq({"action": a, "unknown": True})
     return {"status": 200, "body": {"data": {}}}

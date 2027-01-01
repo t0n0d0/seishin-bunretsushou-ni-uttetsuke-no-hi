@@ -1,0 +1,35 @@
+# 우분투판에 들어가는 부품 — 한 줄에 하나: 이름|받아 둘 파일 이름|확인값|주소
+#
+#   확인값  sha256:<값>       배포처가 적어 둔 값(2026-12-25 에 각 배포처의 쪽에서 읽음). 다르면 빌드가 멈춘다.
+#          md5:<값>:<크기>   SHA-256 을 적어 두지 않는 배포처(Chrome for Testing) — 구글 저장소가 알려 주는 MD5 와 크기로 대 보고,
+#                          받은 파일의 SHA-256 을 빌드 기록에 찍는다. 찍힌 값을 여기에 sha256: 으로 옮겨 적으면 더 단단해진다.
+#          git:<커밋>        그 커밋 하나만 받는다. 커밋 번호가 곧 내용의 해시라 git 이 스스로 견준다.
+#   판을 올릴 때는 주소와 확인값을 함께 고친다(맥판의 자리: scripts/download_tools.sh · mac/chernobyl/scripts/bundle_python.sh).
+#   이 파일이 바뀌면 러너의 부품 캐시도 새로 만든다(.github/workflows/ubuntu.yml).
+#
+# ── Qt 6.11.3 공식 빌드(RHEL 9.6 · glibc 2.34 에서 지음 → 우분투 24.04 의 2.39 에서 뜬다). 인텔 맥판과 같은 판 ──
+qt-qtbase|qt-qtbase.7z|sha256:ce282da4d8a83dc216ed96b715202872d655177189c16205dc5fab09b41a9f09|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/6.11.3-0-202610220312qtbase-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtdeclarative|qt-qtdeclarative.7z|sha256:424a4012edd475e21c108df6e297ab034cb786ec91f5fe451d20e3a5540e486d|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/6.11.3-0-202610220312qtdeclarative-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtsvg|qt-qtsvg.7z|sha256:7b71eea32674d6ac8e9b5b1d3819f510c6081619ca440b6cac86fd970942cf7a|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/6.11.3-0-202610220312qtsvg-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtwayland|qt-qtwayland.7z|sha256:510a61a415699e83a9d0431c7e3d4621e50776c7f57aefbe0f9a841132e2dd99|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/6.11.3-0-202610220312qtwayland-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qttranslations|qt-qttranslations.7z|sha256:50991f143b82942001c73a263fe50e6fafa256d68c4da67ac8a7a9771dbfbdb9|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/6.11.3-0-202610220312qttranslations-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-icu|qt-icu.7z|sha256:16f1e8f409bd9f0b248e36d10deab498d0c1b33d25e0a515a076b1f6b5a1ab28|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.linux_gcc_64/6.11.3-0-202610220312icu-linux-Rhel8.6-x86_64.7z
+qt-qtwebchannel|qt-qtwebchannel.7z|sha256:db54c84002cc0701e7a761f5dc6dd60db0455962be74a8679542432e97520788|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.addons.qtwebchannel.linux_gcc_64/6.11.3-0-202610220312qtwebchannel-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtwebsockets|qt-qtwebsockets.7z|sha256:a1a49d30276d341a9b29321b56586d88cdb19d2c161762cc5980f7a0a7e15161|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.addons.qtwebsockets.linux_gcc_64/6.11.3-0-202610220312qtwebsockets-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtpositioning|qt-qtpositioning.7z|sha256:b050147b7e47cf7da6b16ab3e01dd78a93920c508c6d4929d5832ef1818671f6|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.addons.qtpositioning.linux_gcc_64/6.11.3-0-202610220312qtpositioning-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtserialport|qt-qtserialport.7z|sha256:198d0908b633439c6094a78db1715f70592c9ddb8bd6d1b6cf5ca57621857949|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.addons.qtserialport.linux_gcc_64/6.11.3-0-202610220312qtserialport-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+# webp · tiff 해독기 — 없으면 무결성 검사가 멀쩡한 파일을 '손상' 이라고 한다(윈도우판에서 겪은 일). 공식 빌드는 두 라이브러리를 안에 품고 있다.
+qt-qtimageformats|qt-qtimageformats.7z|sha256:05d9f331274a6b4247020f592306975b745a9ef2799b4a01dd7a4b881555d197|https://download.qt.io/online/qtsdkrepository/linux_x64/desktop/qt6_6113/qt6_6113/qt.qt6.6113.addons.qtimageformats.linux_gcc_64/6.11.3-0-202610220312qtimageformats-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+qt-qtwebengine|qt-qtwebengine.7z|sha256:ddd874383cb7d5c1a2afc484363f366d0d763d1e566840e2190716906fcd4822|https://download.qt.io/online/qtsdkrepository/linux_x64/extensions/qtwebengine/6113/x86_64/extensions.qtwebengine.6113.linux_gcc_64/6.11.3-0-202610220311qtwebengine-Linux-RHEL_9_6-GCC-Linux-RHEL_9_6-X86_64.7z
+# ── 캡처용 브라우저 — 맥판 둘과 같은 판(152.0.7977.54) ──
+chrome|chrome-linux64.zip|sha256:88af83664e1e5f79dc1c1378d0699b98dddd69690a748addf4ccbe322bfacedf|https://storage.googleapis.com/chrome-for-testing-public/152.0.7977.54/linux64/chrome-linux64.zip
+# ── ffmpeg 9.0.2 — ffmpeg.org 가 리눅스용으로 안내하는 BtbN 의 달 끝 빌드(2년 보관) · 라이브러리를 나눠 쓰는 꾸러미(정적판의 절반 크기) ──
+ffmpeg|ffmpeg-linux64.tar.xz|sha256:90a42a7d9689c031beacc3d03b139fd8243351d616988e8a74188df949fe5d08|https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-linux64-gpl-shared-9.0.tar.xz
+# ── 맥판과 같은 판 ──
+deno|deno-linux64.zip|sha256:8101865641cbede56f08ad19c0a67a87df84bce127fee0d3e3e1f7467717ffa6|https://github.com/denoland/deno/releases/download/v2.9.3/deno-x86_64-unknown-linux-gnu.zip
+rclone|rclone-linux64.zip|sha256:fe435e0c36228e7c2f116a8701f01127bb1f694005fc11d1f27186c8bca4115d|https://downloads.rclone.org/v1.74.4/rclone-v1.74.4-linux-amd64.zip
+python|python-linux64.tar.gz|sha256:bc35984c271adb7b0d2f730eced89fbbb96246c4d716c415e4af7ed686627831|https://github.com/astral-sh/python-build-standalone/releases/download/20260320/cpython-3.14.3+20260320-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
+# exiftool 13.59 — 옛 판의 체크섬은 배포처에서 내려가 있어 저장소의 커밋(태그 13.59)을 받는다.
+exiftool|exiftool.git|git:2200871d9cef988051d2a99d67df3bda6cbb30a8|https://github.com/exiftool/exiftool.git
+# QXlsx v1.5.0 (엑셀 쓰기) — CMakeLists.txt 의 FetchContent 가 받던 것과 같은 커밋을 미리 받아 넘긴다. 태그는 옮겨질 수 있어 커밋으로 박는다.
+qxlsx|qxlsx.git|git:0333829478e2f2674ee89512fa6508235bdb3e35|https://github.com/QtExcel/QXlsx.git

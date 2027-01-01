@@ -15,6 +15,8 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <optional>
+#include "RunTally.h"
 
 class MainWindow;
 class Config;
@@ -43,13 +45,17 @@ public:
     // 모든 창에 — '되풀이해도 결과가 같은' 화면 갱신 전용.
     void runJsAll(const QString &js);
     void log(const QString &message, const QString &type = "info", const QString &platform = QString());
+    // 수집기가 지금까지 받은 수와 상태를 알린다. 판을 도는 스레드에서는 그 판의 셈(RunTally)에 모이고, 끝 상태('완료' · '오류')는 화면에 곧장
+    //   가지 않는다 — 판이 정말 끝난 뒤 끝 처리가 한 번만 알린다. 0 · 0 은 '모른다' 라 센 수를 지우지 않는다.
     void updateStats(int posts, int media, const QString &status, const QString &platform = QString());
+    // 이 스레드가 도는 판을 계속해도 되나 — 멈췄거나 앱이 끝나는 중이면 아니다. 판 밖에서는 platform 의 깃발로 본다
+    bool runWanted(const QString &platform) const;
+    // 이 판은 차례를 기다리다 멈췄다 — 아무것도 받지 않았으므로 파일 정리를 건너뛴다
+    void noteRunNeverStarted();
     // 수집 종료 후 로그 꼬리에서 오류 다발 감지 시 로컬 LLM 진단 (SelfRepair 연동)
     void llmDiagnoseIfBroken(const QString &platformName, const QString &trackKey);
     // 자가진단 보고서 전문을 화면(설정 → 유지보수 → 자가진단)으로 — JSON 으로 감싸서 넘긴다
     void pushSelfDiagnosisReport(const QString &report);
-    // 수집 종료 시 UI 시작/정지 버튼 동기화 통지 (CollectionGuard 소멸자에서 호출)
-    void notifyCollectionEnded(const QString &platform);
 
     // 단일 스페이스 URL 을 outDir 에 yt-dlp 로 다운로드(스페이스 자동탐지에서도 재사용). 성공 시 true.
     //   running: 중지 판단용 실행 플래그(병렬 트랙 flag). nullptr 이면 platformRunning("twitter") 사용.
@@ -64,10 +70,11 @@ signals:
 
 public slots:
     // Config
-    void loadConfig();
+    void loadConfigFor(const QString &win);   // 화면이 뜰 때마다 그 창이 부른다 — win 은 그 화면의 이름표(index.html _winId)
     void saveConfig(const QString &configJson);
     void saveFormData(const QString &formJson);
     void loadFormData();
+    void openFeatureWindow(const QString &tab, const QString &title);   // 별도 창으로만 여는 탭(메뉴 '기능' 과 같은 길)
 
     // 로컬 AI (자가진단 LLM) — 번들 llama-server 수동 제어 (설정 탭 토글)
     // AI 대상을 정하는 세 함수 — 8737 을 직접 쓰지 말고 반드시 이것을 쓴다.
@@ -129,6 +136,7 @@ public slots:
 
     // Check if any collection is running
     bool isAnyRunning() const;
+    bool somethingToStop() const { return isAnyRunning() || !m_restartWaits.isEmpty(); }   // 메인 스레드에서만 — Dock 의 '수집 중지'
 
     // 정리하기 — 받은 파일을 대상마다 정한 곳으로 '따로' 모은다(tools/organize.py, 원본은 그대로).
     //   rulesJson = {"rules":[…], "captures":bool}. 진행은 화면 organizeEvent(줄 JSON)로 간다.
@@ -157,9 +165,11 @@ public slots:
     void followListStop();
 
     // Navigation
-    void browsePath(const QString &platform);
+    //   win — 부른 화면의 이름표(index.html _winId). 답은 그 창에만 간다(빈 글이면 모든 창). 예전엔 본 창에만 가서 텀블러 창에서 고른 폴더가
+    //   본 창의 칸에 들어갔다(검토 16회차)
+    void browsePath(const QString &platform, const QString &win = QString());
     void openFolder(const QString &path);
-    void pasteToField(const QString &fieldId);
+    void pasteToField(const QString &fieldId, const QString &win = QString());
     void pasteClipboard();
 
     // External windows (kept for backward compat, now no-ops)
@@ -173,7 +183,8 @@ public slots:
 
     // Collection
     void startCollection(const QString &configJson);
-    void stopCollection(const QString &platformName);
+    void stopCollection(const QString &name);        // 플랫폼("twitter" — 단일과 줄 모두)이나 줄 하나("twitter#3")
+    void stopAllCollections();                       // 지금 도는 것 모두(Dock 메뉴의 '수집 중지')
     void checkNewPosts(const QString &platformName);
 
     // YouTube
@@ -259,7 +270,7 @@ public slots:
     Q_INVOKABLE void testProxy();          // 앱·데몬 두 갈래가 어떤 IP 로 나가는지 로그로(프로필 없이 = 직접 연결)
 
     Q_INVOKABLE void getAppInfo();                   // JS onAppInfo(json) — 이름/판/만든 곳
-    Q_INVOKABLE void getDiagnosticInfo();
+    Q_INVOKABLE void getDiagnosticInfo(const QString &win = QString());   // JS onDiagInfo(text) — 부른 창에만
     Q_INVOKABLE void killZombieChromes();
     // ★ crash 로그 폴더 — 경로는 백엔드가 OS 에 맞춰 정한다(index.html 에 경로를 박지 않는다)
     Q_INVOKABLE void openDiagnosticsFolder();
@@ -299,7 +310,7 @@ public slots:
     Q_INVOKABLE void listMountedVolumes();
 
     // (옛 NAS 버튼/dialog — 호환 위해 남김, UI 에서 더 이상 노출 안 됨)
-    Q_INVOKABLE void pickMountedVolume(const QString &targetInputId);
+    Q_INVOKABLE void pickMountedVolume(const QString &targetInputId, const QString &win = QString());
     Q_INVOKABLE void setAllPathsToNas();
 
     // ★ 저장 모드 변경 — "local" (각 플랫폼 직접 지정) / "nas" / "external"
@@ -374,11 +385,43 @@ private:
     void consHoldsLoad();
     void consHoldsSave();
     void consHoldsPush();
-    bool naikakukaiWatchHeld(const QJsonObject &watch);
+    // 이 감시가 합치기 뒤 보류인가(메인 스레드). 경로의 정체는 적어 둔 것으로 견준다 — maxAgeMs 보다 묵었거나 아직 재지 않았으면 뒤에서 재고
+    //   *unknown=true 로 알린다(그때 돌려주는 값은 false). maxAgeMs < 0 이면 묵은 것도 쓴다(화면 표시 · 로그)
+    bool naikakukaiWatchHeld(const QJsonObject &watch, qint64 maxAgeMs = -1, bool *unknown = nullptr);
+    QString consPathId(const QString &path, qint64 maxAgeMs, bool isRoot, bool *known);
+    void consPathIdGot(const QString &path, const QString &id);
     // 앱의 임시 디스크에서 못 옮긴 캡쳐를 두는 폴더들(.abiwa_cap) — 배달과 합치기 도우미가 같은 목록을 쓴다
     QStringList stagedCaptureDirs() const;
     // '새 트윗 확인' 이 기억한 계정 폴더 · 설정을 버린다(합치기 · 저장 경로가 바뀜) — 다음 수집이 다시 정한다
     void forgetTwitterSequential(const QString &why);
+    // [새트윗확인] · [새글확인](검토 15회차) — 볼 대상은 백엔드가 정해 모든 창의 단추에 알린다(빈 글 = 끈다). 모두 메인 스레드에서만
+    void setCheckNewTarget(const QString &platform, const QString &target);
+    void checkNewDone(QThread *self, int tweets, int media, bool stopped, bool failed);
+    QMap<QString, QString> m_checkNewTargets;   // 플랫폼(twitter · bluesky) → 마지막으로 받은 대상
+    // 블루스카이 — 마지막으로 받은 판의 설정과 그 판이 시작한 때(ms). '새 글' 은 그 뒤에 올라온 글이다. 받은 곳이 바뀌면 버린다
+    void forgetBlueskyCheck(const QString &why);
+    QJsonObject m_blueskyCheck;
+    qint64 m_blueskyCheckSince = 0;
+    // 버린 횟수 — 판이 시작할 때 적어 두고 끝날 때 견준다. 받는 사이 저장 경로가 바뀐 판이 끝나며 옛 폴더를 다시 기억하지 않게(검토 16회차)
+    quint64 m_blueskyForgets = 0;
+    // ── 화면(창)마다 설정 보내기(검토 15회차). 창은 여럿이고(본 창 · 별도 창 · 다시 읽은 화면) 저마다 loadConfigFor 를 부른다 —
+    //   받는 것은 부른 창만, 앱이 뜰 때의 정비는 첫 번에 한 번만. win 이 비면 모든 창(설정 불러오기)
+    void runJsFor(const QString &win, const QString &js);
+    void startupBeforeUi();
+    void startupAfterUi();
+    void sendConfigTo(const QString &win, bool noteMissingDisk);
+    void sendRunStateTo(const QString &win);
+    void sendProxyProfilesTo(const QString &win);
+    void sendFormDataTo(const QString &win);
+    QString tradCoverJs() const;
+    void namesReady(const QJsonObject &config, const QString &platform);   // 우분투 — 맥에서 온 이름(NFD)을 받기 전에 맞춘다
+    void namesForDisk(const QString &savePath, const QString &platform);   // 우분투 — 받을 디스크가 '유닉스 원문 보존' 을 받지 못하면 호환 이름으로(맥은 하는 일 없음)
+    void applyConfigToHelpers();                 // 설정이 통째로 바뀐 뒤(시작 · 불러오기) — 파일 이름 규칙 · WebDAV · 프록시 옮김 알림
+    bool m_startupDone = false;
+    // 화면의 시작 · 중지 단추 — 도는 플랫폼을 적어 두고 모든 창에 알린다. 나중에 뜬 창에도 같은 상태를 보낸다(sendRunStateTo).
+    //   실행 깃발(m_runFlags)을 그대로 쓰지 않는 까닭: 内閣会 폴링도 깃발을 올리지만 화면의 단추는 바꾸지 않는다
+    void pushRunning(const QString &platform, bool on);
+    QSet<QString> m_uiRunning;
     // 손으로 시작한 백업 스레드가 끝날 때까지 맥을 붙든다 — t->start() 바로 앞에서 메인 스레드가 부른다.
     void holdAwakeForBackup(QThread *t);
 
@@ -402,8 +445,13 @@ private:
     //   → 값을 맵 노드에 두지 않는다. 키마다 shared_ptr 로 원자 플래그를 따로 두고,
     //     맵에는 그 포인터만 담는다. 맵이 커지든 줄든 플래그는 제자리에 살아 있고,
     //     읽고 쓰는 것은 std::atomic 이라 스레드 사이에서 반드시 보인다.
+    // ★ 깃발 하나는 판 하나의 것이다(2026-12-24). 단일 수집 · 새 트윗 확인 · 内閣会 폴링은 "twitter", 대상 목록의 줄은 "twitter#3".
+    //   줄은 플랫폼의 깃발을 올리지도 내리지도 않는다. 예전에는 줄도 플랫폼 깃발을 함께 썼다. 그래서 줄 하나가 끝나거나 멈추면 함께 돌던
+    //   단일 수집 · 확인 · 폴링까지 까닭 없이 끊겼고, 텀블러 · 디스코드 같은 줄은 남의 깃발을 보느라 제 중지를 몰랐다.
+    //   수집기는 예전처럼 플랫폼 이름으로 묻는다 — 판을 도는 스레드에서는 그 판의 깃발로 바뀐다(runKeyHere). 메인 스레드에서는 이름
+    //   그대로 본다. '이 플랫폼이 무엇이든 받고 있나' 는 anyRunningFor, '사용자가 시작한 것이 있나' 는 userRunActive 로 묻는다.
     mutable QMap<QString, std::shared_ptr<std::atomic<bool>>> m_runFlags;
-    QMap<QString, bool> m_stopRequested;  // 사용자가 명시적으로 중지 버튼을 눌렀는지 추적
+    QSet<QString> m_stopRequested;  // 사용자가 멈춘 판(열쇠) — 다음 시작 때나 그 판이 끝날 때 지운다. 메인 스레드에서만
     mutable QMutex m_runningMutex;  // m_runFlags(맵 구조) 보호. 플래그 값 자체는 atomic.
     QMutex m_realCaptureMutex;       // captureRealTweetPage 직렬화 (브라우저 단일 인스턴스)
     bool m_realCaptureCookiesInjected = false;  // 첫 캡쳐 시 한 번만 쿠키 주입
@@ -421,8 +469,8 @@ public:
     //   병렬 트랙이 아닌 판(단일 · 内閣会)은 대상 목록에 적을 곳이 없어 모으지 않는다.
     void noteTrackFresh(int newPosts);          // 이번 판에 새로 받은 글 수 — 더한다
     void noteTrackNewest(qint64 msSinceEpoch);  // 그 계정의 가장 새 글 시각 — 큰 것을 둔다
-    void noteTrackEarlyStop(int knownStreak);
-    void noteCollectionFatal();                 // 하위 수집이 통째로 실패했다(공용 m_collectionErrorCount + 이 트랙의 fatal)   // 이미 받은 글이 이어져 일찍 멈췄다
+    void noteTrackEarlyStop(int knownStreak);   // 이미 받은 글이 이어져 일찍 멈췄다
+    void noteCollectionFatal();                 // 이 판(또는 하위 판)이 통째로 실패했다 — 판이 '오류' 로 끝난다(RunTally)
     // 대상 계정이 그 플랫폼에 '없다' 고 확실히 답했다(r58 — deleted · suspended · deactivated …). 대상 목록이 표시하고 한동안 건너뛴다.
     //   네트워크 · 로그인 · 서버 오류로 못 찾은 것에는 부르지 않는다. 内閣会 판이면 그 감시 항목에도 적는다.
     void noteTrackGone(const QString &reason);
@@ -430,7 +478,7 @@ public:
     //   대상을 보지도 못한 판이 표시를 지우지 않게).
     void noteTrackReached();
 private:
-    struct TrackMeta { int errors = 0; int fatal = 0; int fresh = 0; bool freshKnown = false; qint64 newest = 0; int early = 0; QString gone; bool reached = false; };
+    struct TrackMeta { int fresh = 0; bool freshKnown = false; qint64 newest = 0; int early = 0; QString gone; bool reached = false; };   // 오류 수는 RunTally
     QHash<QString, TrackMeta> m_trackMeta;      // 트랙 키("twitter#3") → 이번 판 결과
     QMutex m_trackMetaMutex;
 private:
@@ -450,52 +498,104 @@ private:
     void resealBundleAfterInstall(const QString &why);  // 앱 내부(번들) 설치 후 codesign 봉인 자동 복구
 
     // 쓰레드 안전 중지 플래그 접근 — 맵을 직접 만지는 코드는 이제 없어야 한다.
-    //   runFlag() 는 없으면 만들어서 준다. HttpClient·수집기에 넘길 '죽지 않는'
-    //   포인터가 필요한 자리에서 쓴다.
-    std::shared_ptr<std::atomic<bool>> runFlag(const QString &key) const {
+    // 이 스레드가 도는 판의 깃발 이름 — 판이 그 플랫폼의 것이면 판의 열쇠("twitter#3"), 아니면 이름 그대로
+    static QString runKeyHere(const QString &p) {
+        const RunTally *t = RunTally::here();
+        return (t && t->platform == p) ? t->key : p;
+    }
+    //   runFlag() 는 없으면 만들어서 준다. HttpClient·수집기에 넘길 '죽지 않는' 포인터가 필요한 자리에서 쓴다.
+    std::shared_ptr<std::atomic<bool>> runFlag(const QString &p) const {
+        const QString key = runKeyHere(p);
         QMutexLocker lock(&m_runningMutex);
         auto it = m_runFlags.find(key);
         if (it == m_runFlags.end())
             it = m_runFlags.insert(key, std::make_shared<std::atomic<bool>>(false));
         return it.value();
     }
-    bool platformRunning(const QString &p, bool dflt = false) const {
+    bool platformRunning(const QString &p, bool dflt = false) const { return flagUp(runKeyHere(p), dflt); }
+    // 열쇠 그대로 본다(판의 깃발로 바꾸지 않는다)
+    bool flagUp(const QString &key, bool dflt = false) const {
         QMutexLocker lock(&m_runningMutex);
-        auto it = m_runFlags.constFind(p);
+        auto it = m_runFlags.constFind(key);
         return it == m_runFlags.constEnd() ? dflt : it.value()->load();
     }
-    void setPlatformRunning(const QString &p, bool v) {
-        QMutexLocker lock(&m_runningMutex);
-        auto it = m_runFlags.find(p);
-        if (it == m_runFlags.end()) m_runFlags.insert(p, std::make_shared<std::atomic<bool>>(v));
-        else it.value()->store(v);
+    void setPlatformRunning(const QString &key, bool v) {   // 열쇠 그대로
+        {
+            QMutexLocker lock(&m_runningMutex);
+            auto it = m_runFlags.find(key);
+            if (it == m_runFlags.end()) m_runFlags.insert(key, std::make_shared<std::atomic<bool>>(v));
+            else it.value()->store(v);
+        }
+        showRunningInDock();
     }
-    bool platformKnown(const QString &p) const {
-        QMutexLocker lock(&m_runningMutex);
-        return m_runFlags.contains(p);
-    }
+    // Dock 메뉴의 '상태' · '수집 중지' 를 지금 도는 것에 맞춘다(어느 스레드에서 불러도 된다).
+    //   ★ 예전에는 아무도 고치지 않아 늘 '상태: 대기' 였고, '수집 중지' 는 회색이라 누를 수 없었다(검토 18회차)
+    void showRunningInDock();
     // 순회가 필요한 곳은 맵을 빌려 주지 않고 키 목록만 복사해 준다.
     // 순회 도중 워커가 새 키를 끼워 넣어도 안전하다.
     QStringList runFlagKeys() const {
         QMutexLocker lock(&m_runningMutex);
         return m_runFlags.keys();
     }
-    // platform 또는 platform#N 중 하나라도 돌고 있나.
-    bool anyRunningFor(const QString &platform, const QString &except = QString()) const {
-        const QString prefix = platform + "#";
-        const QStringList keys = runFlagKeys();
-        for (const QString &k : keys) {
-            if (k == except) continue;
-            if (k == platform || k.startsWith(prefix)) { if (platformRunning(k)) return true; }
-        }
+    // 이 플랫폼이 무엇이든 받고 있나 — 단일 · 줄 · 새 트윗 확인 · 内閣会 폴링
+    bool anyRunningFor(const QString &platform) const {
+        const QString prefix = platform + QLatin1Char('#');
+        QMutexLocker lock(&m_runningMutex);
+        for (auto it = m_runFlags.constBegin(); it != m_runFlags.constEnd(); ++it)
+            if ((it.key() == platform || it.key().startsWith(prefix)) && it.value()->load()) return true;
         return false;
     }
-    void stopAllFor(const QString &platform) {
-        const QString prefix = platform + "#";
-        const QStringList keys = runFlagKeys();
-        for (const QString &k : keys)
-            if (k == platform || k.startsWith(prefix)) setPlatformRunning(k, false);
-    }
+
+    // ── 판의 시작 · 끝 · 중지. 여기부터는 메인 스레드에서만 부른다 ──
+    // 사용자가 시작한 것(단일 · 줄 · 새 트윗 확인)이 돌거나 앞 판이 끝나기를 기다리나 — 화면의 시작 · 중지 단추가 이것을 따른다.
+    //   内閣会의 폴링은 세지 않는다(뒤에서 도는 것이라 단추를 잠그지 않는다)
+    bool userRunActive(const QString &platform) const;
+    // 이 플랫폼에서 무엇이든 받고 있거나, 멈춘 판이 아직 마무리 중이거나, 시작을 기다리는 것이 있나 — 内閣会가 새 폴링을 띄우기 전에 본다
+    bool platformBusy(const QString &platform) const;
+    // 판 하나의 결말 — 수집 스레드가 제 셈(RunTally)에서 베껴 담아 넘긴다
+    struct RunEnd {
+        QString platform, key;             // "twitter" · "twitter#3"
+        QString target;                    // 대상 목록의 그 줄이 받던 대상(줄이 아니면 빈 글) — 화면이 같은 대상인지 확인한다
+        QThread *worker = nullptr;         // 견주기만 한다
+        int posts = 0, media = 0, errors = 0;
+        bool failed = false;
+        TrackMeta meta;
+        // 새 트윗 · 새 글 확인 단추에 남길 것
+        bool newTwitterCollector = false, blueskyCheckable = false;
+        QJsonObject asked;                 // 화면이 보낸 그대로의 설정(블루스카이)
+        qint64 startedMs = 0;
+        quint64 blueskyForgets = 0;
+    };
+    void collectionDone(const RunEnd &end);
+    // 판 하나만 멈춘다(깃발 · 도우미 · 그 판이 쓰는 캡쳐 Chrome · 기다리던 시작). 화면에는 알리지 않는다. 멈출 것이 있었으면 true
+    bool stopRun(const QString &key);
+    void stopRuns(const QString &platform, const QStringList &keys);   // 여럿을 멈추고 화면에 알린다
+    void stopPoll(const QString &key);                                 // 内閣会가 띄운 판만 — 그 판이 끝나기를 기다리는 사용자의 시작은 남긴다
+    // 앞 판이 정말 끝나면 이어서 시작할 것 — 열쇠 → 화면이 보낸 설정(JSON). 하나만 둔다: 새 시작이 앞의 것을 대신하고, 중지가 지운다.
+    //   ★ 예전에는 기다리는 시작을 거둘 길이 없어, 중지를 눌러도 앞 판이 끝나는 순간 저절로 다시 시작했고, 두 번 누르면 두 판이 섰다(검토 16회차)
+    struct WaitingStart { QString config; quint64 blueskyForgets = 0; };   // 누른 때의 m_blueskyForgets — 기다리는 사이 저장 경로가 바뀌었는지
+    QHash<QString, WaitingStart> m_restartWaits;
+    std::optional<quint64> m_pressedForgets;                     // startWaiting 이 그 값을 startCollection 에 넘긴다
+    void startWaiting(const QString &key);                       // 그 열쇠의 판이 끝났다 — 기다리던 시작이 있으면 띄운다
+    void tellCollectionEnded(const QString &platform);           // 화면 onCollectionEnded(platform, busy) — 단추 정리 · 자동 정리
+    void logEnd(const QString &platform, const QString &key, const QString &message, const QString &type);   // 판의 마지막 줄 — 그 판의 터미널에
+
+    // ── 화면에 보낸 수 ── 열쇠마다 마지막으로 보낸 때(1초에 한 번으로 솎는다)와 지금 수(솎아낸 것도 적는다 — 중지할 때 그대로 보인다)
+    struct StatsSent {
+        qint64 at = 0;
+        int posts = 0, media = 0;
+        bool waiting = false;   // 마지막으로 보낸 것이 '차례 기다리는 중' 이었나
+    };
+    QHash<QString, StatsSent> m_statsSent;
+    QMutex m_statsMutex;
+    void sendStats(int posts, int media, const QString &status, const QString &key, bool force);   // 어느 스레드든
+    void sendStopped(const QString &key);                        // 지금 수 그대로 '중단됨'
+    void beginStats(const QString &key);                         // 새 판 — 수를 0 부터, 화면 runBegan(key)
+
+    // 지금(마지막으로 시작한) 플랫폼 — 플랫폼을 적지 않은 로그 · 상태가 간다. 판을 도는 스레드에서는 그 판의 것
+    QString currentPlatform() const;
+    void setCurrentPlatform(const QString &p);
+    mutable QMutex m_currentPlatformMutex;
     QString m_currentPlatform;
 
     // Terminal log window — 앱 안 창(TerminalWindow). 예전엔 Terminal.app 이었다.
@@ -517,16 +617,16 @@ private:
     void killBatchGroup(const QString &platform);
     // ハニワ 대화(REPL) — 앱 안 대화형 창에 붙은 파이썬
     QPointer<QProcess> m_haniwaProc;
-    // 실제 Chrome 수집(m_realChrome — 한 번에 하나)이 쓰는 계정 출구. 미디어 다운로드는 메인 스레드
-    //   콜백에서 돌아 계정 프록시가 안 보인다 — 이것을 그 HttpClient 에만 건다.
-    QJsonObject m_realChromeProxyProfile;
     QJsonObject m_uiPalette;   // 마지막으로 받은 화면 테마 토큰(setUiPalette)
 public:
     void closeAllTerminalLogs();
     void closeAllTerminalWindows();   // 본 창을 닫을 때 — 앱 안 터미널 창도 같이 닫는다
-    QString m_terminalLogPath;
+    // 열쇠 → 터미널 기록 파일. 수집 스레드마다 줄을 쓰므로 잠그고 본다(예전엔 맨손으로 읽었다)
+    QString terminalLogPath(const QString &key) const;      // 없으면 빈 글
+    void setTerminalLogPath(const QString &key, const QString &path);
+    QString takeTerminalLogPath(const QString &key);
     QMap<QString, QString> m_terminalLogPaths;
-    QMap<QString, qint64> m_lastStatsUpdate;
+    mutable QMutex m_terminalPathMutex;
 
     // Log batching — 로그 배치 처리로 UI 부하 감소
     struct PendingLog { QString message; QString type; };
@@ -546,7 +646,9 @@ public:
 
     // 内閣会 내부 상태
     void naikakukaiTick();
-    void naikakukaiPoll(const QJsonObject &watch);   // 감시 하나를 지금 돌린다(차례는 naikakukaiTick 이 고른다)
+    void naikakukaiPoll(const QJsonObject &watch);   // 감시 하나를 지금 돌린다(차례는 naikakukaiTick 이 고른다) — 막는 것을 보고 디스크를 재러 보낸다
+    void naikakukaiDiskGot(const QJsonObject &watch, qint64 asked, qint64 avail, const QString &root);   // 저장 디스크의 빈 공간(뒤에서 잰 답) → 받기
+    void naikakukaiPollGo(const QJsonObject &watch); // 받기 시작(위 둘만 부른다)
     QTimer *m_naikakukaiTimer = nullptr;
     QTimer *m_naikakukaiGapTimer = nullptr;   // 쉬는 시간만 남은 플랫폼이 풀리는 그 시각에 한 번(정밀 · 하나만)
     QJsonArray m_naikakukaiWatches;
@@ -557,6 +659,7 @@ public:
     QHash<QString, qint64> m_naikakukaiPlatformLast;
     bool m_naikakukaiDiskGoneLogged = false;   // 디스크 빠짐/돌아옴을 한 줄씩만 적으려고
     QSet<QString> m_naikakukaiLowSpaceRoots;     // 거의 찬 저장 디스크(볼륨 뿌리) — 빠질 때와 돌아올 때 한 줄씩만
+    QHash<QString, QList<QPair<QJsonObject, qint64>>> m_naikakukaiDiskWait;   // 저장 경로 → 빈 공간의 답을 기다리는 감시(와 그 차례) — 화면 스레드만
     bool m_autoResumeDone = false;          // autoResumeWatchers 는 앱이 뜬 뒤 한 번만
     void autoResumeWatchers();
     void loadHotfixFromDisk();                       // 켤 때 — 받아 둔 꾸러미를 곧장 쓴다(인터넷 없어도)
@@ -664,7 +767,6 @@ public:
     QSet<QString> m_ytWorkerActive;
     QHash<QString, int> m_ytArchivePrimed;
     void runPixivCollection(const QJsonObject &config);
-    void runWebCrawlCollection(const QJsonObject &config);  // 웹 크롤 모드 (API 대체)
 
     // 経済産業省 연계: 실제 페이지 캡쳐 — 워커 스레드에서 호출, 메인 스레드 QWebEngine으로
     //   tweetUrl을 로드하고 렌더된 outerHTML을 saveDir/filename.html에 저장.
@@ -746,9 +848,10 @@ public:
     Q_INVOKABLE void refreshFanboxSession();  // FANBOXSESSID 자동 추출
     SiteCrawler *m_crawler = nullptr;
 
-    // 실제 Chrome 브라우저(CDP) 모드 — config["method"] == "chrome" 일 때 사용
+    // 실제 Chrome 브라우저(CDP) 모드 — config["method"] 가 "chrome" 이나 "web" 일 때(src/core/RealChromeRun.cpp).
+    //   한 번에 하나 — 대상이 여럿이면 차례로 받는다(기다리는 동안 멈추면 그만둔다). 수집 스레드에서 부른다.
     void runRealChromeCollection(const QJsonObject &config);
-    RealChromeCrawler *m_realChrome = nullptr;
+    QSemaphore m_realChromeSlot{1};
     // captureRealPageCDP — 단일 모드용 (sequential 캡쳐)
     RealChromeCrawler *m_captureChrome = nullptr;
     QMutex m_captureChromeMutex;       // 단일 Chrome 사용 시 직렬화
@@ -756,6 +859,17 @@ public:
     // ★ 병렬 모드: 각 trackKey마다 자기 Chrome 인스턴스 — 다른 디버그 포트로 격리
     QMap<QString, RealChromeCrawler*> m_captureChromesPerThread;
     QMutex m_capChromeMapMutex;
+    // 지금 캡쳐 자리(m_chromeCapacitySem)를 쥔 일과 그 Chrome — 그 판을 멈추면 그 Chrome 만 내린다. 예전에는 단일 수집의 Chrome 을 중지가
+    //   건드리지 않아, 스크롤이 긴 페이지면 중지한 뒤에도 몇 분을 끌었다
+    struct CaptureOwner { bool held = false; QString run; QString chrome; };   // run = RunFlagScope::nameHere(), chrome = 맵의 열쇠(빈 글 = m_captureChrome)
+    CaptureOwner m_capOwner;
+    QMutex m_capOwnerMutex;
+    bool takeCaptureSlot();                          // 캡쳐 자리를 기다린다 — 그 사이 판이 멈추거나 30분이 지나면 false
+    void setCaptureOwner(const QString &chromeKey);  // 자리를 쥔 뒤 · 어느 Chrome 을 쓸지 정한 뒤
+    void clearCaptureOwner();                        // 자리를 놓기 전에
+    void stopOwnedCapture(const QString &runKey);    // 그 판이 캡쳐하는 중이면 Chrome 을 내린다(메인 스레드)
+    void closeRunChrome(const QString &key);         // 그 판의 캡쳐 Chrome 을 닫는다(메인 스레드 · 맵의 자리는 남긴다)
+    void closeIdleCaptureChromes();                  // 캡쳐할 판이 하나도 없으면 남은 것을 모두 닫는다(메인 스레드)
     // ★ r56 — 지난 캡쳐가 로그인된 채 끝난 Chrome(열쇠 + 플랫폼). 여기 있으면 LoginAware 가 사전 navigate(같은 페이지를
     //   한 번 더 여는 것)를 건너뛰고 캡쳐 안에서 로그인을 본다. 실패 · 로그인 화면이면 빼서 다음엔 원래 길로.
     QSet<QString> m_capLoginOkKeys;
@@ -772,9 +886,6 @@ public:
     // 디스크가 붙어 있는데도 옮기기에 실패한 임시 파일 → (그때 시각 ms, 까닭). 한동안 다시 하지 않는다(m_stagedCapturesMutex 로 지킨다)
     QHash<QString, QPair<qint64, QString>> m_deliverBackoff;
     int m_nextCapPort = 0;   // 0 이면 처음 배정할 때 Common::capturePortBase() + 1 로 시작
-    // 수집 중 실패 건수. 디스코드 'all' 모드의 하위 수집과, 라우팅에 없는
-    // 플랫폼이 들어온 경우를 센다. 0 이 아니면 '완료' 라고 말하지 않는다.
-    int m_collectionErrorCount = 0;
     // ★ trackKey → 디버그 포트 고정. 예전엔 맵에 트랙을 처음 넣을 때만 포트를 배정해서,
     //   Chrome 이 죽어 재생성될 때 기본값 9223 으로 되돌아갔다. start() 는 그 포트를 쓰는
     //   프로세스를 죽이므로 다른 트랙의 멀쩡한 Chrome 을 잡아버린다.
@@ -797,7 +908,10 @@ public:
     QJsonArray m_consHolds;                           // 합치기 뒤 보류(Common::consHoldsAfterDone) — m_consolidateMutex 로 지킨다 · 파일에 남긴다
     bool m_consHoldsLoaded = false;
     QJsonArray m_consUiWatches;                       // 화면의 内閣会 감시 목록(보류 표시용 — 内閣会가 꺼져 있으면 m_naikakukaiWatches 가 비어 있다)
-    QSet<QString> m_consHoldNoted;                    // 보류라 건너뛴다고 이미 적은 감시(같은 줄을 쌓지 않게)                 // 内閣会 차례를 미룬다고 이미 적은 플랫폼(15초마다 같은 줄을 쌓지 않게)
+    QSet<QString> m_consHoldNoted;                    // 보류라 건너뛴다고 이미 적은 감시(같은 줄을 쌓지 않게)
+    QHash<QString, QPair<QString, qint64>> m_consPathIds;   // 보류 판정이 쓰는 경로의 정체(dev:ino · 없으면 빈 것)와 잰 때 — consPathId
+    QHash<QString, qint64> m_consPathAsked;           // 지금 뒤에서 재는 경로와 시작한 때
+    bool m_consTickWaits = false;                     // 그 답을 기다리는 内閣会 틱이 있다
     std::atomic<bool> m_followListRunning{false};
     std::atomic<bool> m_followListRun{false};
     std::atomic<qint64> m_followListPid{0};       // 가져오기가 띄운 트위터 도우미 — 그만 · 끄기가 바로 끊는다

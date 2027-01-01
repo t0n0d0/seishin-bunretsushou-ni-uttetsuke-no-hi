@@ -38,7 +38,7 @@ def main() -> int:
         if not C.iso_start():
             return 2
         home = C.ISO / "home"
-        ov = home / "Library" / "Application Support" / "Hanishiki" / "script_overrides"
+        ov = C.paths.data_dir(home) / "script_overrides"
         ov.mkdir(parents=True, exist_ok=True)
         shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")
         save = C.ISO / "tmp" / "deep-walk"

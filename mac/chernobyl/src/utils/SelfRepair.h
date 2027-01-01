@@ -77,7 +77,7 @@ inline QString appDir() { return QCoreApplication::applicationDirPath(); }
 
 inline QString resourcesDir()
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)   // 우분투(/opt/hanishiki/bin · Resources)도 맥의 번들과 같은 모양이다
     return appDir() + "/../Resources";
 #else
     return appDir();
@@ -123,7 +123,10 @@ inline QStringList toolCandidates(const QString &name)
         c << resourcesDir() + "/tools/" + name + sfx;
         c << resourcesDir() + "/tools/" + name + "/" + name + sfx;
     }
-#ifndef Q_OS_WIN
+#ifdef Q_OS_LINUX
+    // 우분투의 시스템 파이썬에는 이 앱의 꾸러미가 없다 — 그것을 '있다' 고 하지 않는다
+    if (name != "python") c << "/usr/bin/" + name << "/usr/local/bin/" + name;
+#elif !defined(Q_OS_WIN)
     c << "/opt/homebrew/bin/" + name << "/usr/local/bin/" + name;
 #endif
     return c;
@@ -217,6 +220,13 @@ inline bool repairTool(ToolStatus &st)
     if (!st.runs && st.path == userCopy)
         QFile::remove(userCopy);
 
+#ifdef Q_OS_LINUX
+    // 우분투 — 번들(/opt/hanishiki)은 관리자 것이라 앱이 권한도 파일도 고치지 못한다. 깨진 사용자 사본만 치우고 번들의 것으로 다시 본다.
+    //   그래도 안 되면 고칠 길은 패키지를 다시 까는 것뿐이다 — 진단서에 그렇게 적는다.
+    st = checkTool(st.name);
+    if (!st.runs) st.error += QStringLiteral(" — 앱을 다시 설치하면 고쳐집니다(내려받은 .deb 파일을 다시 설치)");
+    return st.runs;
+#else
     // 번들본 탐색 (사용자 폴더 제외)
     QString bundled;
     const QStringList cands = toolCandidates(st.name);
@@ -241,6 +251,7 @@ inline bool repairTool(ToolStatus &st)
         if (re.runs) { st = re; return true; }
     }
     return false;
+#endif
 }
 
 // 잔존 상태 정리 — 캡쳐 Chrome 프로필 stale lock, temp 폴더
@@ -257,6 +268,16 @@ inline QStringList cleanStaleState()
         const QStringList locks = {QStringLiteral("SingletonLock"),
                                    QStringLiteral("SingletonSocket"),
                                    QStringLiteral("SingletonCookie")};
+#ifdef Q_OS_LINUX
+        // ★ 우분투 — SingletonLock 은 '<컴퓨터 이름>-<번호>' 라는 없는 자리를 가리키는 링크라 QFile::exists 로는 보이지 않는다.
+        //   Chrome 은 같은 컴퓨터의 죽은 잠금은 스스로 치우지만, 컴퓨터 이름이 바뀐 뒤에는 '다른 컴퓨터가 쓰는 중' 으로 보고 끝까지
+        //   뜨지 않는다. 이 프로필을 쓰는 Chrome 이 없을 때만 셋을 함께 치운다(살아 있는 것의 잠금을 지우면 둘이 한 프로필을 쓴다).
+        if (!Common::captureChromePids(d, false).isEmpty()) continue;
+        for (const QString &f : locks) {
+            const QString p = d + "/" + f;
+            if (QFileInfo(p).isSymLink() && QFile::remove(p)) cleaned << p;
+        }
+#endif
         for (const QString &f : locks) {
             const QString p = d + "/" + f;
             if (QFile::exists(p) && QFile::remove(p)) cleaned << p;
@@ -663,7 +684,7 @@ inline SmokeResult smokeBrowserCookies(const QString &python)
         "found=0; tried=0; broke=[]\n"
         "for n in ('chrome','firefox','brave','edge','arc','vivaldi','opera'):\n"
         "    f=getattr(b,n,None)\n"
-        "    if not f: continue\n"
+        "    if not f or (n=='arc' and sys.platform.startswith('linux')): continue\n"      // Arc 는 리눅스판이 없어 TypeError 로 끝난다
         "    try:\n"
         "        tried+=1\n"
         "        for c in f():\n"
@@ -672,7 +693,8 @@ inline SmokeResult smokeBrowserCookies(const QString &python)
         "    except Exception as e:\n"
         "        m=str(e).lower()\n"
         "        # '없어서 못 찾음' 은 고장이 아니다 — 안 깔린 브라우저다.\n"
-        "        if any(k in m for k in ('could not find','not found','no such',\n"
+        //   browser_cookie3 의 말은 'Failed to find cookies for … browser' — 이것을 빼놓아, 크롬이 없는 컴퓨터는 켤 때마다 빨간 띠가 떴다.
+        "        if any(k in m for k in ('could not find','failed to find','not found','no such',\n"
         "                                'does not exist','no cookies')):\n"
         "            continue\n"
         "        broke.append('%s: %s' % (n, type(e).__name__))\n"
@@ -1397,6 +1419,15 @@ inline QString checkEnvironment()
         const bool srvArchOk = !srvFile || Common::machoRunsOnThisBuild(llm + "/llama-server");
         const bool srv = srvFile && srvArchOk;
         const int models = QDir(llm).entryList(QStringList() << "*.gguf", QDir::Files).size();
+#ifdef Q_OS_LINUX
+        // 우분투판에는 'AI 설치'(맥의 DMG)가 없다 — 없는 것을 깔라고 하지 않는다. 엔진을 손수 넣은 사람에게만 상태를 말한다.
+        if (srvFile && !srvArchOk)
+            out += QStringLiteral("[WARN] AI 엔진이 맥용입니다 — 이 컴퓨터에서는 띄울 수 없습니다(llm 폴더의 llama-server 를 리눅스 x86_64 용으로 바꾸십시오)\n");
+        else if (srv && models > 0)
+            out += QString("[OK]   AI 엔진 · 모델 %1개\n").arg(models);
+        else
+            out += QStringLiteral("[알림] 로컬 AI 는 이 판에 들어 있지 않습니다 — 수집 · 정리 · 캡처에는 쓰이지 않습니다\n");
+#else
         if (srvFile && !srvArchOk) {
             out += QString("[WARN] AI 엔진이 다른 맥(애플 실리콘)용입니다 — 이 맥에서는 띄울 수 없습니다.\n"
                            "       DMG 의 'AI 설치' 를 한 번 더 실행하면 받아 둔 모델(%1개)은 그대로 두고 엔진만 이 맥용으로 바꿉니다.\n")
@@ -1415,6 +1446,7 @@ inline QString checkEnvironment()
         } else {
             out += QString("[OK]   AI 엔진 · 모델 %1개\n").arg(models);
         }
+#endif
     }
 
     // 3) 산출물 색인 — 없으면 보관함 질문이 전부 "자료 없음" 이 된다.
@@ -1568,7 +1600,11 @@ inline QString runStartupMaintenance()
     {
         struct Extra { const char *name; QString path; QStringList args; QString expect; int ms; const char *okText; };
         const QString macos = appDir();
+#ifdef Q_OS_LINUX
+        const QString chrome = QDir::cleanPath(macos + "/../Resources/chromium/chrome-linux64/chrome");
+#else
         const QString chrome = QDir::cleanPath(macos + "/../Resources/chromium/Chromium.app/Contents/MacOS/Google Chrome for Testing");
+#endif
         const QList<Extra> extras = {
             {"deno", macos + "/deno", {"eval", "console.log(6*7)"}, "42", 30000, "JS 실행 확인"},
             {"ffprobe", macos + "/ffprobe", {"-version"}, "ffprobe version", 15000, nullptr},

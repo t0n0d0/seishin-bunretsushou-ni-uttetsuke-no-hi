@@ -1,0 +1,3 @@
+# 우분투판에만 드는 파이썬 꾸러미 — 나머지는 저장소 맨 위의 requirements.txt(맥 · 윈도우와 같은 판).
+#   SecretStorage — yt-dlp 가 Chrome 의 쿠키를 읽을 때 GNOME 열쇠고리(Secret Service)에서 쿠키 열쇠를 꺼낸다. 맥에서는 키체인이 하는 일이다.
+SecretStorage==3.5.0

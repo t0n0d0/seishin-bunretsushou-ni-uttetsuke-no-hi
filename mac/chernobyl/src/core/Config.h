@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QSize>
 #include <QObject>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -57,6 +58,10 @@ public:
 
     QJsonObject platformTargets() const;
     void setPlatformTargets(const QJsonObject &data);
+
+    // '이어서 수집' 은 켤 때마다 끈 채로 시작한다(사용자 명시 없이 켜진 채 도는 사고 방지) — 폼의 체크와 트위터 대상마다의 것을 끈다.
+    //   앱이 뜰 때와 설정을 불러올 때만 부른다(검토 15회차: 화면이 폼을 받을 때마다 꺼서, 별도 창을 열기만 해도 본 창의 것까지 꺼졌다). 바뀐 것이 있으면 true
+    bool clearResumeForStart();
 
     bool debugLogs() const { return m_debugLogs; }
     void setDebugLogs(bool b) { m_debugLogs = b; }
@@ -157,6 +162,14 @@ public:
     //     좁게 줄여 써도 다음 실행이면 되돌아가서, 좁은 폭 배치를 쓸 수가 없었다.
     QString windowGeometry() const { return m_windowGeometry; }
     void setWindowGeometry(const QString &v) { m_windowGeometry = v; }
+    // 창 크기만 따로 — Qt 는 저장할 때와 화면 폭이 크게 다르면 위의 것을 통째로 거절한다(외장 화면 ↔ 맥북 화면). 그때 크기만은 되살린다.
+    QSize windowSize() const { return m_windowSize; }
+    void setWindowSize(const QSize &v) { m_windowSize = v; }
+    // 핸드폰 크기 배치(새 디자인)로 바뀐 뒤 처음 한 번 375×812 로 열었는지.
+    //   ★ QSettings 가 아니라 여기 둔다 — QSettings 는 사용자의 환경설정(plist)에 쓰므로, 홈을 따로 준
+    //     격리 사본도 사용자의 값을 건드린다. 창 크기와 같은 파일이라 둘이 어긋날 일도 없다.
+    bool phoneLayoutSeen() const { return m_phoneLayoutSeen; }
+    void setPhoneLayoutSeen(bool v) { m_phoneLayoutSeen = v; }
 
     bool proxyEnabled() const { return m_proxyEnabled; }
     void setProxyEnabled(bool v) { m_proxyEnabled = v; }
@@ -230,13 +243,15 @@ private:
     int m_knownStop = 0;             // 0 = 끝까지(예전 그대로)
     bool m_quietSkip = false;
     QString m_windowGeometry;
+    QSize m_windowSize;
+    bool m_phoneLayoutSeen = false;
     bool m_proxyEnabled = false;
     QString m_proxyHost;
     int m_proxyPort = 1080;
     QString m_proxyUser;
     QString m_proxyPass;   // ★ 설정 파일은 0600 으로 조인다(Config::save 의 lockDown)
     // ★ 이름 붙은 프로필 — 비밀번호가 들어 있다. 화면(setConfig)으로 보내지 않는다
-    //   (HanishikiBackend::loadConfig 가 떼어 내고, 목록은 getProxyProfiles 가 hasPass 만 담아 보낸다).
+    //   (HanishikiBackend::sendConfigTo 가 떼어 내고, 목록은 getProxyProfiles 가 hasPass 만 담아 보낸다).
     QJsonArray m_proxyProfiles;
     mutable QRecursiveMutex m_proxyMutex;   // m_proxyProfiles 를 지킨다(옮기기가 안에서 다시 잠근다)
     QString m_proxyMigrationNote;

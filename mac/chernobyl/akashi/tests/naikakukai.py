@@ -16,7 +16,7 @@ def main() -> int:
     if not C.iso_start():
         return 2
     home = C.ISO / "home"
-    data = home / "Library" / "Application Support" / "Hanishiki"
+    data = C.paths.data_dir(home)
     ov = data / "script_overrides"
     ov.mkdir(parents=True, exist_ok=True)
     shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")
@@ -47,11 +47,24 @@ def main() -> int:
     with C.page() as p:
         time.sleep(1.5)
         # 사람이 들어오는 길 — 사이드바의 메뉴가 보이고, 눌러서 탭이 열린다(코드로 탭을 바로 열면 메뉴가 없어도 통과한다)
-        nav = p.eval("""(function(){ var n=Array.from(document.querySelectorAll('.sidebar-nav .nav-item')).find(function(e){return (e.getAttribute('onclick')||'').indexOf("'naikakukai'")>=0});
-                  if(!n) return {found:false}; var r=n.getBoundingClientRect(); var st=getComputedStyle(n); n.click();
-                  return {found:true, shown:r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden',
-                          opened:document.getElementById('tab-naikakukai').classList.contains('active')}; })()""")
-        check("사이드바에 내각회 메뉴가 보이고 눌러서 열린다", bool(nav) and nav.get("found") and nav.get("shown") and nav.get("opened"), nav)
+        #   핸드폰 폭에서는 ☰ 를 눌러 시트를 올려야 메뉴가 보인다 — 사람처럼 먼저 누른다
+        ENTRY = "Array.from(document.querySelectorAll('.sidebar-nav .nav-item')).find(function(e){return (e.getAttribute('onclick')||'').indexOf(\"'naikakukai'\")>=0})"
+
+        def entry() -> dict:
+            return p.eval("""(function(){ var n=%s; if(!n) return {found:false}; var r=n.getBoundingClientRect(), st=getComputedStyle(n);
+                      return {found:true, shown:r.width>0&&r.height>0&&st.display!=='none'&&st.visibility!=='hidden', window:innerWidth,
+                              sidebar:Math.round(document.querySelector('.sidebar').getBoundingClientRect().width), app:document.querySelector('.app').className}; })()""" % ENTRY) or {}
+        nav = entry()
+        before = dict(nav)
+        if not nav.get("shown"):
+            p.eval("document.getElementById('sidebar-toggle').click()")
+            for _ in range(20):
+                time.sleep(0.3)
+                nav = entry()
+                if nav.get("shown"):
+                    break
+        nav["opened"] = p.eval("(function(){ var n=%s; if(!n) return false; n.click(); return document.getElementById('tab-naikakukai').classList.contains('active'); })()" % ENTRY)
+        check("사이드바에 내각회 메뉴가 보이고 눌러서 열린다", nav.get("found") and nav.get("shown") and nav.get("opened"), (before, nav))
         p.eval("""(function(){ accounts.twitter = [{name:'akashi', auth_token:'akashi-test-token', ct0:'akashi-test-ct0'}];
                   saveConfig(); switchTab('naikakukai');
                   document.getElementById('naikakukai-path').value = %s;

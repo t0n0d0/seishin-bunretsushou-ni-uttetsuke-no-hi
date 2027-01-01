@@ -3,6 +3,7 @@
 #include <QObject>
 #include <atomic>
 #include <QString>
+#include <QStringList>
 #include <QJsonObject>
 #include <QProcess>
 #include <QMutex>
@@ -27,6 +28,12 @@ public:
     //   남의 프로세스 트리를 통째로 죽인다.
     void forgetDaemonPid() { m_daemonPid.store(0); }
 
+    // [새글확인](검토 15회차) — 이 판이 '그 뒤의 새 글만' 을 이어 볼 수 있게 끝났으면 그 대상과 종류(글 · 미디어 · 답글 · 좋아요), 아니면 비어 있다.
+    //   collect 가 작업 스레드에서 판의 끝에 적고, 메인 스레드는 그 판이 끝났다는 알림을 받은 뒤에 읽는다
+    QString checkTarget() const { return m_checkTarget; }
+    QStringList checkKinds() const { return m_checkKinds; }
+    void forgetCheck() { m_checkTarget.clear(); m_checkKinds.clear(); }
+
 private:
     bool startDaemon(const QString &handle, const QString &password, QJsonObject customInitArgs = QJsonObject());
     bool startDaemonMulti(const QJsonArray &accounts);
@@ -44,4 +51,7 @@ private:
     bool m_daemonReady = false;
     bool m_rateLimitWait = false;   // true: 대기 후 재시도, false: 즉시 중지
     int m_rateLimitWaitMins = 5;    // 대기 시간 (분)
+    QString m_checkTarget;
+    QStringList m_checkKinds;
+    const std::atomic<bool> *m_runFlag = nullptr;   // collect 가 도는 동안만 — 그 판의 깃발
 };

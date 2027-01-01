@@ -1,4 +1,5 @@
 #include "HanishikiBackend.h"
+#include <algorithm>
 #include <QWindow>
 #include "MainWindow.h"
 #include "Config.h"
@@ -7,6 +8,7 @@
 #include "platforms/BlueskyCollector.h"
 #include "platforms/SiteCrawler.h"
 #include "platforms/RealChromeCrawler.h"
+#include "core/TargetName.h"
 #include "utils/HttpClient.h"
 #include "utils/ExcelWriter.h"
 #include "xlsxdocument.h"
@@ -49,6 +51,9 @@ using FileHelper::sanitizeFilename;
 #include <QSet>
 #include <QScopeGuard>
 #include <QDebug>
+#ifdef Q_OS_LINUX
+#include "core/LinuxWindow.h"
+#endif
 #include <QFile>
 #include <QFileInfo>
 #include <QUrl>
@@ -66,27 +71,73 @@ static bool applyAccountProxyToCurrentThread(const HanishikiBackend *self, const
                                              QString *hostOut, int *portOut, QString *missing,
                                              QJsonObject *profileOut);
 
-// ★ 수집 동시성 가드 — RAII. 시작 시 semaphore 대기, 종료 시 자동 release.
+// ★ 수집 동시성 가드 — RAII. 시작할 때 제 차례를 기다리고, 끝나면 저절로 놓는다.
+//   기다리는 동안 그 판을 멈추면 ok 가 거짓이다 — 부르는 쪽은 곧바로 돌아간다(if (!_cg.ok) return;).
+//   ★ 예전에는 차례가 올 때까지 무작정 기다렸다. 멈춘 줄이 앞 판이 끝난 뒤에야 깨어나 로그인까지 하고서 끝났고, 그동안 그 줄은 다시
+//     시작할 수도 없었다(2026-12-24).
+static void expandTilde(QString &p);
 namespace {
-struct CollectionGuard {
-    QSemaphore *sem;
-    HanishikiBackend *backend;
-    QString platform;
-    CollectionGuard(QSemaphore *s, HanishikiBackend *b, const QString &p) : sem(s), backend(b), platform(p) {
-        if (!sem->tryAcquire(1, 50)) {
-            if (backend) backend->log(QString("⏳ 다른 [%1] 수집 진행 중 — 큐에서 대기...").arg(platform), "info", platform);
-            sem->acquire(1);
-            if (backend) backend->log(QString("▶ [%1] 수집 시작 (큐 해제)").arg(platform), "info", platform);
+QString savePathOf(const QJsonObject &config)
+{
+    QString dir = config["path"].toString();
+    expandTilde(dir);
+    return dir;
+}
+// ★ 같은 자리(collectPlace — TargetName.h)를 두 판이 함께 받지 않는다 — 목록에 같은 계정이 두 번 있거나, 목록이 도는데 탭에서 또 시작하거나, 内閣会 차례가 겹칠 때. 나중 판은
+//   앞 판이 끝날 때까지 기다린다. 예전엔 같은 폴더 · 장부 · '.part' 를 함께 써서 한쪽이 '저장할 폴더가 없습니다' 로 끝났고(시험: 20번에 20번),
+//   장부를 나란히 읽고 쓰면 먼저 쓴 쪽의 줄이 사라질 수 있었다(검토 18회차)
+struct PlaceTurn {
+    static inline QMutex s_lock;
+    static inline QSet<QString> s_taken;
+    const QString place;
+    bool ok = false, waited = false;
+    PlaceTurn(HanishikiBackend *b, const QString &p, const QJsonObject &config) : place(collectPlace(p, config, savePathOf(config))) {
+        while (b->runWanted(p) && !(ok = take())) {
+            if (!waited) {
+                waited = true;
+                b->log(QStringLiteral("⏳ 같은 대상을 다른 판이 받고 있습니다 — 그 판이 끝나면 이어서 합니다"), "info", p);
+                b->updateStats(0, 0, QStringLiteral("차례 기다리는 중"), p);
+            }
+            QThread::msleep(200);
         }
     }
-    ~CollectionGuard() {
-        sem->release(1);
-        // ★ 수집이 어떤 경로로 끝나든(정상/오류/조기 return/세션실패) UI 버튼을 동기화.
-        //   최종 updateStats("완료"/"Done") 를 못 부르고 return 하면 시작/정지 버튼이 멈춰
-        //   있던 문제 → 종료 시 항상 onCollectionEnded 통지(멀티 진행 중이면 JS 가 유지 판단).
-        if (backend) backend->notifyCollectionEnded(platform);
-    }
+    ~PlaceTurn() { if (ok) { QMutexLocker l(&s_lock); s_taken.remove(place); } }
+    PlaceTurn(const PlaceTurn &) = delete;
+    PlaceTurn &operator=(const PlaceTurn &) = delete;
+private:
+    bool take() { QMutexLocker l(&s_lock); if (s_taken.contains(place)) return false; s_taken.insert(place); return true; }
 };
+struct CollectionGuard {
+    PlaceTurn turn;      // 자리를 먼저, 동시 수는 그 다음 — 같은 대상을 기다리는 판이 동시 수를 차지하지 않는다
+    QSemaphore *sem;
+    bool ok = false;
+    CollectionGuard(QSemaphore *s, HanishikiBackend *b, const QString &p, const QJsonObject &config) : turn(b, p, config), sem(s) {
+        ok = turn.ok && sem->tryAcquire(1, 50);
+        bool waited = turn.waited;
+        if (turn.ok && !ok) {
+            waited = true;
+            b->log(QString("⏳ 다른 [%1] 수집 진행 중 — 큐에서 대기...").arg(p), "info", p);
+            b->updateStats(0, 0, QStringLiteral("차례 기다리는 중"), p);
+            while (b->runWanted(p) && !(ok = sem->tryAcquire(1, 250))) {}
+        }
+        if (ok && !b->runWanted(p)) { sem->release(1); ok = false; }
+        if (ok && waited) {
+            b->log(QString("▶ [%1] 수집 시작 (큐 해제)").arg(p), "info", p);
+            b->updateStats(0, 0, QStringLiteral("수집 중"), p);   // 기다린 것이 1초가 안 되어도 나간다(sendStats)
+        }
+        if (!ok) b->noteRunNeverStarted();
+    }
+    ~CollectionGuard() { if (ok) sem->release(1); }
+    CollectionGuard(const CollectionGuard &) = delete;
+    CollectionGuard &operator=(const CollectionGuard &) = delete;
+};
+}
+
+// '실제 Chrome' 과 '웹' 은 같은 길이다 — 둘 다 진짜 Chrome 으로 받는다(앱 안의 웹 화면으로 받던 길은 없다)
+static bool viaRealChrome(const QJsonObject &config)
+{
+    const QString how = config["method"].toString();
+    return how == QLatin1String("chrome") || how == QLatin1String("web");
 }
 
 // ★ Platform 별 capacity — 기능 특성에 맞춤
@@ -150,6 +201,12 @@ QSemaphore* HanishikiBackend::platformSem(const QString &platform)
 #include <mach/mach.h>
 #include <sys/xattr.h>
 #endif
+#ifdef Q_OS_LINUX
+#include "LinuxDesktop.h"
+#endif
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 // ★ 산출물 폴더에 남기는 매니페스트 이름.
 //   예전엔 "__CHERNOBYL_MANIFEST__" 였다. 앱 이름이 네 번 바뀌는 동안 사용자의
@@ -167,6 +224,196 @@ static bool isManifestName(const QString &fn)
 
 // Forward declaration — 정의는 upgradePython() 앞에
 static QStringList diagnosePythonEnv(const QString &python);
+
+// 화면과 기록의 글에 적는 파일 관리자의 이름
+#ifdef Q_OS_LINUX
+#define FILE_MANAGER "파일 앱"
+#define IN_FILE_MANAGER "파일 앱에서"
+#else
+#define FILE_MANAGER "Finder"
+#define IN_FILE_MANAGER "Finder 에서"
+#endif
+
+// '~' 로 시작하는 저장 경로를 편다.
+static void expandTilde(QString &p)
+{
+    if (!p.startsWith(QLatin1Char('~'))) return;
+#ifdef Q_OS_LINUX
+    // 화면의 기본값은 '~/Downloads' 다 — 한국어 우분투의 받은 파일 폴더는 '~/다운로드' 라, 그 폴더가 따로 없으면 거기로 읽는다
+    const QString def = QStringLiteral("~/Downloads");
+    if ((p == def || p.startsWith(def + QLatin1Char('/'))) && !QFileInfo::exists(QDir::homePath() + QStringLiteral("/Downloads"))) {
+        const QString d = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+        if (!d.isEmpty() && d != QDir::homePath()) { p = d + p.mid(def.size()); return; }
+    }
+#endif
+    p.replace(0, 1, QDir::homePath());
+}
+
+#ifndef Q_OS_WIN
+// 백업의 cp 에 주는 것 — 시각 · 확장 속성(받은 곳 · 메모)까지 옮긴다.
+//   우분투의 'cp -p' 는 권한을 옮기지 못하는 디스크(exFAT · SMB)에서 다 베끼고도 실패로 끝난다 — 권한 · 소유자는 빼고,
+//   확장 속성은 못 받는 디스크면 말없이 넘어가게(--preserve=all 로 켠 것은 실패로 치지 않는다) 준다.
+static QStringList cpArgs(const QString &src, const QString &dst)
+{
+#ifdef Q_OS_LINUX
+    return {QStringLiteral("--preserve=all"), QStringLiteral("--no-preserve=mode,ownership,links"), QStringLiteral("--"), src, dst};
+#else
+    return {QStringLiteral("-p"), src, dst};
+#endif
+}
+#endif
+
+// 계정 폴더 <parent>/<name>. 맥의 디스크는 큰/작은 글자를 가리지 않아 전에 받은 'NASA' 를 'nasa' 로 열어도 같은 폴더다.
+//   우분투의 디스크는 가린다 — 이미 있는 폴더의 이름을 그대로 쓴다(안 그러면 같은 계정이 두 폴더로 갈리고 모두 다시 받는다).
+static QString accountDir(const QString &parent, const QString &name)
+{
+#ifdef Q_OS_LINUX
+    return parent + QLatin1Char('/') + FileHelper::reuseExistingName(parent, name);
+#else
+    return parent + QLatin1Char('/') + name;
+#endif
+}
+
+// 이 판이 쓰는 폴더 — <저장 경로>/<플랫폼>/<대상>, 그런 폴더가 없으면 <저장 경로>/<플랫폼>. 그것도 없으면 빈 글
+static QString runFolder(const QString &path, const QJsonObject &config, const QString &platform)
+{
+    if (path.isEmpty() || platform.isEmpty()) return {};
+    const QString platDir = path + "/" + platform;
+    QString tgt = config["target"].toString();
+    if (tgt.isEmpty()) tgt = config["username"].toString();
+    // 진짜 Chrome 으로 받는 판은 대상 칸의 글을 그대로 폴더 이름으로 쓴다(RealChromeRun.cpp)
+    tgt = viaRealChrome(config) ? tgt.trimmed().remove(QLatin1Char('@')) : targetName(platform, tgt);
+    const QString tgtDir = platDir + "/" + tgt;
+    if (!tgt.isEmpty() && QDir(tgtDir).exists()) return tgtDir;
+    return QDir(platDir).exists() ? platDir : QString();
+}
+
+#ifdef Q_OS_LINUX
+// 맥에서 바이트 그대로 옮겨 온 보관함에는 이름이 NFD 인 것이 있다. 맥은 NFC 와 같은 이름으로 찾지만 우분투의 디스크에서는 다른 이름이라,
+//   받기 전에 맞추지 않으면 이미 있는 것을 모두 다시 받고 두 벌이 남는다. 앱을 켠 동안 폴더마다 한 번(끝날 때는 판마다 다시 맞춘다).
+//   잠근 채로 훑는다 — 같은 플랫폼의 두 줄이 함께 시작하면 둘째 줄은 첫 줄이 다 맞출 때까지 기다려야 한다.
+void HanishikiBackend::namesReady(const QJsonObject &config, const QString &platform)
+{
+    static QMutex mtx;
+    static QSet<QString> done;
+    QString path = config["path"].toString();
+    expandTilde(path);
+    const QString dir = runFolder(path, config, platform);
+    if (dir.isEmpty()) return;
+    QMutexLocker lock(&mtx);
+    if (done.contains(dir)) return;
+    done.insert(dir);
+    if (const int n = FileHelper::normalizeNamesToNfc(dir))
+        log(QString("맥에서 온 파일 이름 %1개를 이 컴퓨터의 꼴(NFC)로 맞췄습니다 — 이미 받은 것을 알아봅니다").arg(n), "info", platform);
+}
+#endif
+
+// 백업 폴더 안에 폴더를 만든다. 우분투 — 백업 디스크가 빠져 있으면 만들지 않는다(내장 디스크에 생긴다).
+static bool makeBackupDir(const QString &backupRoot, const QString &dir)
+{
+#ifdef Q_OS_LINUX
+    if (!Common::saveVolumePresent(backupRoot)) return false;
+#else
+    Q_UNUSED(backupRoot);
+#endif
+    return QDir().mkpath(dir);
+}
+
+// 저장할 디스크가 붙어 있는가. 우분투 — /media/<사용자>/<이름> 은 디스크를 빼면 사라지거나 빈 폴더만 남는다. 그 자리에 폴더를
+//   만들면 내장 디스크에 받게 되므로, 만들기 전에 묻는다. 맥은 예전 그대로다(/Volumes 아래는 앱이 만들 수 없다).
+static bool diskThere(const QString &path, QString *top = nullptr)
+{
+#ifdef Q_OS_LINUX
+    return path.isEmpty() || Common::saveVolumePresent(path, top);
+#else
+    Q_UNUSED(path); Q_UNUSED(top);
+    return true;
+#endif
+}
+
+#ifdef Q_OS_LINUX
+// 폴더 고르는 창이 처음 여는 곳 — 디스크가 꽂혀 있으면 디스크들이 모인 폴더, 아니면 홈
+static QString pickStartDir()
+{
+    const QString media = QStringLiteral("/media/") + QFileInfo(QDir::homePath()).fileName();
+    return QDir(media).entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty() ? QDir::homePath() : media;
+}
+
+// 고를 수 있는 디스크와 공유 폴더 — 디스크 고르는 창들이 함께 쓴다. network: 1 = 네트워크만, 0 = 꽂은 디스크만, -1 = 모두
+static void linuxDisks(QStringList *paths, QStringList *items, int network = -1)
+{
+    for (const LinuxDesktop::Mount &m : LinuxDesktop::mounts()) {
+        if (network >= 0 && m.network != (network == 1)) continue;
+        const QFileInfo fi(m.path);
+        if (!fi.isDir() || !fi.isWritable()) continue;      // 읽기만 되는 디스크(맥의 HFS+ 등)는 받을 곳이 못 된다
+        paths->append(m.path);
+        items->append(QString("%1 %2  (%3)").arg(m.network ? "🌐" : "💾", m.name, m.path));
+    }
+}
+
+// 설정의 WebDAV(또는 SFTP) 주소를 파일 앱의 공유로 붙인다 — 맥의 'mount volume' 자리. 일꾼 스레드에서 부른다(끝날 때까지 기다린다).
+//   비밀번호는 명령줄이 아니라 표준입력으로, gio 가 물을 때만 준다. 서버가 처음 보는 인증서 · 열쇠를 내밀면 앱이 대신
+//   '예' 라고 하지 않는다 — 사용자가 파일 앱에서 보고 정하게 한다.
+static bool gioMountShare(const QString &url, const QString &user, const QString &pass, int timeoutMs, QString *why)
+{
+    QUrl u(url.trimmed());
+    if (u.host().isEmpty()) { *why = QStringLiteral("주소에 서버 이름이 없습니다"); return false; }
+    const QString s = u.scheme().toLower();
+    if (s == QLatin1String("https")) u.setScheme(QStringLiteral("davs"));
+    else if (s == QLatin1String("http")) u.setScheme(QStringLiteral("dav"));
+    u.setUserInfo(QString());
+    if (!user.isEmpty()) u.setUserName(user);
+    const QString shown = u.toString(QUrl::RemoveUserInfo);
+
+    QProcess p;
+    QProcessEnvironment env = Common::bundledProcessEnv();
+    env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C.UTF-8"));      // 묻는 말을 알아보려고
+    env.remove(QStringLiteral("LANGUAGE"));
+    p.setProcessEnvironment(env);
+    p.setProcessChannelMode(QProcess::MergedChannels);
+    p.start(QStringLiteral("/usr/bin/gio"), {QStringLiteral("mount"), u.toString(QUrl::FullyEncoded)});
+    if (!p.waitForStarted(5000)) { *why = QStringLiteral("gio 를 시작하지 못했습니다(libglib2.0-bin 패키지)"); return false; }
+    QElapsedTimer t; t.start();
+    QByteArray all, asked;
+    bool gavePass = false;
+    auto stop = [&p]() { p.kill(); p.waitForFinished(2000); };
+    while (p.state() != QProcess::NotRunning) {
+        if (Common::appQuitting()) { stop(); *why = QStringLiteral("앱을 끄는 중"); return false; }
+        if (t.elapsed() > timeoutMs) { stop(); *why = QString("%1초 동안 답이 없습니다").arg(timeoutMs / 1000); return false; }
+        p.waitForReadyRead(300);
+        const QByteArray got = p.readAll();
+        if (got.isEmpty()) continue;
+        all += got; asked += got;
+        const QByteArray last = asked.trimmed().split('\n').last();
+        if (!last.endsWith(':')) continue;
+        if (last.startsWith("Choice")) {
+            stop();
+            *why = QString("서버의 인증서(또는 서버 열쇠)를 확인할 수 없습니다 — 파일 앱의 '다른 위치 → 서버에 연결' 에 %1 을 적고, 보이는 내용을 확인한 뒤 직접 연결하십시오").arg(shown);
+            return false;
+        }
+        if (last.startsWith("Password")) {
+            if (gavePass) { stop(); *why = QStringLiteral("사용자 이름이나 비밀번호가 맞지 않습니다"); return false; }
+            gavePass = true;
+            p.write(pass.toUtf8() + '\n');
+        } else if (last.startsWith("User")) {
+            p.write(user.toUtf8() + '\n');
+        } else {
+            p.write("\n");
+        }
+        asked.clear();
+    }
+    all += p.readAll();
+    if (p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0) return true;
+    if (all.contains("already mounted")) return true;
+    if (all.contains("not supported") || all.contains("doesn’t implement mount") || all.contains("doesn't implement mount"))
+        *why = QStringLiteral("이 종류의 주소를 붙이는 부품이 없습니다(gvfs-backends 패키지)");
+    else if (all.contains("resolve") || all.contains("refused") || all.contains("unreachable") || all.contains("timed out"))
+        *why = QStringLiteral("서버에 닿지 못했습니다 — 주소와 포트, 서버가 켜져 있는지 확인하십시오");
+    else
+        *why = QString::fromUtf8(all.trimmed().split('\n').last().right(160));
+    return false;
+}
+#endif
 
 #ifdef Q_OS_WIN
 // 명령줄에 needle 이 든 프로세스만 골라 종료한다(이미지 이름으로 먼저 좁힌다).
@@ -208,24 +455,28 @@ HanishikiBackend::HanishikiBackend(MainWindow *window, QObject *parent)
     , m_window(window)
     , m_config(new Config(this))
     , m_http(new HttpClient(this))
-    , m_currentPlatform("twitter")
     , m_webdav(new WebDavUploader(this))
+    , m_currentPlatform(QStringLiteral("twitter"))
 {
     // WebDAV uploader 로그 라우팅
     connect(m_webdav, &WebDavUploader::logMessage, this, [this](const QString &msg, const QString &type) {
         log(msg, type, "settings");
     });
-    // ★ 엑셀 저장 실패를 그 수집의 기록에 — 부르는 곳 대부분이 반환값을 보지 않아, 디스크가 차도 '저장' 으로만 보였다
+    // 이 스레드가 받고 있는 플랫폼의 기록에 적는다 — 받는 판이 아니면 '설정' 에. ★ 예전엔 줄(twitter#3)만 알아봐, 하나씩 받는 판의 실패는
+    //   아무도 보지 않는 설정 탭에 적혔다(2026-12-24)
+    auto logPlace = [this]() {
+        if (const RunTally *t = RunTally::here()) return t->platform;
+        const QString tk = currentThreadTrackKey();
+        return tk.isEmpty() ? QStringLiteral("settings") : tk.section(QLatin1Char('#'), 0, 0);
+    };
     // ★ Finder 메모 실패(자동화 허락 없음 · 풀림)를 한 번 알린다 — 예전엔 말없이 메모 없이 쌓였다
-    FileHelper::setFinderCommentFailureHook([this](const QString &msg) {
-        const QString tk = currentThreadTrackKey();
-        log(QStringLiteral("⚠ ") + msg, "warning", tk.isEmpty() ? QStringLiteral("settings") : tk.section(QLatin1Char('#'), 0, 0));
+    FileHelper::setFinderCommentFailureHook([this, logPlace](const QString &msg) {
+        log(QStringLiteral("⚠ ") + msg, "warning", logPlace());
     });
-    ExcelWriter::setSaveFailureHook([this](const QString &path, const QString &why) {
-        const QString tk = currentThreadTrackKey();
+    // ★ 엑셀 저장 실패를 그 수집의 기록에 — 부르는 곳 대부분이 반환값을 보지 않아, 디스크가 차도 '저장' 으로만 보였다
+    ExcelWriter::setSaveFailureHook([this, logPlace](const QString &path, const QString &why) {
         log(QString("❌ 엑셀을 저장하지 못했습니다: %1 — %2. 기존 파일은 그대로입니다.")
-                .arg(QFileInfo(path).fileName(), why),
-            "error", tk.isEmpty() ? QStringLiteral("settings") : tk.section(QLatin1Char('#'), 0, 0));
+                .arg(QFileInfo(path).fileName(), why), "error", logPlace());
     });
 
     // ★ 자가진단 결과를 화면으로 끌어낸다.
@@ -253,7 +504,7 @@ HanishikiBackend::HanishikiBackend(MainWindow *window, QObject *parent)
     //     1) chrome_capture_profile (capture 전용 폴더)
     //     2) Chrome for Testing (앱 내부 번들 Chromium)
     //     3) chrome_crashpad_handler (Chromium crashpad)
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     // ★ 반드시 '우리가 띄운 것' 만 죽인다.
     //   예전엔 "Chrome for Testing" 과 "chrome_crashpad_handler" 를 이름만 보고
     //   죽였다. 그러면 사용자가 따로 쓰고 있던 Chrome for Testing 도, 사용자
@@ -269,10 +520,12 @@ HanishikiBackend::HanishikiBackend(MainWindow *window, QObject *parent)
         Common::killCaptureChromes(appData + "/chrome_capture_profile", true);
         Common::killOrphanedCaptureChromes(QFileInfo(appData).absolutePath());
     }
+#ifdef Q_OS_MACOS   // 우분투판은 처음부터 자체 터미널 창이라 남은 스크립트가 없다
     // ★ 앱 시작 시 이전 세션의 좀비 tail script process 청소 (Terminal window 중복 방지)
     //   사용자가 본 "터미널 2개 떠요" 의 원인 — 옛 tail.command process 가 안 죽고 남아서.
     QProcess::execute("/usr/bin/pkill", {"-f", "miyo_.*_tail.command"});
     QProcess::execute("/usr/bin/pkill", {"-f", "miyo_backup_tail.command"});
+#endif
 #elif defined(Q_OS_WIN)
     // COMMANDLINE 은 taskkill 에 없는 필터라 아무것도 안 죽었고, 나머지 둘은 필터가 없어
     // 사용자가 쓰던 Chrome for Testing·본인 Chrome 의 크래시 핸들러까지 죽였다.
@@ -441,6 +694,21 @@ HanishikiBackend::HanishikiBackend(MainWindow *window, QObject *parent)
         // ★ 손으로 시작한 백업(지금 백업 · rclone · 원격)도 멈추라 한다 — 스레드가 치워진 백엔드에 기록을 쓰며 남았고,
         //   rclone 은 끝에서 지우는 임시 설정(abiwa_rclone.conf · abiwa_remote.conf — 되돌릴 수 있는 비밀번호)을 남겼다(검토)
         m_backupTerminalActive = false;
+        // ★ 받던 판이 제 손으로 끝나기를 기다린다 — 깃발은 내렸고(killChildProcesses) 남은 것은 장부 저장 · 파일 이름 맞추기뿐이다.
+        //   예전에는 기다리지 않고 수집기를 지워, 아직 그 수집기를 쓰던 스레드가 죽거나 마지막 장부를 쓰지 못했다(검토 18회차).
+        //   그 스레드가 메인 스레드에 부탁하는 일(캡쳐 창 · 끝 처리)이 있어 이벤트를 돌리며 기다린다. 보통 1초 안, 길어도 10초
+        if (m_naikakukaiTimer) m_naikakukaiTimer->stop();
+        if (m_naikakukaiGapTimer) m_naikakukaiGapTimer->stop();
+        m_restartWaits.clear();
+        // 기다리던 캡쳐 · 도우미의 답도 끊는다 — [중지] 와 같은 길. ★ 예전엔 진짜 페이지를 캡쳐하던 판이 10초를 넘겨, 지워진 수집기를 쓰다 죽고
+        //   마지막 장부도 쓰지 못했다(검토 19회차)
+        const QStringList runKeys = m_collectionThreads.keys();
+        for (const QString &key : runKeys) { m_stopRequested.insert(key); stopRun(key); }
+        for (QElapsedTimer runs = quitWait; !m_collectionThreads.isEmpty() && runs.elapsed() < 10000; )
+            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents | QEventLoop::WaitForMoreEvents, 50);
+        if (!m_collectionThreads.isEmpty())
+            qWarning() << "[종료] 받던 판이 10초 안에 끝나지 않았습니다:" << m_collectionThreads.keys();
+        quitWait.restart();
         if (m_hotfixThread && m_hotfixThread->isRunning() && !m_hotfixThread->wait(3000))
             qWarning() << "[hotfix] 확인 스레드가 3초 안에 끝나지 않았습니다";
         // ★ 정리하기 스레드 — 끄는 중이면 도우미를 곧바로 내리고 끝난다(organizeRun). 안 기다리면 그 스레드가
@@ -625,9 +893,11 @@ void HanishikiBackend::memoryMonitorTick()
     if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&mti), &mtiCount) == KERN_SUCCESS)
         rssMB = static_cast<qint64>(mti.resident_size) / (1024 * 1024);
     #else
-    struct rusage r;
-    if (getrusage(RUSAGE_SELF, &r) == 0) {
-        rssMB = static_cast<qint64>(r.ru_maxrss) / 1024;  // Linux: KB
+    // 지금 쓰는 양 — statm 의 둘째 칸(쪽 수). 앱이 만든 웹 화면의 프로세스는 따로라 여기 들지 않는다(맥과 같다)
+    QFile statm(QStringLiteral("/proc/self/statm"));
+    if (statm.open(QIODevice::ReadOnly)) {
+        const qint64 pages = statm.readAll().split(' ').value(1).toLongLong();
+        if (pages > 0) rssMB = pages * sysconf(_SC_PAGESIZE) / (1024 * 1024);
     }
     #endif
 #endif
@@ -662,6 +932,9 @@ void HanishikiBackend::memoryMonitorTick()
 //   전략: 주기적으로 watchlist 순회 → 각 대상 최근 N개 수집(기존 collector 재사용)
 //         수집기는 이미 파일 존재 여부로 중복 스킵 → 신글만 자동 추가됨
 // ─────────────────────────────────────────────
+
+// 받을지 정할 때 쓰는 경로의 정체는 이보다 새것이어야 한다(consPathId) — 디스크를 뺐다 꽂으면 정체가 바뀐다
+static constexpr qint64 kConsPathIdMaxAgeMs = 10 * 1000;
 
 // 内閣会 대상의 열쇠(플랫폼 + 대상)
 static QString naikakukaiWatchKey(const QJsonObject &w)
@@ -819,27 +1092,28 @@ void HanishikiBackend::stopNaikakukai()
     //   内閣会가 띄운 것만 골라서 멈춘다. 사용자가 직접 시작한 수집은
     //   건드리지 않는다(그래서 플랫폼을 따로 기억해 둔다).
     //   ※ 자물쇠를 놓고 부른다. m_runningMutex 는 비재귀이고
-    //     stopCollection 이 그 안에서 다시 잠근다 — 쥔 채로 부르면 교착이다.
+    //     stopRuns 가 그 안에서 다시 잠근다 — 쥔 채로 부르면 교착이다.
     QStringList actives;
     {
         QMutexLocker lock(&m_runningMutex);
         actives = m_naikakukaiActivePlatforms;
     }
     for (const QString &active : actives) {
-        if (!platformRunning(active)) continue;
+        if (!flagUp(active)) continue;
         log(QString("内閣会: 진행 중이던 %1 폴링도 함께 멈춥니다").arg(active),
             "warning", "naikakukai");
         // ★ 니코동은 수집 트랙이 아니라 yt-dlp 배치다. stopCollection 은 깃발만
         //   내리고 받고 있는 yt-dlp 를 못 멈춘다 — 전용 중지라야 끝난다.
+        //   그 밖에는 이 폴링 하나만 — 같은 플랫폼에서 사용자가 돌리는 줄(twitter#n)은 그대로 둔다(stopCollection 은 줄까지 멈춘다)
         if (active == "niconico") stopNiconico();
-        else                      stopCollection(active);
+        else                      stopPoll(active);
     }
 
     log("内閣会 중지됨", "warning", "naikakukai");
     runJs("setNaikakukaiRunning(false)");
     // 터미널 종료
-    if (m_terminalLogPaths.contains("naikakukai")) {
-        QFile lf(m_terminalLogPaths["naikakukai"]);
+    if (const QString nkLog = terminalLogPath("naikakukai"); !nkLog.isEmpty()) {
+        QFile lf(nkLog);
         if (lf.open(QIODevice::Append | QIODevice::Text)) {
             lf.write("\n\033[1;31m⏹ 사용자 중지\033[0m\n[DONE]\n"); lf.close();
         }
@@ -883,7 +1157,7 @@ void HanishikiBackend::setBackupConfig(bool enabled, const QString &path)
             m_backupDoneCount = 0;
         }
         // 진행 중인 자식 cp / ditto / rsync 강제 종료
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
         QString pidStr = QString::number(QCoreApplication::applicationPid());
         QProcess::execute("/usr/bin/pkill", {"-TERM", "-P", pidStr, "ditto"});
         QProcess::execute("/usr/bin/pkill", {"-TERM", "-P", pidStr, "cp"});
@@ -936,16 +1210,26 @@ void HanishikiBackend::pickBackupPath()
             items << QString("🦆 %1  (Mountain Duck — %2)").arg(displayName, path);
         }
     }
+#elif defined(Q_OS_LINUX)
+    linuxDisks(&paths, &items);
 #endif
     // ★ "직접 선택" 옵션을 맨 위 (default) 으로 — 사용자가 안 누르고 OK 해도 안전하게 동작
     paths.prepend("__MANUAL__");
+#ifdef Q_OS_LINUX
+    items.prepend("📂 직접 폴더 선택 (내장 디스크 · 외장 디스크 · 공유 폴더 어디든)");
+    const char *pickAsk = "백업할 디스크나 공유 폴더(또는 직접 선택):";
+    const char *pickTitle = "📦 백업 위치 — 직접 선택";
+#else
     items.prepend("📂 직접 폴더 선택 (Finder dialog — 어디든 navigate, 가장 안전)");
+    const char *pickAsk = "백업할 NAS/외장/Mountain Duck 볼륨 (또는 직접 선택):";
+    const char *pickTitle = "📦 백업 위치 — 직접 선택 (Mountain Duck / NAS / 외장 어디든)";
+#endif
 
-    QMetaObject::invokeMethod(this, [this, items, paths]() {
+    QMetaObject::invokeMethod(this, [this, items, paths, pickAsk, pickTitle]() {
         // 1단계: 마운트된 볼륨 선택 (또는 default "직접 선택")
         bool ok = false;
         QString chosen = QInputDialog::getItem(m_window, "📦 백업 위치 — 1단계: 볼륨 선택",
-            "백업할 NAS/외장/Mountain Duck 볼륨 (또는 직접 선택):", items, 0, false, &ok);
+            pickAsk, items, 0, false, &ok);
         if (!ok) {
             log("백업 경로 선택 취소됨", "info", "settings");
             return;
@@ -957,7 +1241,7 @@ void HanishikiBackend::pickBackupPath()
         int idx = items.indexOf(chosen);
         if (idx < 0 || idx >= paths.size()) {
             // 일치 안 함 — fallback 으로 manual 모드
-            log("⚠ 선택 일치 안 함 — Finder dialog 로 직접 선택", "warning", "settings");
+            log("⚠ 선택 일치 안 함 — " FILE_MANAGER " dialog 로 직접 선택", "warning", "settings");
             idx = 0;  // __MANUAL__
         }
         QString volumeRoot = paths[idx];
@@ -970,7 +1254,7 @@ void HanishikiBackend::pickBackupPath()
         QString backupPath = QFileDialog::getExistingDirectory(
             m_window,
             manualMode
-                ? "📦 백업 위치 — 직접 선택 (Mountain Duck / NAS / 외장 어디든)"
+                ? pickTitle
                 : "📦 백업 위치 — 2단계: 폴더 선택 (없으면 새로 만드세요)",
             startDir,
             QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks
@@ -1024,8 +1308,14 @@ QStringList HanishikiBackend::networkMountPoints() const
 {
     // 커널의 마운트 목록에서 네트워크(로컬이 아닌 것 · 알려진 네트워크 · FUSE 종류)만 — 이름에 띄어쓰기가 있어도, 새 파일시스템이어도
     QStringList out;
+#ifdef Q_OS_LINUX
+    // 파일 앱의 공유(gvfs)는 마운트 자리가 하나라 커널 목록에는 낱낱이 없다 — 공유마다 하나씩 보는 쪽에서 받는다
+    for (const LinuxDesktop::Mount &m : LinuxDesktop::mounts())
+        if (m.network) out << m.path;
+#else
     for (const Common::MountInfo &m : Common::systemMounts())
         if (Common::isNetworkFs(m)) out << m.on;
+#endif
     return out;
 }
 
@@ -1036,7 +1326,11 @@ QStringList HanishikiBackend::networkMountPoints() const
 bool HanishikiBackend::probeMountAlive(const QString &mountPoint, int timeoutMs)
 {
     QProcess p;
+#ifdef Q_OS_LINUX
+    p.start("/usr/bin/stat", {"-c", "%Y", "--", mountPoint});      // '-f' 는 여기서 '파일 시스템을 보라' 는 다른 뜻이다
+#else
     p.start("/usr/bin/stat", {"-f", "%z", mountPoint});
+#endif
     if (!p.waitForFinished(timeoutMs)) {
         p.kill();
         p.waitForFinished(1000);
@@ -1065,11 +1359,19 @@ void HanishikiBackend::nasWatchdogTick()
     for (const Common::MountInfo &m : Common::systemMounts()) fsOf.insert(m.on, m.fstype);
     // 백업 경로가 네트워크 마운트가 아니어도(예: 로컬 외장) 사라짐은 감지한다.
     const QString bp = m_config->backupPath();
+#ifdef Q_OS_LINUX
+    if (LinuxDesktop::onRemovable(bp)) {
+        QString mp;
+        Common::saveVolumePresent(bp, &mp);
+        if (mp.size() > 1 && !targets.contains(mp)) targets << mp;
+    }
+#else
     if (bp.startsWith("/Volumes/")) {
         const int slash = bp.indexOf('/', QString("/Volumes/").length());
         const QString mp = slash > 0 ? bp.left(slash) : bp;
         if (!targets.contains(mp)) targets << mp;
     }
+#endif
     if (targets.isEmpty()) return;
 
     m_nasProbeInProgress = true;
@@ -1103,6 +1405,15 @@ void HanishikiBackend::nasWatchdogTick()
                 // ★ 설정의 WebDAV 를 다시 거는 것으로는 WebDAV 마운트만 되살아난다. sshfs · rclone · SMB 같은 다른 마운트가
                 //   죽었을 때 엉뚱한 WebDAV 를 걸고 '재연결 성공' 이라 찍던 것(검토, r54) — 알리기만 한다.
                 //   목록에서 아예 사라진 마운트(종류를 모름)는 예전처럼 WebDAV 로 되살려 본다.
+#ifdef Q_OS_LINUX
+                // 우분투 — 앱이 되살릴 수 있는 것은 파일 앱의 WebDAV 공유뿐이다. 뽑힌 디스크에 WebDAV 를 거는 일도 없게 한다
+                if (!mp.contains(QLatin1String("/gvfs/dav"))) {
+                    log(mp.startsWith(QLatin1String("/run/user/")) || !fsOf.value(mp).isEmpty()
+                            ? QStringLiteral("  → 이 공유는 앱이 되살릴 수 없습니다 — 파일 앱에서 다시 연결해 주십시오")
+                            : QStringLiteral("  → 디스크가 빠져 있습니다 — 다시 꽂으면 이어집니다"), "info", "settings");
+                    continue;
+                }
+#endif
                 const QString fs = fsOf.value(mp);
                 if (!fs.isEmpty() && fs != QLatin1String("webdav")) {
                     log(QString("  → %1 마운트는 앱이 되살릴 수 없습니다 — 그 마운트를 만든 앱(또는 Finder)에서 다시 연결해 주십시오")
@@ -1129,6 +1440,21 @@ void HanishikiBackend::silentRemountWebDav()
     }
     m_nasReconnectInProgress = true;
 
+#ifdef Q_OS_LINUX
+    QThread *t = QThread::create([this, url, user, pass]() {
+        QString why;
+        const bool ok = gioMountShare(url, user, pass, 45000, &why);
+        QMetaObject::invokeMethod(this, [this, ok, why]() {
+            m_nasReconnectInProgress = false;
+            if (ok) {
+                log("✅ NAS 자동 재연결 성공", "success", "settings");
+                runJs("if(window.onNasReconnected) onNasReconnected();");
+            } else {
+                log(QString("❌ NAS 자동 재연결 실패: %1").arg(why), "warning", "settings");
+            }
+        }, Qt::QueuedConnection);
+    });
+#else
     auto esc = [](const QString &s) {
         QString r = s; r.replace("\\", "\\\\"); r.replace("\"", "\\\""); return r;
     };
@@ -1153,6 +1479,7 @@ void HanishikiBackend::silentRemountWebDav()
             }
         }, Qt::QueuedConnection);
     });
+#endif
     connect(t, &QThread::finished, t, &QThread::deleteLater);
     t->start();
 }
@@ -1399,7 +1726,7 @@ void HanishikiBackend::startRemoteBackup(const QString &configJson)
     QJsonObject c = QJsonDocument::fromJson(configJson.toUtf8()).object();
     const QString type = c.value("type").toString("webdav").trimmed().toLower();  // webdav|ftp|sftp|s3
     QString srcPath = c.value("srcPath").toString().trimmed();
-    if (srcPath.startsWith(QLatin1Char('~'))) srcPath.replace(0, 1, QDir::homePath());
+    expandTilde(srcPath);
     QString destPath = c.value("destPath").toString().trimmed();  // 원격 경로 (앞 슬래시 무관)
     while (destPath.startsWith('/')) destPath.remove(0, 1);
     const QString plabel = type.toUpper();
@@ -1591,6 +1918,24 @@ static BackupMount mountOfPath(const QString &path)
         if (!under || mp.length() < best.on.length()) continue;
         best = {m.from, mp, m.fstype + (m.readOnly ? QStringLiteral(", read-only") : QString())};
     }
+#ifdef Q_OS_LINUX
+    // 파일 앱이 붙인 WebDAV — 폴더 이름이 곧 주소다: …/gvfs/dav:host=<서버>,port=<포트>,ssl=true,user=<이름>,prefix=<%2F경로>
+    //   (값은 URL 처럼 부호화돼 있다). 원천을 서버의 주소로 바꿔 적으면 아래의 맥 갈래(rclone 으로 바로 보내기)를 그대로 쓴다.
+    const int g = path.indexOf(QLatin1String("/gvfs/dav:"));
+    if (g > 0 && path.startsWith(QLatin1String("/run/user/"))) {
+        const int slash = path.indexOf(QLatin1Char('/'), g + 6);
+        const QString top = slash < 0 ? path : path.left(slash);
+        QHash<QString, QString> kv;
+        for (const QString &part : top.mid(g + 10).split(QLatin1Char(',')))
+            kv.insert(part.section(QLatin1Char('='), 0, 0), QUrl::fromPercentEncoding(part.section(QLatin1Char('='), 1).toUtf8()));
+        QUrl u;
+        u.setScheme(kv.value(QStringLiteral("ssl")) == QLatin1String("true") ? QStringLiteral("https") : QStringLiteral("http"));
+        u.setHost(kv.value(QStringLiteral("host")));
+        if (const int port = kv.value(QStringLiteral("port")).toInt()) u.setPort(port);
+        u.setPath(kv.value(QStringLiteral("prefix")));
+        if (!u.host().isEmpty()) best = {u.toString(), top, QStringLiteral("webdav")};
+    }
+#endif
     return best;
 }
 
@@ -1607,7 +1952,11 @@ void HanishikiBackend::backupNow()
         runJs("alert('📦 백업 경로가 설정되지 않았습니다.\\n\\n[📂 경로 선택] 버튼으로 백업할 폴더부터 지정해주세요.');");
         return;
     }
-    if (!QDir(backupRoot).exists()) {
+    bool backupThere = QDir(backupRoot).exists();
+#ifdef Q_OS_LINUX
+    if (!Common::saveVolumePresent(backupRoot)) backupThere = false;      // 디스크를 뺀 뒤 빈 폴더만 남은 자리
+#endif
+    if (!backupThere) {
         log(QString("⚠ 백업 경로 없음: %1 (마운트 끊김 / 옛 경로 / 권한 X)").arg(backupRoot), "warning", "settings");
         // ★ 자동 pickBackupPath dialog — 사용자가 [경로 선택] 다시 누르는 수고 줄임
         //   Mountain Duck / WebDAV / 외장 모두 listing 자동 등장
@@ -1643,7 +1992,7 @@ void HanishikiBackend::backupNow()
         safeRoot = safeRoot.mid(1).chopped(1);  // strip surrounding quotes
         runJs(QString(
             "alert('📦 백업 경로에 접근할 수 없습니다:\\n%1\\n\\n%2\\n원인 가능성:\\n"
-            "  1) NAS / WebDAV 마운트가 끊김 — Finder 에서 다시 마운트\\n"
+            "  1) NAS / WebDAV 마운트가 끊김 — " IN_FILE_MANAGER " 다시 마운트\\n"
             "  2) Mountain Duck 연결 중지됨 — Mountain Duck 앱 확인\\n"
             "  3) NAS 자체 꺼짐 / 네트워크 끊김\\n"
             "  4) 경로가 옛 마운트 — [📂 경로 선택] 다시 누르고 새 경로 지정\\n\\n"
@@ -1666,7 +2015,7 @@ void HanishikiBackend::backupNow()
     for (const QString &k : platKeys) {
         QString p = form[k].toString();
         if (p.isEmpty()) continue;
-        if (p.startsWith(QLatin1Char('~'))) p.replace(0, 1, QDir::homePath());
+        expandTilde(p);
         if (QDir(p).exists() && p != backupRoot) {
             platformDirs << p;
         }
@@ -1719,7 +2068,14 @@ void HanishikiBackend::backupNow()
         }
         QString home = QDir::homePath();
         QStringList genericParents = {home, home + "/Downloads", home + "/Documents", home + "/Desktop",
-                                       "/", "/Users", "/Volumes", ""};
+                                       "/", "/Users", "/Volumes",
+#ifdef Q_OS_LINUX
+                                       "/home", "/media", "/mnt", "/media/" + QFileInfo(home).fileName(),
+                                       QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
+                                       QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
+                                       QStandardPaths::writableLocation(QStandardPaths::DesktopLocation),
+#endif
+                                       ""};
         bool useCommonParent = !commonParent.isEmpty()
             && !genericParents.contains(commonParent)
             && commonParent.length() > home.length() + 1
@@ -1755,6 +2111,9 @@ void HanishikiBackend::backupNow()
                        || backupRoot.contains("Volumes.noindex")
                        || backupRoot.contains("/Library/CloudStorage/")
                        || backupRoot.contains("/Cyberduck/", Qt::CaseInsensitive);
+#ifdef Q_OS_LINUX
+        _isAppleWebDav = backupMount.opts == QLatin1String("webdav");      // 파일 앱의 WebDAV 공유(mountOfPath)
+#endif
 #ifdef Q_OS_MACOS
         if (!_isDuckPath) {
             const QString &opts = backupMount.opts;
@@ -1785,7 +2144,11 @@ void HanishikiBackend::backupNow()
             }
         }
         if (!mountUrl.isEmpty()) {
+#ifdef Q_OS_LINUX
+            writeTerminalLog("\033[1;32m🚀 rclone 모드 — 파일 앱의 WebDAV 공유를 거치지 않고 서버에 바로 보냅니다(훨씬 빠릅니다)\033[0m", "backup");
+#else
             writeTerminalLog("\033[1;32m🚀 rclone 모드 — Apple WebDAV 보다 5-50배 빠름 (Mountain Duck 와 동일 원리)\033[0m", "backup");
+#endif
             writeTerminalLog("", "backup");
             // ★ 올릴 자리 = cp 가 쓸 자리: 마운트 안 백업 폴더 경로 + 공통 부모 + 플랫폼(플랫폼은 runRcloneBackup 이 붙인다).
             //   예전엔 "/" 를 넘겨 WebDAV 맨 위 + 플랫폼으로 갔다 — 고른 백업 폴더와 공통 부모를 건너뛰었다
@@ -1858,10 +2221,12 @@ void HanishikiBackend::backupNow()
             CONCURRENT = 1;  // Apple native WebDAV = latency 곱셈
         }
     }
+#elif defined(Q_OS_LINUX)
+    if (backupMount.opts == QLatin1String("webdav")) { isWebDav = true; CONCURRENT = 1; }
 #endif
 
     // ★ 모니터 종료 시 STOP sentinel 파일 만들어짐 (script trap) → 워치독이 발견하면 백업 중지
-    QString stopSentinel = m_terminalLogPaths.value("backup") + ".STOP";
+    QString stopSentinel = terminalLogPath("backup") + ".STOP";
     QFile::remove(stopSentinel);
     writeTerminalLog("\033[1;36m📦 " APP_NAME_DISPLAY " 백업 시작 — 파일별 병렬 cp 모드 (한국어/일본어/NAS 안전)\033[0m", "backup");
     writeTerminalLog(QString("\033[90m  📂 백업 위치:\033[0m %1").arg(backupRoot), "backup");
@@ -1875,8 +2240,13 @@ void HanishikiBackend::backupNow()
     } else if (isWebDav) {
         writeTerminalLog("\033[1;33m  🌐 WebDAV mount 감지\033[0m — 각 파일별 HTTP latency 곱셈 → 본질적으로 느림", "backup");
         writeTerminalLog("\033[33m     ★ NAS 가 본인 소유 아니면 변경 못 함. 다음 옵션 권장:\033[0m", "backup");
+#ifdef Q_OS_LINUX
+        writeTerminalLog("\033[33m       1) ★ 설정의 WebDAV 에 이 서버의 주소 · 사용자 · 비밀번호를 적기 — 그러면 rclone 으로 바로 보냅니다\033[0m", "backup");
+        writeTerminalLog("\033[33m       2) 설정의 '원격 백업' 으로 보내기 (WebDAV · FTP · SFTP · S3)\033[0m", "backup");
+#else
         writeTerminalLog("\033[33m       1) ★ Mountain Duck 설치 (https://mountainduck.io) — Apple WebDAV 보다 100배 빠름\033[0m", "backup");
         writeTerminalLog("\033[33m       2) Finder 에서 폴더 통째 drag&drop (Finder 가 약간 빠름)\033[0m", "backup");
+#endif
         writeTerminalLog("\033[33m       3) trad 로 1개 ZIP 만들고 그 1개만 NAS 에 업로드 (latency 1회)\033[0m", "backup");
     }
     writeTerminalLog("\033[90m  🛡  안전 모드:\033[0m temp file 에 받고 완료 시 rename (\033[32m연결 끊겨도 깨진 파일 안 남음\033[0m)", "backup");
@@ -1952,13 +2322,17 @@ void HanishikiBackend::backupNow()
                 writeTerminalLog(QString("  \033[33m└─ 원인:\033[0m %2").arg(writeErr), "backup");
                 writeTerminalLog("", "backup");
                 writeTerminalLog("\033[33m💡 해결책:\033[0m", "backup");
+        #ifdef Q_OS_LINUX
+                writeTerminalLog("  1) 파일 앱에서 백업 폴더를 오른쪽 단추로 → '속성' → '권한' 확인", "backup");
+#else
                 writeTerminalLog("  1) Finder 에서 백업 폴더 우클릭 → '정보 가져오기' → '권한' 확인", "backup");
+#endif
                 writeTerminalLog("  2) WebDAV 라면 마운트 시 '쓰기 가능' 옵션 확인 (사용자명/비번)", "backup");
                 writeTerminalLog("  3) NAS 관리자 페이지에서 공유 폴더 권한 'Read+Write' 확인", "backup");
                 writeTerminalLog("[DONE]", "backup");
                 QMetaObject::invokeMethod(this, [this, backupRoot, writeErr]() {
                     m_backupTerminalActive = false;
-                    log(QString("❌ NAS write 권한 없음: %1\n   원인: %2\n   Finder 에서 권한 확인 후 다시 시도하세요.")
+                    log(QString("❌ NAS write 권한 없음: %1\n   원인: %2\n   " IN_FILE_MANAGER " 권한 확인 후 다시 시도하세요.")
                         .arg(backupRoot).arg(writeErr), "error", "settings");
                     closeTerminalLog("backup");
                 }, Qt::QueuedConnection);
@@ -2049,7 +2423,7 @@ void HanishikiBackend::backupNow()
         std::atomic<bool> stoppedByUser(false);
 
         // 워치독 — STOP sentinel 폴링
-        QString stopSentinelLocal = m_terminalLogPaths.value("backup") + ".STOP";
+        QString stopSentinelLocal = terminalLogPath("backup") + ".STOP";
         QThread *watchdog = QThread::create([this, stopSentinelLocal, &stoppedByUser]() {
             while (m_backupTerminalActive.load()) {
                 if (QFile::exists(stopSentinelLocal)) {
@@ -2089,7 +2463,7 @@ void HanishikiBackend::backupNow()
                         writeTerminalLog(QString("\033[33m  현재 속도: %1/s · 남은 데이터 ETA: 수십 일\033[0m").arg(fmtBytes(sp)), "backup");
                         writeTerminalLog("", "backup");
                         writeTerminalLog("\033[1;36m  💡 대안 (NAS 가 본인 소유 아니면 NAS 설정 변경 불가):\033[0m", "backup");
-                        writeTerminalLog("\033[33m  1) ★ Finder 에서 src 폴더 통째 drag&drop (가장 빠름 — Finder 최적화)\033[0m", "backup");
+                        writeTerminalLog("\033[33m  1) ★ " IN_FILE_MANAGER " src 폴더 통째 drag&drop (가장 빠름 — " FILE_MANAGER " 최적화)\033[0m", "backup");
                         writeTerminalLog("\033[33m  2) trad 탭에서 폴더 → 1개 PNG/ZIP → 그 1개만 NAS 에 drag&drop\033[0m", "backup");
                         writeTerminalLog("\033[33m  3) 다른 NAS / 외장 SSD 백업 (USB/Thunderbolt = 50배 빠름)\033[0m", "backup");
                         writeTerminalLog("\033[33m  4) NAS 소유자에게 SMB/AFP 마운트 요청 (WebDAV 100배 느림)\033[0m", "backup");
@@ -2098,8 +2472,8 @@ void HanishikiBackend::backupNow()
                         m_backupTerminalActive = false;
                         // GUI dialog
                         QMetaObject::invokeMethod(this, [this]() {
-                            runJs("alert('🛑 백업 자동 중단 — NAS 속도 너무 느림 (< 100KB/s)\\n\\n남은 백업 ETA: 수십 일\\n\\n💡 대안:\\n  1) Finder 에서 폴더 통째 drag&drop\\n  2) trad 로 1개 ZIP 묶어서 그것만 업로드\\n  3) USB 외장 SSD 사용 (50배 빠름)\\n  4) NAS 소유자에게 SMB/AFP 변경 요청');");
-                            log("🛑 백업 자동 중단 — NAS 속도 < 100KB/s. Finder drag&drop 또는 trad 모드 권장.", "error", "settings");
+                            runJs("alert('🛑 백업 자동 중단 — NAS 속도 너무 느림 (< 100KB/s)\\n\\n남은 백업 ETA: 수십 일\\n\\n💡 대안:\\n  1) " IN_FILE_MANAGER " 폴더 통째 drag&drop\\n  2) trad 로 1개 ZIP 묶어서 그것만 업로드\\n  3) USB 외장 SSD 사용 (50배 빠름)\\n  4) NAS 소유자에게 SMB/AFP 변경 요청');");
+                            log("🛑 백업 자동 중단 — NAS 속도 < 100KB/s. " FILE_MANAGER " drag&drop 또는 trad 모드 권장.", "error", "settings");
                         }, Qt::QueuedConnection);
                     }
                 }
@@ -2236,7 +2610,7 @@ void HanishikiBackend::backupNow()
                             if (QFile::exists(j.dst)) QFile::remove(j.dst);
                             QProcess p;
                             p.setProcessChannelMode(QProcess::MergedChannels);
-                            p.start("/bin/cp", {"-p", j.src, j.dst});
+                            p.start("/bin/cp", cpArgs(j.src, j.dst));
                             if (p.waitForFinished(dynTimeout) && p.exitCode() == 0) {
                                 if (QFile::exists(j.dst)) {
                                     qint64 dSz = QFileInfo(j.dst).size();
@@ -2355,9 +2729,9 @@ void HanishikiBackend::backupNow()
             if (orphanFiles > 0) {
                 writeTerminalLog(QString("  \033[1;33m⚠ NAS 에만 있고 src 에 없는 파일: %1 개 (%2)\033[0m")
                     .arg(orphanFiles).arg(fmtBytes(orphanBytes)), "backup");
-                writeTerminalLog("    → 옛 백업 잔재 또는 다른 데이터. 수동 정리 권장 (Finder 에서 확인)", "backup");
+                writeTerminalLog("    → 옛 백업 잔재 또는 다른 데이터. 수동 정리 권장 (" IN_FILE_MANAGER " 확인)", "backup");
                 QMetaObject::invokeMethod(this, [this, orphanFiles, orphanBytes, fmtBytes, backupRoot]() {
-                    log(QString("⚠ NAS 에 src 와 무관한 파일 %1 개 (%2) 있음 — Finder 에서 %3 확인 후 수동 정리")
+                    log(QString("⚠ NAS 에 src 와 무관한 파일 %1 개 (%2) 있음 — " IN_FILE_MANAGER " %3 확인 후 수동 정리")
                         .arg(orphanFiles).arg(fmtBytes(orphanBytes)).arg(backupRoot),
                         "warning", "settings");
                 }, Qt::QueuedConnection);
@@ -2800,14 +3174,25 @@ void HanishikiBackend::importConfig()
     //   틀로 옮겨지지 않고 같은 계정을 두 번 정리했다(검토). 비워 두면 화면이 처음 켤 때처럼 한 번 옮긴다.
     if (root.contains("organizeRules") && !root.contains("organize")) root["organize"] = QJsonObject();
     // m_config->fromJson 호출 — Config 가 알아서 모든 필드 복원
+    const QString twPathWas = m_config->formData().value(QStringLiteral("twitter-path")).toString().trimmed();
+    const QString bsPathWas = m_config->formData().value(QStringLiteral("bsky-path")).toString().trimmed();
+    const bool backupWas = m_config->backupEnabled();
     m_config->fromJson(root);
+    // 백업은 이번 세션에 켠 그대로 둔다 — 파일의 값으로 저절로 켜지지도, 켜 둔 것이 소리 없이 꺼지지도 않게(시작할 때 끄는 것과 같은 까닭)
+    m_config->setBackupEnabled(backupWas);
+    m_config->clearResumeForStart();
     m_config->save();
+    // ★ 트위터 저장 경로가 바뀌었으면 '새 트윗 확인' 의 기억도 버린다 — 화면에서 바꾼 때(saveFormData)만 버려서, 불러온 뒤 확인하면 옛 폴더에
+    //   받았다(검토). 앞 수집의 경로(m_lastConfig)도 새 설정으로 고쳐진다
+    if (m_config->formData().value(QStringLiteral("twitter-path")).toString().trimmed() != twPathWas)
+        forgetTwitterSequential(QStringLiteral("설정 불러오기"));
+    if (m_config->formData().value(QStringLiteral("bsky-path")).toString().trimmed() != bsPathWas)
+        forgetBlueskyCheck(QStringLiteral("설정 불러오기"));
 
-    // UI 갱신 — formData / accounts / paths 모두 다시 load
-    runJs("if(window.loadConfig) loadConfig(); if(window.loadFormData) loadFormData();");
-    // 백엔드에서 직접 호출 (JS 의 loadConfig 가 backend.loadConfig 다시 부르는 케이스 대비)
-    loadConfig();
-    loadFormData();
+    // UI 갱신 — 모든 창에 새 설정을(formData / accounts / paths). 시작 정비는 되풀이하지 않는다 — 불러온 값에 매인 것만 다시 한다
+    applyConfigToHelpers();
+    sendConfigTo(QString(), true);
+    QTimer::singleShot(1000, this, [this]() { refreshAllTokens(); });   // 불러온 계정의 옛 토큰을 Chrome 의 지금 것으로
 
     log(QString("✅ 불러오기 완료 — 모든 사용자 정보 복원됨"), "success", "settings");
     runJs(QString("alert('✅ 사용자 정보 불러오기 완료\\n\\n%1\\n%2개 필드 복원됨\\n\\n탭별로 확인해주세요.');")
@@ -2831,7 +3216,7 @@ void HanishikiBackend::stopBackup()
 
     // 진행 중인 ditto/cp 자식 프로세스 강제 종료 (큰 파일 cp 중에도 즉시 끊김)
     //   이 앱 PID 의 자식 프로세스 중 ditto/cp 만 SIGTERM → 2초 후 안 죽으면 SIGKILL
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     QString pidStr = QString::number(QCoreApplication::applicationPid());
     QProcess::execute("/usr/bin/pkill", {"-TERM", "-P", pidStr, "ditto"});
     QProcess::execute("/usr/bin/pkill", {"-TERM", "-P", pidStr, "cp"});
@@ -2856,7 +3241,7 @@ void HanishikiBackend::stopBackup()
     }
 
     // 터미널에도 표시
-    if (m_terminalLogPaths.contains("backup")) {
+    if (!terminalLogPath("backup").isEmpty()) {
         QMutexLocker tlock(&m_backupTerminalMutex);
         writeTerminalLog("", "backup");
         writeTerminalLog("\033[1;31m🛑 사용자 중지 요청 — 백업 종료 + 자동 큐 초기화\033[0m", "backup");
@@ -3114,7 +3499,7 @@ void HanishikiBackend::backupWorker()
         for (const QString &k : platKeys) {
             QString p = form[k].toString();
             if (p.isEmpty()) continue;
-            if (p.startsWith(QLatin1Char('~'))) p.replace(0, 1, QDir::homePath());
+            expandTilde(p);
             // backup 대상 자체가 NAS 면 그 path 가 backupRoot 일 수도 — skip
             if (!p.isEmpty() && p != backupRoot) candidateBases << p;
         }
@@ -3140,7 +3525,7 @@ void HanishikiBackend::backupWorker()
             relPath = QFileInfo(item).fileName();
         }
         QString dst = backupRoot + "/" + relPath;
-        QDir().mkpath(QFileInfo(dst).absolutePath());
+        makeBackupDir(backupRoot, QFileInfo(dst).absolutePath());
 
         qint64 itemSize = QFileInfo(item).size();
         // 사이즈/속도/ETA 포맷 helper
@@ -3221,13 +3606,13 @@ void HanishikiBackend::backupWorker()
         if (QProcess::execute("/usr/bin/ditto", {item, dst}) == 0) { ok = true; method = "ditto"; }
 #endif
         if (!ok) {
-            QDir().mkpath(QFileInfo(dst).absolutePath());
-#ifdef Q_OS_MACOS
-            if (QProcess::execute("/bin/cp", {"-p", item, dst}) == 0) { ok = true; method = "cp"; }
+            makeBackupDir(backupRoot, QFileInfo(dst).absolutePath());
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+            if (QProcess::execute("/bin/cp", cpArgs(item, dst)) == 0) { ok = true; method = "cp"; }
 #endif
         }
         if (!ok) {
-            QDir().mkpath(QFileInfo(dst).absolutePath());
+            makeBackupDir(backupRoot, QFileInfo(dst).absolutePath());
             ok = QFile::copy(item, dst);
             if (ok) method = "QFile::copy";
         }
@@ -3558,9 +3943,15 @@ void HanishikiBackend::naikakukaiTick()
     //   매 tick 마다 적으면 1년치 로그가 이 줄로 덮이니, 빠질 때와 돌아올 때 한 줄씩만.
     //   (윈도우 fa62565 와 같은 모양 — 로그만 보고 언제 빠졌다 언제 돌아왔는지 알 수 있게.)
     {
+        // ★ 여기(화면 스레드)서 디스크를 보지 않는다 — 임시 폴더가 응답 없는 네트워크 디스크면 15초마다 앱이 통째로 멈췄다. 뒤에서 잰 값
+        //   (앞 틱에 물은 것 — 60초까지)으로 본다. 아직 모르면 이번엔 적지 않는다
         const QString td = m_config ? m_config->tempDir() : QString();
-        const bool gone = !td.isEmpty() && !QDir(td).exists();
-        if (gone && !m_naikakukaiDiskGoneLogged) {
+        bool tdKnown = true;
+        const QString tdId = td.isEmpty() ? QString() : consPathId(td, 60 * 1000, false, &tdKnown);
+        const bool gone = !td.isEmpty() && tdKnown && tdId.isEmpty();
+        if (!tdKnown) {
+            // 다음 틱에
+        } else if (gone && !m_naikakukaiDiskGoneLogged) {
             m_naikakukaiDiskGoneLogged = true;
             log(QString("디스크가 붙어 있지 않습니다: %1\n   감시는 그대로 돕니다 — 임시 파일만 %2 에 씁니다. 설정은 그대로입니다.")
                     .arg(td, Common::resolveTempBase(QString())), "warning", "naikakukai");
@@ -3583,13 +3974,15 @@ void HanishikiBackend::naikakukaiTick()
         const QString p = w["platform"].toString();
         if (!plats.contains(p)) {
             plats.insert(p);
-            QThread *busy = m_collectionThreads.value(p);
-            if (platformRunning(p) || (busy && !busy->isFinished())
+            if (platformBusy(p)
                 || (p == QLatin1String("niconico") && (ytWorkerBusy(p) || ytBatchAlive(p)))) m_naikakukaiPlatformLast[p] = now;
         }
         if (naikakukaiGoneDueMs(w, now) > 0) continue;   // 없는 계정 — 다시 확인할 때까지 건너뛴다(r58)
-        // ★ 합치기 뒤 보류(검토 10회차) — 고르지 않는다(때가 지난 보류 감시가 같은 플랫폼의 다른 감시 차례를 막지 않게)
-        if (naikakukaiWatchHeld(w)) continue;
+        // ★ 합치기 뒤 보류(검토 10회차) — 고르지 않는다(때가 지난 보류 감시가 같은 플랫폼의 다른 감시 차례를 막지 않게).
+        //   경로를 아직 재지 못했으면(보류가 있을 때만 잰다) 이번엔 넘기고, 답이 오면 바로 다시 본다(consPathIdGot)
+        bool unsure = false;
+        if (naikakukaiWatchHeld(w, kConsPathIdMaxAgeMs, &unsure)) continue;
+        if (unsure) { m_consTickWaits = true; continue; }
         const qint64 last = m_naikakukaiLastPoll.value(naikakukaiWatchKey(w), 0);
         if (last > 0 && now - last < intervalMs) {
             const qint64 d = last + intervalMs - now;   // 이 대상이 때가 되기까지
@@ -3602,12 +3995,11 @@ void HanishikiBackend::naikakukaiTick()
     }
     qint64 nextDue = -1;   // 쉬는 시간만 남은 플랫폼 가운데 가장 먼저 풀리는 것까지(ms)
     for (auto it = pick.constBegin(); it != pick.constEnd(); ++it) {
-        if (platformRunning(it.key())) continue;                                   // 끝나면 다음 틱에
+        // ★ 그 플랫폼이 받는 중이면 끝난 뒤의 틱에. 깃발만 내려가고 앞선 워커가 아직 정리 중일 때(중지 직후 · 서명 수리 중)도 띄우지
+        //   않는다 — 새 워커가 쓰던 수집기를 지워 버린다(startCollection 과 같은 가드 · 검토)
+        if (platformBusy(it.key())) continue;
         // 니코동은 탭에서 직접 받는 판(중지한 판의 마무리 · 남은 스크립트 포함)이 끝날 때까지 — 차례를 써 버리지 않게(검토)
         if (it.key() == QLatin1String("niconico") && (ytWorkerBusy(it.key()) || ytBatchAlive(it.key()))) continue;
-        // ★ 깃발만 내려가고 앞선 워커가 아직 정리 중이면(중지 직후 · 서명 수리 중) 띄우지 않는다 — 새 워커가 쓰던 수집기를
-        //   지워 버린다(startCollection 과 같은 가드 · 검토)
-        if (QThread *prev = m_collectionThreads.value(it.key()); prev && !prev->isFinished()) continue;
         const qint64 wait = m_naikakukaiPlatformLast.value(it.key(), 0) + naikakukaiMinGapMs(it.key()) - now;
         if (wait > 0) { nextDue = (nextDue < 0) ? wait : qMin(nextDue, wait); continue; }
         naikakukaiPoll(m_naikakukaiWatches.at(it.value()).toObject());
@@ -3615,8 +4007,7 @@ void HanishikiBackend::naikakukaiTick()
     // 때가 된 대상이 아직 없는 플랫폼 — 쉬는 시간과 다음 대상의 때 가운데 늦은 쪽에 다시 본다. 이것을 빼면 쉬는 시간이 끝나기
     //   직전 틱 구간에 때가 되는 대상은 다음 15초 틱까지 늦었다(검토).
     for (auto it = dueIn.constBegin(); it != dueIn.constEnd(); ++it) {
-        if (pick.contains(it.key()) || platformRunning(it.key())) continue;
-        if (QThread *prev = m_collectionThreads.value(it.key()); prev && !prev->isFinished()) continue;
+        if (pick.contains(it.key()) || platformBusy(it.key())) continue;
         const qint64 rest = m_naikakukaiPlatformLast.value(it.key(), 0) + naikakukaiMinGapMs(it.key()) - now;
         const qint64 cand = qMax(rest, it.value());
         if (cand > 0) nextDue = (nextDue < 0) ? cand : qMin(nextDue, cand);
@@ -3629,8 +4020,7 @@ void HanishikiBackend::naikakukaiTick()
 
 void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
 {
-    QString platform = watch["platform"].toString();
-    QString target = watch["target"].toString();
+    const QString platform = watch["platform"].toString();
     // ★ 합치기가 이 플랫폼의 폴더를 옮기는 중이면 차례를 미룬다 — 고른 순간을 적지 않아 합치기가 끝나면 다음 틱에 곧 받는다.
     //   15초마다 같은 줄이 쌓이지 않게 플랫폼마다 한 번만 적는다.
     if (consolidateBlocks(platform)) {
@@ -3643,35 +4033,101 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         return;
     }
     // ★ 합치기 뒤 보류 — 저장 경로를 바꾸거나 다시 켤 때까지 받지 않는다(검토 10회차: 옮긴 받은 곳을 끝나자마자 폴링해 처음부터 다시 받았다)
-    if (naikakukaiWatchHeld(watch)) return;
+    {
+        bool unsure = false;
+        if (naikakukaiWatchHeld(watch, kConsPathIdMaxAgeMs, &unsure)) return;
+        if (unsure) { m_consTickWaits = true; return; }
+    }
     // 직접 받는 니코동 판(중지한 판의 마무리 · 남은 스크립트 포함)이 있으면 차례를 쓰지 않고 다음 틱에 — 아래에서 고른 순간을 적으면 그 대상은
     //   한 주기를 통째로 건너뛰었다(검토)
     if (platform == QLatin1String("niconico") && (ytWorkerBusy(platform) || ytBatchAlive(platform))) return;
     // 고른 순간을 적는다 — 아래에서 건너뛰어도(계정 없음 등) 1분마다 같은 오류를 되풀이하지 않게
     m_naikakukaiLastPoll[naikakukaiWatchKey(watch)] = QDateTime::currentMSecsSinceEpoch();
     m_naikakukaiPlatformLast[platform] = QDateTime::currentMSecsSinceEpoch();
-    if (platformRunning(platform)) return;
-    if (QThread *prev = m_collectionThreads.value(platform); prev && !prev->isFinished()) return;   // 앞선 워커가 아직 정리 중
+    if (platformBusy(platform)) return;   // 받는 중이거나 앞선 워커가 아직 정리 중
+    // ★ 저장 디스크의 빈 공간은 뒤에서 잰 뒤 이어 간다(naikakukaiDiskGot) — 응답 없는 네트워크 디스크(잠든 NAS · 끊긴 망)의 statfs 는 마운트가
+    //   포기할 때까지 돌아오지 않는데, 예전엔 화면 스레드에서 재어 앱이 통째로 멈췄다(검토). 답이 없으면 이 감시만 이번 차례를 거른다
+    QString savePath = watch["path"].toString().trimmed();
+    expandTilde(savePath);
+    if (savePath.isEmpty()) { naikakukaiPollGo(watch); return; }
+    // 경로마다 스레드 하나 — 멈춘 디스크에 스레드가 쌓이지 않게. 이미 재는 중이면 그 답을 함께 받는다(같은 감시는 새 차례만 남긴다)
+    const QString key = naikakukaiWatchKey(watch);
+    auto &waiting = m_naikakukaiDiskWait[savePath];
+    const bool asking = !waiting.isEmpty();
+    waiting.erase(std::remove_if(waiting.begin(), waiting.end(),
+                                 [&key](const QPair<QJsonObject, qint64> &w) { return naikakukaiWatchKey(w.first) == key; }), waiting.end());
+    waiting.append(qMakePair(watch, m_naikakukaiLastPoll.value(key)));
+    if (asking) return;
+    QPointer<HanishikiBackend> self(this);
+    QThread *t = QThread::create([self, savePath]() {
+#ifdef Q_OS_LINUX
+        // 파일 앱의 공유(gvfs)를 QStorageInfo 로 재면 늘 0 이다 — Common 의 재는 법을 쓴다. 디스크가 빠져 있으면 모름
+        QString root;
+        const bool valid = Common::saveVolumePresent(savePath, &root);
+        const qint64 avail = valid ? Common::freeSpace(savePath) : -2;      // -2 = 그 디스크가 빠져 있다(naikakukaiDiskGot)
+#else
+        const QStorageInfo si(savePath);
+        const bool valid = si.isValid();
+        const qint64 avail = valid && si.isReady() ? si.bytesAvailable() : -1;   // -1 = 모름(모자란 것으로 치지 않는다)
+        const QString root = valid ? si.rootPath() : QString();
+#endif
+        if (Common::appQuitting() || !self) return;
+        QMetaObject::invokeMethod(self.data(), [self, savePath, avail, root]() {
+            if (!self) return;
+            const auto got = self->m_naikakukaiDiskWait.take(savePath);
+            for (const auto &w : got) if (self) self->naikakukaiDiskGot(w.first, w.second, avail, root);
+        }, Qt::QueuedConnection);
+    });
+    connect(t, &QThread::finished, t, &QObject::deleteLater);
+    t->start();
+}
+
+// 저장 디스크의 빈 공간을 잰 답 — 그 사이 달라졌을 수 있는 것(중지 · 다시 시작 · 합치기 · 보류 · 다른 수집)을 다시 보고 받기 시작한다
+void HanishikiBackend::naikakukaiDiskGot(const QJsonObject &watch, qint64 asked, qint64 avail, const QString &root)
+{
+    if (!m_naikakukaiRunning || Common::appQuitting()) return;
+    const QString key = naikakukaiWatchKey(watch), platform = watch["platform"].toString();
+    if (m_naikakukaiLastPoll.value(key) != asked) return;                          // 다시 시작했거나 새 차례가 왔다 — 그쪽이 받는다
+    if (QDateTime::currentMSecsSinceEpoch() - asked > 60 * 1000) return;           // 늦은 답 — 다음 차례에 다시 잰다
+    // 그 사이 합치기 · 같은 플랫폼의 다른 수집이 시작했으면 차례를 쓰지 않은 것으로 — 풀리면 다음 틱에 곧 받는다
+    if (consolidateBlocks(platform) || platformBusy(platform)) { m_naikakukaiLastPoll.remove(key); return; }
+    bool unsure = false;
+    if (naikakukaiWatchHeld(watch, kConsPathIdMaxAgeMs, &unsure)) return;
+    if (unsure) { m_naikakukaiLastPoll.remove(key); m_consTickWaits = true; return; }
+#ifdef Q_OS_LINUX
+    // 저장 디스크가 빠져 있으면 이번 차례는 건너뛴다 — 그 자리에 폴더를 만들면 내장 디스크에 받는다. 빠질 때와 돌아올 때 한 줄씩만 적는다
+    const QString goneKey = QStringLiteral("gone\n") + root;
+    if (avail == -2) {
+        if (!m_naikakukaiLowSpaceRoots.contains(goneKey)) {
+            m_naikakukaiLowSpaceRoots.insert(goneKey);
+            log(QString("저장할 디스크가 연결되어 있지 않습니다: %1\n   다시 연결할 때까지 감시는 받지 않고 기다립니다.").arg(root), "warning", "naikakukai");
+        }
+        return;
+    }
+    if (m_naikakukaiLowSpaceRoots.remove(goneKey))
+        log(QString("저장할 디스크가 다시 연결되었습니다: %1 — 다시 받습니다.").arg(root), "success", "naikakukai");
+    if (!root.isEmpty()) namesForDisk(root, platform);
+#endif
     // ★ 저장 디스크가 거의 찼으면 이번 차례는 건너뛴다 — 무인 감시가 빈 칸 없는 디스크에 반쪽 파일 · 저장 못 한 엑셀만
     //   쌓지 않게(장기 지원 점검). 빠질 때와 돌아올 때 한 줄씩만 적는다. 공간이 돌아오면 다음 차례부터 다시 받는다.
-    {
-        QString savePath = watch["path"].toString().trimmed();
-        if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
-        const QStorageInfo si(savePath);
-        const bool low = !savePath.isEmpty() && si.isValid() && si.isReady()
-                         && si.bytesAvailable() < qint64(2) * 1024 * 1024 * 1024;
-        if (low) {
-            if (!m_naikakukaiLowSpaceRoots.contains(si.rootPath())) {
-                m_naikakukaiLowSpaceRoots.insert(si.rootPath());
-                log(QString("저장 디스크의 여유 공간이 %1 MB 뿐입니다: %2\n   공간이 2GB 넘게 돌아올 때까지 감시는 받지 않고 기다립니다.")
-                        .arg(si.bytesAvailable() / (1024 * 1024)).arg(si.rootPath()), "warning", "naikakukai");
-            }
-            return;
+    if (!root.isEmpty() && avail >= 0 && avail < qint64(2) * 1024 * 1024 * 1024) {
+        if (!m_naikakukaiLowSpaceRoots.contains(root)) {
+            m_naikakukaiLowSpaceRoots.insert(root);
+            log(QString("저장 디스크의 여유 공간이 %1 MB 뿐입니다: %2\n   공간이 2GB 넘게 돌아올 때까지 감시는 받지 않고 기다립니다.")
+                    .arg(avail / (1024 * 1024)).arg(root), "warning", "naikakukai");
         }
-        if (!savePath.isEmpty() && si.isValid() && m_naikakukaiLowSpaceRoots.remove(si.rootPath()))   // 그 디스크가 모자랐을 때만
-            log(QString("저장 디스크에 공간이 돌아왔습니다: %1 — 다시 받습니다.").arg(si.rootPath()), "success", "naikakukai");
+        return;
     }
+    if (!root.isEmpty() && m_naikakukaiLowSpaceRoots.remove(root))   // 그 디스크가 모자랐을 때만
+        log(QString("저장 디스크에 공간이 돌아왔습니다: %1 — 다시 받습니다.").arg(root), "success", "naikakukai");
+    naikakukaiPollGo(watch);
+}
 
+// 감시 하나를 받는다 — 막는 것이 없고 저장 디스크도 넉넉한 것을 본 뒤에만 부른다(naikakukaiPoll · naikakukaiDiskGot)
+void HanishikiBackend::naikakukaiPollGo(const QJsonObject &watch)
+{
+    const QString platform = watch["platform"].toString();
+    const QString target = watch["target"].toString();
     log(QString("内閣会 폴링 → %1 / %2").arg(platform, target), "info", "naikakukai");
 
     // ── 각 플랫폼 config 구성 ──
@@ -3749,7 +4205,7 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         QString npath = runConfig["path"].toString().trimmed();
         if (npath.isEmpty()) npath = formStr("niconico-path", QStringLiteral("~/Downloads"));
         runConfig["path"] = npath;                     // ~ 는 runYoutubeDownload 가 편다
-        if (npath.startsWith(QLatin1Char('~'))) npath.replace(0, 1, QDir::homePath());
+        expandTilde(npath);
         nicoBase = npath + QStringLiteral("/niconico");
         log(QString("内閣会: 니코동 → %1").arg(u), "info", "naikakukai");
     } else {
@@ -3760,6 +4216,10 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         if (!runConfig.contains("mode"))  runConfig["mode"] = "tweets";
     }
 
+    // 저장 경로를 직접 받는 판(startCollection)과 같은 규칙으로 편다 — 수집기는 '~' 를 홈으로만 바꾼다. 한국어 우분투에서 '~/Downloads' 로 적힌
+    //   감시가 ~/다운로드 와 갈린 새 폴더에 처음부터 다시 받았다
+    if (QString p = runConfig["path"].toString(); !p.isEmpty()) { expandTilde(p); runConfig["path"] = p; }
+
     // 1) 계정 주입 — Config 저장소 우선, 없으면 이전 수집 config fallback
     QJsonArray accounts = m_config ? m_config->getAccounts(platform) : QJsonArray();
     if (accounts.isEmpty()) {
@@ -3768,7 +4228,6 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
     if (accounts.isEmpty() && (platform == "twitter" || platform == "bluesky" || platform == "tumblr")) {
         log(QString("内閣会: %1 계정 미등록 → @%2 건너뜀 (설정 탭에서 계정 추가 필요)")
             .arg(platform, target), "error", "naikakukai");
-        setPlatformRunning(platform, false);
         return;
     }
     runConfig["accounts"] = accounts;
@@ -3808,13 +4267,22 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         return;
     }
     // 백그라운드 스레드에서 실행
+    m_stopRequested.remove(platform);
     setPlatformRunning(platform, true);
     {   // 어느 플랫폼을 内閣会가 띄웠는지 기억한다 — 중지 버튼이 이것만 멈추게.
         QMutexLocker lock(&m_runningMutex);
         if (!m_naikakukaiActivePlatforms.contains(platform)) m_naikakukaiActivePlatforms << platform;
     }
-    QThread *thread = QThread::create([this, runConfig, platform, target, nicoBase]() {
+    const bool viaYtdlp = platform == QLatin1String("niconico");   // yt-dlp 배치 — 상태 · 단추를 제 길로 알린다
+    if (!viaYtdlp) beginStats(platform);
+    // 이 폴링이 '새 트윗 확인' 의 수집기를 감시 대상의 것으로 바꾼다 — 단추는 끈다(사용자가 받은 계정이 아닌 것을 확인하지 않게)
+    if (platform == QLatin1String("twitter")) setCheckNewTarget(platform, QString());
+    QThread *thread = QThread::create([this, runConfig, platform, target, nicoBase, viaYtdlp, flag = runFlag(platform)]() {
         const QString p = platform;
+        // 이 폴링의 셈과 깃발 — 니코동은 깃발만 건다(상태를 yt-dlp 쪽이 따로 알린다)
+        std::optional<RunTally> tally;
+        std::optional<RunFlagScope> ytScope;
+        if (viaYtdlp) ytScope.emplace(p, flag); else tally.emplace(p, p, flag);
         // ★ 이 워커의 trackKey 를 등록한다.
         //   안 하면 trackKey 가 빈 문자열이 되고, 그러면 페이지 캡쳐가
         //   스레드별 Chrome 이 아니라 싱글톤을 쓴다. 그런데 stopCollection 의
@@ -3837,6 +4305,10 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         QString missingProxy;
         applyAccountProxyToCurrentThread(this, runConfig, nullptr, nullptr, &missingProxy, nullptr);
         struct ProxyScope { ~ProxyScope() { Common::clearThreadProxy(); } } _proxyScope;
+#ifdef Q_OS_LINUX
+        const FileHelper::ThreadNameRule nameRule(m_config->unixFilenames() && !FileHelper::diskNeedsWindowsNames(runConfig["path"].toString()));
+        namesReady(runConfig, p);
+#endif
 
         if (!missingProxy.isEmpty())
             log(QString("内閣会: %1 계정이 고른 프록시 '%2' 이 목록에 없어 이번 폴링을 건너뜁니다 — "
@@ -3847,68 +4319,19 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
         else if (p == "tumblr") runTumblrCollection(runConfig);
         else if (p == "niconico") runYoutubeDownload(runConfig);
         const int nicoPrimed = (p == "niconico") ? ytTakeArchivePrimed("niconico") : 0;   // 판을 시작하며 장부에 더한 줄 — 새로 받은 것이 아니다
-        setPlatformRunning(p, false);
-        if (p == "niconico") ytWorkerEnd("niconico");   // 자리는 띄우기 전에(메인 스레드) 잡았다 — 깃발을 내린 뒤에 놓는다(프록시가 없어 건너뛴 때도)
-        clearThreadTrackKey();
-        {
-            QMutexLocker lock(&m_runningMutex);
-            m_naikakukaiActivePlatforms.removeAll(p);
-        }
 
-        // 맵에서 자기를 뺀다 — 반드시 메인 스레드에서, 그리고 '아직 나인지' 확인하고.
-        //   그 사이 다른 수집이 같은 키를 넘겨받았을 수 있다(startCollection 과 같은 가드).
-        {
-            QThread *self = QThread::currentThread();
-            QMetaObject::invokeMethod(this, [this, p, self]() {
-                if (m_collectionThreads.value(p) == self) m_collectionThreads.remove(p);
-                // 같은 플랫폼의 다음 차례는 지금(끝난 순간)부터 간격을 쉰 뒤 — 쉬는 시간이 다음 틱 전에 풀리면 틱이 정밀 타이머를 건다
-                if (m_naikakukaiRunning && !Common::appQuitting())
-                    m_naikakukaiPlatformLast[p] = QDateTime::currentMSecsSinceEpoch();
-                // ★ 폴링이 도는 동안 끝난 다른 일은 놓지 못했다(isAnyRunning 이 이 폴링을 셌다) — 여기서 다시 본다.
-                //   안 그러면 그 사이 붙든 화면(-dims)이 内閣会가 켜져 있는 내내 남아 덮개를 연 맥의 화면이 밤새 켜졌다(검토).
-                //   releaseAwake 는 지금 상태를 다시 보고 内閣会 대기면 맥만 붙든다.
-                if (m_window && !Common::appQuitting()) m_window->releaseAwake();
-            }, Qt::QueuedConnection);
-        }
-
+        // ── 결과를 먼저 모은다. 자리를 내놓는 것(깃발 · 맵)은 그다음이다 ──
+        //   ★ 예전엔 자리부터 내놓고 수집기를 읽었다 — 그 사이 기다리던 수집이 시작하면 수집기를 새로 만들어, 지워진 것을 읽었다(2026-12-24)
         // 새 글 발견 여부 — 시스템 알림
         //   ★ 수집기가 센 새 글 수(noteTrackFresh)를 먼저 본다. 예전엔 트위터의 가장 새 ID 만 비교해, 블루스카이 · 텀블러 감시와
         //     좋아요 · 진짜 Chrome 같은 길은 새 글을 받고도 늘 '새 글 없음' 이었고 알림도 없었다(검토).
         //     세지 않는 길(진짜 Chrome · 웹 방식 · 목록 종류)은 모른다고 말한다.
         TrackMeta tm;
         { QMutexLocker lk(&m_trackMetaMutex); tm = m_trackMeta.take(p); }
-        // ★ 없는 계정(r58) — 감시 항목에 표시하고 한동안 건너뛴다. 다시 확인해 받아지면 표시를 걷는다. 화면(naikakukaiWatches)이
-        //   목록의 주인이라 화면에도 알린다 — 화면이 저장할 때 표시가 같이 남는다.
-        {
-            const QString gone = tm.gone;
-            // 표시를 걷는 것은 대상에 실제로 닿은 판만(검토 r58 — 멈춘 판 · 대상을 보지 못한 판은 아니다). 작은 오류(미디어 하나)는 상관없다.
-            const bool okRun = gone.isEmpty() && tm.reached && tm.fatal == 0;
-            QMetaObject::invokeMethod(this, [this, p, target, gone, okRun]() {
-                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
-                for (int i = 0; i < m_naikakukaiWatches.size(); ++i) {
-                    QJsonObject w = m_naikakukaiWatches.at(i).toObject();
-                    if (w["platform"].toString() != p || w["target"].toString() != target) continue;
-                    const QJsonObject old = w.value("gone").toObject();
-                    if (!gone.isEmpty()) {
-                        QJsonObject g{{"reason", gone}, {"at", double(nowMs)},
-                                      {"since", old.isEmpty() ? double(nowMs) : old.value("since").toDouble()},
-                                      {"checks", old.value("checks").toInt(0) + 1}};
-                        w["gone"] = g;
-                    } else if (okRun && !old.isEmpty()) {
-                        w.remove("gone");
-                    } else break;
-                    m_naikakukaiWatches[i] = w;
-                    runJsAll(QStringLiteral("window._nkGone && _nkGone(%1, %2, %3)")
-                                 .arg(Common::jsStringLiteral(p), Common::jsStringLiteral(target),
-                                      w.contains("gone") ? QString::fromUtf8(QJsonDocument(w["gone"].toObject()).toJson(QJsonDocument::Compact))
-                                                         : QStringLiteral("null")));
-                    if (!gone.isEmpty())
-                        log(QString("内閣会 — %1 / %2 은(는) 없는 계정(%3)이라 다시 확인할 때까지 건너뜁니다").arg(p, target, gone),
-                            "warning", "naikakukai");
-                    break;
-                }
-            }, Qt::QueuedConnection);
-        }
+        // ★ 없는 계정(r58) — 감시 항목에 표시하고 한동안 건너뛴다. 다시 확인해 받아지면 표시를 걷는다.
+        //   표시를 걷는 것은 대상에 실제로 닿은 판만(검토 r58 — 멈춘 판 · 대상을 보지 못한 판은 아니다). 작은 오류(미디어 하나)는 상관없다.
+        const QString gone = tm.gone;
+        const bool okRun = gone.isEmpty() && tm.reached && !(tally && tally->fatal() > 0);
         QString newNewest;
         if (p == "twitter" && m_twitterCollector) {
             newNewest = m_twitterCollector->newestTweetId();
@@ -3923,7 +4346,64 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
             if (nowCount >= 0) nicoNew = qMax(0, nowCount - qMax(0, prevArchive) - nicoPrimed);
             foundNew = nicoNew > 0;
         }
-        QMetaObject::invokeMethod(this, [this, p, target, foundNew, nicoNew, freshUnknown, freshCount]() {
+        const int posts = tally ? tally->posts() : 0, media = tally ? tally->media() : 0;
+        const bool failed = tally && tally->failed();
+
+        // 깃발을 먼저 내리고 명단에서 빠진다 — 거꾸로면 그 사이 이 깃발이 '사용자가 시작한 판' 으로 보인다(userRunActive)
+        setPlatformRunning(p, false);
+        if (p == "niconico") ytWorkerEnd("niconico");   // 자리는 띄우기 전에(메인 스레드) 잡았다 — 깃발을 내린 뒤에 놓는다(프록시가 없어 건너뛴 때도)
+        clearThreadTrackKey();
+        {
+            QMutexLocker lock(&m_runningMutex);
+            m_naikakukaiActivePlatforms.removeAll(p);
+        }
+
+        // 마무리(메인 스레드) — 맵에서 자기를 빼고, 화면에 끝을 알리고, 이 폴링이 끝나기를 기다리던 수집을 시작한다
+        QThread *self = QThread::currentThread();
+        QMetaObject::invokeMethod(this, [this, p, target, self, viaYtdlp, posts, media, failed, gone, okRun, foundNew, nicoNew, freshUnknown, freshCount]() {
+            if (m_collectionThreads.value(p) == self) m_collectionThreads.remove(p);
+            const bool stopped = m_stopRequested.remove(p);
+            // 기다리는 수집이 있으면 화면은 이미 그 판의 것이다
+            if (!viaYtdlp && !m_restartWaits.contains(p))
+                sendStats(posts, media, stopped ? QStringLiteral("중단됨") : failed ? QStringLiteral("오류") : QStringLiteral("완료"), p, true);
+            // 같은 플랫폼의 다음 차례는 지금(끝난 순간)부터 간격을 쉰 뒤 — 쉬는 시간이 다음 틱 전에 풀리면 틱이 정밀 타이머를 건다
+            if (m_naikakukaiRunning && !Common::appQuitting())
+                m_naikakukaiPlatformLast[p] = QDateTime::currentMSecsSinceEpoch();
+            closeRunChrome(p);
+            closeIdleCaptureChromes();
+            // ★ 폴링이 도는 동안 끝난 다른 일은 놓지 못했다(isAnyRunning 이 이 폴링을 셌다) — 여기서 다시 본다.
+            //   안 그러면 그 사이 붙든 화면(-dims)이 内閣会가 켜져 있는 내내 남아 덮개를 연 맥의 화면이 밤새 켜졌다(검토).
+            //   releaseAwake 는 지금 상태를 다시 보고 内閣会 대기면 맥만 붙든다.
+            if (m_window && !Common::appQuitting()) m_window->releaseAwake();
+
+            // 없는 계정 — 화면(naikakukaiWatches)이 목록의 주인이라 화면에도 알린다. 화면이 저장할 때 표시가 같이 남는다.
+            {
+                const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+                for (int i = 0; i < m_naikakukaiWatches.size(); ++i) {
+                    QJsonObject w = m_naikakukaiWatches.at(i).toObject();
+                    if (w["platform"].toString() != p || w["target"].toString() != target) continue;
+                    const QJsonObject old = w.value("gone").toObject();
+                    if (!gone.isEmpty()) {
+                        QJsonObject g{{"reason", gone}, {"at", double(nowMs)},
+                                      {"since", old.isEmpty() ? double(nowMs) : old.value("since").toDouble()},
+                                      {"checks", old.value("checks").toInt(0) + 1}};
+                        w["gone"] = g;
+                    } else if (okRun && !old.isEmpty()) {
+                        w.remove("gone");
+                    } else break;
+                    m_naikakukaiWatches[i] = w;
+                    // ★ 본 창에만 — 이 함수는 감시 목록을 저장한다. 모든 창에 보내면 창마다 저장했다(검토 15회차). 다른 창은 저장된 것을 받는다(applyConfigPatch)
+                    runJs(QStringLiteral("window._nkGone && _nkGone(%1, %2, %3)")
+                                 .arg(Common::jsStringLiteral(p), Common::jsStringLiteral(target),
+                                      w.contains("gone") ? QString::fromUtf8(QJsonDocument(w["gone"].toObject()).toJson(QJsonDocument::Compact))
+                                                         : QStringLiteral("null")));
+                    if (!gone.isEmpty())
+                        log(QString("内閣会 — %1 / %2 은(는) 없는 계정(%3)이라 다시 확인할 때까지 건너뜁니다").arg(p, target, gone),
+                            "warning", "naikakukai");
+                    break;
+                }
+            }
+
             if (foundNew) {
                 const QString what = (nicoNew > 0) ? QString("새 영상 %1개 발견").arg(nicoNew)
                                    : (freshCount > 0) ? QString("새 글 %1개 발견").arg(freshCount)
@@ -3935,11 +4415,19 @@ void HanishikiBackend::naikakukaiPoll(const QJsonObject &watch)
                 showSystemNotification(
                     QString("내각회 — %1").arg(target),
                     QString("%1 %2 → 자동 다운로드 완료").arg(who, what));
+            } else if (stopped) {
+                log(QString("内閣会: %1/%2 폴링을 멈췄습니다").arg(p, target), "info", "naikakukai");
+            } else if (failed) {
+                log(QString("内閣会: %1/%2 을(를) 받지 못했습니다 — %1 탭의 기록을 확인하십시오").arg(p, target), "warning", "naikakukai");
             } else if (freshUnknown) {
                 log(QString("内閣会: %1/%2 폴링을 마쳤습니다 — 이 방식은 새 글 수를 세지 않습니다").arg(p, target), "info", "naikakukai");
             } else {
                 log(QString("内閣会: %1/%2 새 글 없음").arg(p, target), "info", "naikakukai");
             }
+
+            if (viaYtdlp) return;
+            tellCollectionEnded(p);
+            startWaiting(p);
         }, Qt::QueuedConnection);
     });
     connect(thread, &QThread::finished, thread, &QThread::deleteLater);
@@ -4024,18 +4512,28 @@ void HanishikiBackend::flushLogs()
         QList<PendingLog> &logs = it.value();
         if (logs.isEmpty()) continue;
 
-        // 최대 50개까지만 (너무 많으면 오래된 것 버림)
+        // 한 번에 50줄까지만 — 넘치면 오래된 보통 줄부터 뺀다. ★ 경고 · 오류 · 끝 줄은 남긴다: 예전엔 가리지 않고 앞을 버려, 줄이 몰리는 순간의
+        //   오류가 화면에 한 번도 뜨지 않았다(터미널 창에만 남았다 · 2026-12-24). 그것만으로 200줄이 넘으면 마지막 200줄.
         if (logs.size() > 50) {
-            int skip = logs.size() - 50;
-            logs = logs.mid(skip);
+            qsizetype drop = logs.size() - 50;
+            QList<PendingLog> keep;
+            keep.reserve(logs.size());
+            for (const PendingLog &e : std::as_const(logs)) {
+                const bool plain = e.type != QLatin1String("error") && e.type != QLatin1String("warning") && e.type != QLatin1String("success");
+                if (drop > 0 && plain) { --drop; continue; }
+                keep.append(e);
+            }
+            if (keep.size() > 200) keep = keep.mid(keep.size() - 200);
+            logs = keep;
         }
 
+        const QString place = Common::jsStringLiteral(platform);
         for (const auto &entry : logs) {
             js += QStringLiteral("appendLog('")
                 + escapeJsString(entry.message)
-                + QStringLiteral("','") + entry.type
-                + QStringLiteral("','") + platform
-                + QStringLiteral("');");
+                + QStringLiteral("',") + Common::jsStringLiteral(entry.type)
+                + QStringLiteral(",") + place
+                + QStringLiteral(");");
         }
     }
     m_pendingLogs.clear();
@@ -4063,25 +4561,37 @@ void HanishikiBackend::runJsAll(const QString &js)
     emit jsAllSignal(js);
 }
 
+// 한 창에만(그 화면의 이름표로 고른다) — 모든 창에 보내되 그 창만 듣는다. 같은 길로 가므로 앞뒤의 runJsAll 과 순서가 바뀌지 않는다
+//   (채널의 답으로 돌려주면 그 사이의 알림보다 먼저 닿거나 늦게 닿았다). win 이 비면 모든 창.
+void HanishikiBackend::runJsFor(const QString &win, const QString &js)
+{
+    if (win.isEmpty()) { runJsAll(js); return; }
+    runJsAll(QStringLiteral("if (window._winId === ") + Common::jsStringLiteral(win) + QStringLiteral(") { ") + js + QStringLiteral(" }"));
+}
+
+void HanishikiBackend::pushRunning(const QString &platform, bool on)
+{
+    if (on) m_uiRunning.insert(platform); else m_uiRunning.remove(platform);
+    runJsAll(QStringLiteral("window.setRunning && setRunning(%1, %2)")
+                 .arg(Common::jsStringLiteral(platform), on ? QStringLiteral("true") : QStringLiteral("false")));
+}
+
 void HanishikiBackend::log(const QString &message, const QString &type, const QString &platform)
 {
-    QString p = platform.isEmpty() ? m_currentPlatform : platform;
+    RunTally *run = RunTally::here();   // 이 스레드가 도는 판
+    const QString p = platform.isEmpty() ? (run ? run->platform : currentPlatform()) : platform;
     // 수리 도우미가 볼 수 있게 최근 오류·경고를 모아 둔다(작업 스레드에서도 불린다 — 잠근다)
     if (type == QLatin1String("error") || type == QLatin1String("warning")) {
         QMutexLocker lk(&m_recentMutex);
         m_recentProblems.append({QDateTime::currentMSecsSinceEpoch(), p, type, message.left(400)});
         if (m_recentProblems.size() > 120) m_recentProblems.remove(0, m_recentProblems.size() - 120);
     }
-    // 병렬 트랙의 오류 줄을 센다 — 대상 목록의 '오류 난 것만 다시'(트위터 · 블루스카이 · 텀블러 · 팬박스 · 스핀스핀 ·
-    //   Asked 는 실패해도 '완료' 로 끝나 오류가 표에 남지 않았다)
-    if (type == QLatin1String("error")) {
-        const QString tk = currentThreadTrackKey();
-        if (!tk.isEmpty()) { QMutexLocker lk(&m_trackMetaMutex); m_trackMeta[tk].errors++; }
-    }
+    // 이 판의 오류 줄을 센다 — 대상 목록의 '오류 난 것만 다시' 와 판의 끝 상태가 이것을 본다
+    if (run && type == QLatin1String("error")) run->noteError();
     // JS log box는 platform 단위 (탭 하나에 모든 병렬 로그 표시)
     emit logSignal(message, type, p);
     // 터미널 파일 — platform 명시된 경우만 write (섞임 방지)
-    //   m_currentPlatform fallback 은 GUI 로그만, 터미널엔 안 보냄
+    //   플랫폼을 적지 않은 것은 GUI 로그만, 터미널엔 안 보냄
     if (!platform.isEmpty()) {
         writeTerminalLog(message, p);
     }
@@ -4147,9 +4657,17 @@ void HanishikiBackend::noteTrackReached()
 
 void HanishikiBackend::noteCollectionFatal()
 {
-    ++m_collectionErrorCount;
-    const QString tk = currentThreadTrackKey();
-    if (!tk.isEmpty()) { QMutexLocker lk(&m_trackMetaMutex); m_trackMeta[tk].fatal++; }
+    if (RunTally *run = RunTally::here()) run->noteFatal();
+}
+
+void HanishikiBackend::noteRunNeverStarted()
+{
+    if (RunTally *run = RunTally::here()) run->noteNeverStarted();
+}
+
+bool HanishikiBackend::runWanted(const QString &platform) const
+{
+    return !Common::appQuitting() && platformRunning(platform, true);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -4162,8 +4680,7 @@ void HanishikiBackend::openBackupTerminalLog()
     QString scriptDir = Common::resolveTempBase(m_config ? m_config->tempDir() : QString()) + "/abiwa_" + platform;
     QDir().mkpath(scriptDir);
     QString logPath = scriptDir + "/.miyo_" + platform + "_log.txt";
-    m_terminalLogPaths[platform] = logPath;
-    m_terminalLogPath = logPath;
+    setTerminalLogPath(platform, logPath);
     QFile::remove(logPath);
     // 시작 마커
     QFile f(logPath);
@@ -4218,12 +4735,11 @@ void HanishikiBackend::openTerminalLog(const QString &platform, const QString &s
     QDir().mkpath(scriptDir);
 
     QString logPath = scriptDir + "/.miyo_" + platform + "_log.txt";
-    m_terminalLogPaths[platform] = logPath;
-    m_terminalLogPath = logPath;  // backward compat
+    setTerminalLogPath(platform, logPath);
     QFile::remove(logPath);
 
     // Create the log file
-    QFile f(m_terminalLogPath);
+    QFile f(logPath);
     if (!f.open(QIODevice::WriteOnly)) return;
     f.write("=========================================\n");
     f.write(QString("  %1 - %2\n").arg(QStringLiteral(APP_NAME_DISPLAY), platform.toUpper()).toUtf8());
@@ -4272,14 +4788,14 @@ void HanishikiBackend::writeTerminalLog(const QString &message, const QString &p
 {
     // 1) 현재 스레드가 trackKey 등록했으면 (병렬 모드) 그 키의 터미널에만
     // 2) 아니면 platform 자체로 매핑된 것 — platform 명시 안 됐으면 그냥 skip (★ 섞임 방지)
-    //   이전엔 m_terminalLogPath 로 fallback → 마지막 열린 터미널이 모든 platform-less 호출 받아서
-    //   백업 터미널에 youtube/yt-dlp 등이 섞임. 그 fallback 제거.
     QString key = currentThreadTrackKey();
-    if (key.isEmpty() || !m_terminalLogPaths.contains(key)) {
-        if (platform.isEmpty() || !m_terminalLogPaths.contains(platform)) return;
+    QString path = key.isEmpty() ? QString() : terminalLogPath(key);
+    if (path.isEmpty()) {
         key = platform;
+        path = key.isEmpty() ? QString() : terminalLogPath(key);
+        if (path.isEmpty()) return;
     }
-    QFile f(m_terminalLogPaths.value(key));
+    QFile f(path);
     if (f.open(QIODevice::Append | QIODevice::Text)) {
         f.write((message + "\n").toUtf8());
         f.close();
@@ -4290,6 +4806,22 @@ void HanishikiBackend::writeTerminalLog(const QString &message, const QString &p
     QMetaObject::invokeMethod(this, [this, key, clean]() {
         if (TerminalWindow *w = m_terminalWindows.value(key)) w->appendLine(clean);
     }, Qt::QueuedConnection);
+}
+
+QString HanishikiBackend::terminalLogPath(const QString &key) const
+{
+    QMutexLocker lk(&m_terminalPathMutex);
+    return m_terminalLogPaths.value(key);
+}
+void HanishikiBackend::setTerminalLogPath(const QString &key, const QString &path)
+{
+    QMutexLocker lk(&m_terminalPathMutex);
+    m_terminalLogPaths[key] = path;
+}
+QString HanishikiBackend::takeTerminalLogPath(const QString &key)
+{
+    QMutexLocker lk(&m_terminalPathMutex);
+    return m_terminalLogPaths.take(key);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -4347,7 +4879,7 @@ static QAtomicInt s_twitterViewerBusy(0);
 void HanishikiBackend::buildTwitterViewer(const QString &savePath, bool openWhenDone)
 {
     QString base = savePath.trimmed();
-    if (base.startsWith(QLatin1Char('~'))) base.replace(0, 1, QDir::homePath());
+    expandTilde(base);
     if (base.isEmpty()) return;
     const QString root = base + "/twitter";
     // ★ 합치기가 twitter 폴더를 옮기는 중이면 만들지 않는다 — 보기는 계정마다 view/ 와 index.html 을 쓴다. 옮기기가 비운 계정
@@ -4452,10 +4984,13 @@ void HanishikiBackend::terminalWindowDone(const QString &key, const QString &lab
 void HanishikiBackend::onTerminalStop(const QString &key)
 {
     // 창의 ⏹ 중지 — 예전 STOP 표식 워치독(터미널을 닫으면 돌던 것)이 하던 일을 옮겼다.
-    log(QString("🛑 터미널 창에서 중지 → [%1]").arg(key), "warning",
-        key == "backup" ? QStringLiteral("settings") : key);
-    // ★ 수집 트랙이 아닌 것은 전용 중지로 간다. stopAllFor 는 깃발만 내린다 —
-    //   内閣会는 감시 타이머를, 유튜브·니코동은 받고 있는 yt-dlp 를, trad 는 제 작업을 못 멈춘다.
+    //   줄(twitter#3)의 것도 그 플랫폼의 기록에 보인다 — 화면의 기록 상자는 플랫폼마다 하나다
+    {
+        const QString line = QString("🛑 터미널 창에서 중지 → [%1]").arg(key);
+        emit logSignal(line, QStringLiteral("warning"), key == "backup" ? QStringLiteral("settings") : key.section(QLatin1Char('#'), 0, 0));
+        writeTerminalLog(line, key);
+    }
+    // ★ 수집 트랙이 아닌 것은 전용 중지로 간다. 깃발만 내려서는 内閣会의 감시 타이머도, 받고 있는 yt-dlp 도, trad 의 작업도 멈추지 않는다.
     if (key == "naikakukai") { stopNaikakukai(); return; }
     if (key == "youtube")    { stopYoutube();    return; }
     if (key == "niconico")   { stopNiconico();   return; }
@@ -4467,8 +5002,9 @@ void HanishikiBackend::onTerminalStop(const QString &key)
         // NAS 백업은 워치독이 STOP 표식을 보고 '사용자 중지' 로 마무리한다(예전 터미널의 trap 과
         // 같은 표식). 원격(rclone) 백업에는 그 워치독이 없다 — 1초 안에 아무도 표식을 안 가져가면
         // 원격 백업 중지를 부른다.
-        const QString sentinel = m_terminalLogPaths.value("backup") + ".STOP";
-        if (m_terminalLogPaths.contains("backup")) {
+        const QString backupLog = terminalLogPath("backup");
+        const QString sentinel = backupLog + ".STOP";
+        if (!backupLog.isEmpty()) {
             QFile f(sentinel);
             if (f.open(QIODevice::WriteOnly)) f.close();
         }
@@ -4479,13 +5015,9 @@ void HanishikiBackend::onTerminalStop(const QString &key)
         });
         return;
     }
-    // 수집 트랙 — platform + 병렬 trackKey 다 중지. 이 키의 것만 표시한다
-    //   (터미널 하나를 멈췄는데 그때 돌던 다른 플랫폼까지 '중단됨' 으로 끝나면 안 된다).
-    stopAllFor(key);
-    const QString prefix = key + "#";
-    for (const QString &k : runFlagKeys())
-        if (k == key || k.startsWith(prefix)) m_stopRequested[k] = true;
-    terminalWindowDone(key, QStringLiteral("중지됨"), true);
+    // 수집 — 이 창의 판 하나만 멈춘다(함께 도는 단일 수집 · 다른 줄은 그대로). ★ 예전에는 깃발만 내려 화면이 몰랐다 — 창은 '중지됨' 인데
+    //   탭의 단추와 상태는 그 판이 다 끝날 때까지 도는 중이었다(2026-12-24)
+    stopRuns(key.section(QLatin1Char('#'), 0, 0), {key});
 }
 
 void HanishikiBackend::killBatchGroup(const QString &platform)
@@ -4519,8 +5051,8 @@ void HanishikiBackend::closeAllTerminalWindows()
 // ═════════════════════════════════════════════════════════════════════════
 void HanishikiBackend::llmDiagnoseIfBroken(const QString &platformName, const QString &trackKey)
 {
-    QString logPath = m_terminalLogPaths.value(trackKey);
-    if (logPath.isEmpty()) logPath = m_terminalLogPaths.value(platformName);
+    QString logPath = terminalLogPath(trackKey);
+    if (logPath.isEmpty()) logPath = terminalLogPath(platformName);
     if (logPath.isEmpty() || !QFile::exists(logPath)) return;
 
     // 로그 꼬리 4KB
@@ -4556,16 +5088,10 @@ void HanishikiBackend::llmDiagnoseIfBroken(const QString &platformName, const QS
 
 void HanishikiBackend::closeTerminalLog(const QString &platform)
 {
-    QString path;
-    if (!platform.isEmpty() && m_terminalLogPaths.contains(platform)) {
-        path = m_terminalLogPaths[platform];
-        m_terminalLogPaths.remove(platform);
-    } else {
-        path = m_terminalLogPath;
-        m_terminalLogPath.clear();
-    }
+    if (platform.isEmpty()) return;
+    const QString path = takeTerminalLogPath(platform);
     // 앱 안 창에도 끝났다고 알린다 — 창은 닫지 않는다. 끝난 뒤에도 읽을 수 있어야 한다.
-    if (!platform.isEmpty()) terminalWindowDone(platform);
+    terminalWindowDone(platform);
     if (path.isEmpty()) return;
     QFile f(path);
     if (f.open(QIODevice::Append | QIODevice::Text)) {
@@ -4577,7 +5103,12 @@ void HanishikiBackend::closeTerminalLog(const QString &platform)
 void HanishikiBackend::closeAllTerminalLogs()
 {
     // 모든 플랫폼별 터미널 로그에 [DONE] 마커 쓰기 (앱 안 창에도 끝 표시)
-    for (auto it = m_terminalLogPaths.begin(); it != m_terminalLogPaths.end(); ++it) {
+    QMap<QString, QString> all;
+    {
+        QMutexLocker lk(&m_terminalPathMutex);
+        all.swap(m_terminalLogPaths);
+    }
+    for (auto it = all.constBegin(); it != all.constEnd(); ++it) {
         terminalWindowDone(it.key());
         QFile f(it.value());
         if (f.open(QIODevice::Append | QIODevice::Text)) {
@@ -4585,45 +5116,86 @@ void HanishikiBackend::closeAllTerminalLogs()
             f.close();
         }
     }
-    m_terminalLogPaths.clear();
-
-    // 공통 로그 경로
-    if (!m_terminalLogPath.isEmpty()) {
-        QFile f(m_terminalLogPath);
-        if (f.open(QIODevice::Append | QIODevice::Text)) {
-            f.write("\n[DONE]\n");
-            f.close();
-        }
-        m_terminalLogPath.clear();
-    }
 }
 
+QString HanishikiBackend::currentPlatform() const
+{
+    QMutexLocker lk(&m_currentPlatformMutex);
+    return m_currentPlatform;
+}
+void HanishikiBackend::setCurrentPlatform(const QString &p)
+{
+    QMutexLocker lk(&m_currentPlatformMutex);
+    m_currentPlatform = p;
+}
+
+// 수집기가 알린 수와 상태 — 판을 도는 스레드면 그 판의 셈에 모으고, 화면에는 판의 수를 판의 열쇠로 보낸다(contract: RunTally.h 머리말)
 void HanishikiBackend::updateStats(int posts, int media, const QString &status, const QString &platform)
 {
-    QString p = platform.isEmpty() ? m_currentPlatform : platform;
-    // ★ 병렬 모드: 워커 스레드가 trackKey 등록했으면 platform 자리를 trackKey로 치환.
-    //   collector 코드는 platform="twitter"로 보내지만 JS는 "twitter#0" 같은 키를
-    //   _multi.statsByKey로 라우팅한다. trackKey가 platform으로 시작할 때만 치환.
-    QString tk = currentThreadTrackKey();
-    if (!tk.isEmpty() && (tk == p || tk.startsWith(p + "#"))) {
-        p = tk;
+    RunTally *run = RunTally::here();
+    const QString p = platform.isEmpty() ? (run ? run->platform : currentPlatform()) : platform;
+    if (run && (p == run->platform || p == run->key)) {
+        run->note(posts, media, status);
+        if (!run->wanted()) return;   // 멈춘 판 — 화면은 이미 '중단됨' 이다. 받은 수는 셈에 남아 끝날 때 나간다
+        // 끝 상태는 여기서 보내지 않는다 — 하위 판의 끝이거나, 파일 이름 맞추기 · 목록 만들기가 아직 남았다. 진짜 끝은 collectionDone 이 알린다
+        const QString shown = !RunTally::isEndStatus(status) ? status
+                            : run->nested() ? QStringLiteral("수집 중") : QStringLiteral("마무리 중");
+        sendStats(run->posts(), run->media(), shown, run->key, false);
+        return;
     }
-    qint64 now = QDateTime::currentMSecsSinceEpoch();
+    sendStats(posts, media, status, p, false);
+}
+
+void HanishikiBackend::sendStats(int posts, int media, const QString &status, const QString &key, bool force)
+{
     // ★ '끝' 을 알리는 상태는 절대 버리지 않는다(윈도우 02c4dcc).
     //   이 1초 스로틀은 진행률처럼 쉴 새 없이 오는 것을 솎아내려고 둔 것인데,
     //   마지막 한 줄까지 솎아 버리면 화면이 직전 상태로 굳는다. 중지를 눌러 프로세스가
     //   다 죽고 버튼도 풀렸는데 배지는 '다운로드 중', LED 는 켜진 채로 남았다 —
     //   '중지됨' 이 진행률 바로 뒤에 와서 버려진 탓이었다. 모든 플랫폼의 중지가 같았다.
-    const bool forceUpdate = status.contains("Done")    || status.contains("완료")
-                          || status.contains("待機")    || status.contains("대기")
-                          || status.contains("중지")    || status.contains("중단")
-                          || status.contains("Stopped") || status.contains("오류")
-                          || status.contains("Error");
-    if (!forceUpdate && m_lastStatsUpdate.contains(p) && (now - m_lastStatsUpdate[p]) < 1000) {
-        return;
+    const bool always = force
+                     || status.contains("Done")    || status.contains("완료")
+                     || status.contains("待機")    || status.contains("대기")
+                     || status.contains("중지")    || status.contains("중단")
+                     || status.contains("Stopped") || status.contains("오류")
+                     || status.contains("Error")   || status.contains("기다리는 중") || status.contains("마무리 중");
+    {
+        QMutexLocker lk(&m_statsMutex);
+        StatsSent &s = m_statsSent[key];
+        s.posts = posts;   // 솎아낸 것도 적는다 — 중지하면 지금 수 그대로 보인다
+        s.media = media;
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        // '차례 기다리는 중' 다음 것은 늘 보낸다 — 기다림이 1초보다 짧으면 '수집 중' 이 버려져, 받는 내내 기다린다고 보였다(검토 19회차)
+        if (!always && !s.waiting && s.at > 0 && now - s.at < 1000) return;
+        s.at = now;
+        s.waiting = status.contains("기다리는 중");
     }
-    m_lastStatsUpdate[p] = now;
-    runJsAll(QString("updateStats(%1, %2, '%3', '%4')").arg(posts).arg(media).arg(status, p));
+    const QString js = QStringLiteral("updateStats(%1, %2, %3, %4)")
+                           .arg(QString::number(posts), QString::number(media), Common::jsStringLiteral(status), Common::jsStringLiteral(key));
+    if (!RunTally::here()) { runJsAll(js); return; }
+    // 판의 스레드에서 온 것은 메인 스레드에서 한 번 더 본다 — 그 사이 [중지] 가 '중단됨' 을 보냈거나, 같은 열쇠의 새 시작이 화면을 넘겨받았으면 버린다
+    QMetaObject::invokeMethod(this, [this, js, key]() {
+        if (flagUp(key) && !m_restartWaits.contains(key)) runJsAll(js);
+    }, Qt::QueuedConnection);
+}
+
+void HanishikiBackend::sendStopped(const QString &key)
+{
+    StatsSent s;
+    {
+        QMutexLocker lk(&m_statsMutex);
+        s = m_statsSent.value(key);
+    }
+    sendStats(s.posts, s.media, QStringLiteral("중단됨"), key, true);
+}
+
+void HanishikiBackend::beginStats(const QString &key)
+{
+    {
+        QMutexLocker lk(&m_statsMutex);
+        m_statsSent[key] = StatsSent();
+    }
+    runJsAll(QStringLiteral("window.runBegan && runBegan(%1)").arg(Common::jsStringLiteral(key)));
 }
 
 // 트랙별 캡쳐 Chrome 디버그 포트 — 한 번 배정하면 그 트랙에는 계속 같은 포트를 준다.
@@ -4644,44 +5216,223 @@ int HanishikiBackend::capturePortFor(const QString &trackKey)
     return port;
 }
 
-void HanishikiBackend::notifyCollectionEnded(const QString &platform)
+// ═════════════════════════════════════════════════════════════════════════
+// 판의 상태 — 누가 도는가 · 끝 · 이어서 시작 · 중지(모두 메인 스레드)
+// ═════════════════════════════════════════════════════════════════════════
+static bool runKeyOf(const QString &key, const QString &platform)   // "twitter" · "twitter#3" 이 twitter 의 것인가
 {
-    // 수집 스레드 종료 시 호출 — JS 가 멀티 진행 여부를 보고 시작/정지 버튼을 안전하게 리셋.
-    //   (단일 수집: 즉시 리셋. 병렬: 마지막 트랙 종료 시 리셋.)
-    QString p = platform;
-    if (p.isEmpty()) { QString tk = currentThreadTrackKey(); p = tk.isEmpty() ? m_currentPlatform : tk; }
-    runJs(QString("if(window.onCollectionEnded)window.onCollectionEnded(%1);")
-              .arg(Common::jsStringLiteral(p)));
+    return key == platform || (key.size() > platform.size() && key.startsWith(platform) && key.at(platform.size()) == QLatin1Char('#'));
+}
 
-    // ★ 이 트랙이 쓰던 캡쳐 Chrome 정리 — 안 하면 병렬 수집을 돌릴 때마다 Chrome 프로세스와
-    //   프로필 폴더가 앱을 끌 때까지 계속 쌓인다(메모리·핸들·디스크 누수, 포트 고갈).
-    //   Chrome 객체는 메인 스레드에서 만들어졌으므로 정리도 메인 스레드에서 한다.
-    // ★ 정리 키는 platform 이 아니라 trackKey 다. 병렬 수집은 Chrome 을 trackKey("twitter#0")
-    //   로 담는데 호출자(CollectionGuard)는 platform("twitter")을 넘긴다. platform 으로 찾던
-    //   예전 코드는 병렬일 때 한 번도 정리하지 못했다 — 정작 누수가 문제되는 게 병렬이다.
-    //   CollectionGuard 는 각 수집 함수의 지역 변수라 clearThreadTrackKey() 보다 먼저
-    //   소멸한다 → 이 시점에 thread-local trackKey 가 아직 살아 있다.
-    QString cleanupKey = currentThreadTrackKey();
-    if (cleanupKey.isEmpty()) cleanupKey = p;
-    if (!cleanupKey.isEmpty()) {
-        QMetaObject::invokeMethod(this, [this, cleanupKey]() {
-            RealChromeCrawler *victim = nullptr;
-            {
-                QMutexLocker mapLock(&m_capChromeMapMutex);
-                auto it = m_captureChromesPerThread.find(cleanupKey);
-                if (it != m_captureChromesPerThread.end()) {
-                    victim = it.value();
-                    // ★ erase 하면 안 된다 — getChromePtr() 이 이 맵 노드의 '주소'를
-                    //   RealChromeCrawler** 로 넘겨주고, 진행 중인 CDP 콜백들이 그걸
-                    //   붙들고 있다. 노드를 지우면 그 포인터가 해제된 메모리를 가리켜
-                    //   병렬 수집에서 한 트랙이 끝나는 순간 앱이 죽는다.
-                    //   슬롯은 그대로 두고 값만 비운다 → 콜백들의 기존 널 가드가 받아준다.
-                    it.value() = nullptr;
-                }
-            }
-            if (victim) { victim->stop(); victim->deleteLater(); }
-        }, Qt::QueuedConnection);
+bool HanishikiBackend::userRunActive(const QString &platform) const
+{
+    for (auto it = m_restartWaits.constBegin(); it != m_restartWaits.constEnd(); ++it)
+        if (runKeyOf(it.key(), platform)) return true;
+    QMutexLocker lock(&m_runningMutex);
+    for (auto it = m_runFlags.constBegin(); it != m_runFlags.constEnd(); ++it) {
+        if (!runKeyOf(it.key(), platform) || !it.value()->load()) continue;
+        if (it.key() != platform || !m_naikakukaiActivePlatforms.contains(platform)) return true;   // 内閣会 폴링은 사용자가 시작한 것이 아니다
     }
+    return false;
+}
+
+bool HanishikiBackend::platformBusy(const QString &platform) const
+{
+    if (anyRunningFor(platform)) return true;
+    for (auto it = m_restartWaits.constBegin(); it != m_restartWaits.constEnd(); ++it)
+        if (runKeyOf(it.key(), platform)) return true;
+    // 맵에 있으면 아직 끝 처리가 돌지 않았다 — 스레드가 끝났는지(isFinished)로 보지 않는다: 끝 처리가 그 자리를 치우기 전에 새 판을 넣으면
+    //   앞 판의 끝 처리가 통째로 건너뛰어졌다
+    for (auto it = m_collectionThreads.constBegin(); it != m_collectionThreads.constEnd(); ++it)
+        if (runKeyOf(it.key(), platform)) return true;
+    return false;
+}
+
+void HanishikiBackend::logEnd(const QString &platform, const QString &key, const QString &message, const QString &type)
+{
+    if (type == QLatin1String("error") || type == QLatin1String("warning")) {
+        QMutexLocker lk(&m_recentMutex);
+        m_recentProblems.append({QDateTime::currentMSecsSinceEpoch(), platform, type, message.left(400)});
+        if (m_recentProblems.size() > 120) m_recentProblems.remove(0, m_recentProblems.size() - 120);
+    }
+    emit logSignal(message, type, platform);
+    writeTerminalLog(message, key);   // ★ 줄의 끝 줄은 그 줄의 창에. 예전엔 플랫폼 이름으로 적어, 줄(twitter#3)의 창에는 끝났다는 줄이 없었다
+}
+
+void HanishikiBackend::tellCollectionEnded(const QString &platform)
+{
+    if (Common::appQuitting()) return;   // 끄는 중 — 자동 정리를 시작하게 하지 않는다
+    // 화면이 시작/중지 단추를 정리하고, 켜 두었으면 자동 정리를 시작한다. 본 창에만 — 정리를 창 수만큼 시작하면 안 된다
+    runJs(QStringLiteral("window.onCollectionEnded && onCollectionEnded(%1, %2);")
+              .arg(Common::jsStringLiteral(platform), userRunActive(platform) ? QStringLiteral("true") : QStringLiteral("false")));
+}
+
+void HanishikiBackend::startWaiting(const QString &key)
+{
+    if (!m_restartWaits.contains(key)) return;
+    // 지금 도는 끝 처리가 다 끝난 뒤에
+    QTimer::singleShot(0, this, [this, key]() {
+        if (Common::appQuitting() || m_collectionThreads.contains(key)) return;   // 그새 다른 것이 섰다 — 그것이 끝나면 다시 온다
+        const WaitingStart start = m_restartWaits.take(key);
+        if (start.config.isEmpty()) return;
+        m_pressedForgets = start.blueskyForgets;
+        startCollection(start.config);
+        m_pressedForgets.reset();
+    });
+}
+
+// 판 하나가 정말 끝났다 — 수집 스레드가 마지막에 메인 스레드로 넘긴다. 화면에 끝을 알리는 곳은 여기 하나다(차례는 계약대로)
+void HanishikiBackend::collectionDone(const RunEnd &end)
+{
+    const QString &p = end.platform, &key = end.key;
+    if (m_collectionThreads.value(key) != end.worker) return;   // 이 판의 자리가 아니다(그럴 일은 없다)
+    m_collectionThreads.remove(key);
+    setPlatformRunning(key, false);
+    const bool row = key != p;
+    const bool stopped = m_stopRequested.remove(key);
+    const bool again = m_restartWaits.contains(key);            // 사용자가 벌써 새로 시작했다 — 화면은 이미 그 판의 것이다
+
+    // 1) 상태와 수. 끝난 판에는 'Done' 도 보낸다('오류' 뒤에도) — 일괄 창이 이것으로 다음 대상에 넘어간다
+    if (!again) {
+        sendStats(end.posts, end.media, stopped ? QStringLiteral("중단됨") : end.failed ? QStringLiteral("오류") : QStringLiteral("완료"), key, true);
+        if (!stopped) sendStats(end.posts, end.media, QStringLiteral("Done"), key, true);
+    }
+
+    // 2) 마지막 줄 — 까닭은 위의 오류 줄에 있다. ★ 예전에는 오류로 끝나도 'Complete' 라고 적었다
+    if (stopped)
+        logEnd(p, key, QString("⏹ 수집이 사용자 요청으로 중단되었습니다. (%1)").arg(key), "warning");
+    else {
+        // ★ 자가수리 계층 — 오류 다발 시 로컬 LLM 원인 진단(백그라운드 · 미가동이면 조용히)
+        llmDiagnoseIfBroken(p, key);
+        if (end.failed)
+            logEnd(p, key, QString("❌ 오류로 끝났습니다 — 위의 오류 줄을 확인하십시오. (%1)").arg(key), "error");
+        else if (end.errors > 0)
+            logEnd(p, key, QString("Complete — 오류 줄 %1개가 있었습니다. 위를 확인하십시오. (%2)").arg(end.errors).arg(key), "warning");
+        else
+            logEnd(p, key, QString("Complete. (%1)").arg(key), "success");
+    }
+
+    // 3) 대상 목록의 그 줄 — 이번 판의 결과. 줄의 스레드마다 꼭 한 번
+    if (row) {
+        const TrackMeta &tm = end.meta;
+        QJsonObject o{{"posts", end.posts}, {"media", end.media}, {"errors", end.errors}, {"failed", end.failed},
+                      {"newest", double(tm.newest)}, {"early", tm.early}, {"stopped", stopped}, {"target", end.target}, {"again", again}};
+        if (tm.freshKnown) o["fresh"] = tm.fresh;
+        if (!tm.gone.isEmpty()) o["gone"] = tm.gone;   // 없는 계정(r58) — 화면이 표시하고 한동안 건너뛴다
+        if (tm.reached) o["reached"] = true;           // 대상에 닿았다 — 화면이 '없는 계정' 표시를 걷는다
+        runJsAll(QStringLiteral("window._tlTrackEnd && _tlTrackEnd(%1, %2)")
+                     .arg(Common::jsStringLiteral(key), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact))));
+    }
+
+    // 4) 단추 · 터미널
+    pushRunning(p, userRunActive(p));
+    closeTerminalLog(key);
+
+    // 5) 새 트윗 · 새 글 확인이 볼 대상
+    if (end.newTwitterCollector) setCheckNewTarget(p, m_twitterCollector ? m_twitterCollector->checkTarget() : QString());
+    if (end.blueskyCheckable && end.blueskyForgets == m_blueskyForgets && m_blueskyCollector && !m_blueskyCollector->checkTarget().isEmpty()) {
+        // ★ 받는 사이 저장 경로가 바뀌었으면(m_blueskyForgets 가 올랐다) 적지 않는다 — 판이 시작할 때의 옛 폴더를 다시 기억해, 다음 확인이
+        //   새 글을 옛 폴더에 받았다(검토 16회차)
+        if (!end.asked["checkNew"].toBool(false)) {   // 확인으로 돌린 판은 때만 옮긴다 — 설정은 처음 받은 판의 것
+            m_blueskyCheck = end.asked;
+            m_blueskyCheck["target"] = m_blueskyCollector->checkTarget();
+            m_blueskyCheck["checkKinds"] = QJsonArray::fromStringList(m_blueskyCollector->checkKinds());
+        }
+        if (!m_blueskyCheck.isEmpty()) {
+            m_blueskyCheckSince = end.startedMs;
+            setCheckNewTarget(p, m_blueskyCollector->checkTarget());
+        }
+    }
+    // 内閣会가 켜져 있으면 같은 플랫폼의 쉬는 시간을 지금(끝난 순간)부터 센다 — 손으로 돌린 수집 뒤에도 곧바로 몰아치지
+    //   않게(15초 틱이 '돌고 있다' 고 본 마지막 순간이 아니라 끝난 순간부터 · 검토). 풀릴 때가 되면 틱이 정밀 타이머를 건다.
+    if (m_naikakukaiRunning && !anyRunningFor(p) && !Common::appQuitting())
+        m_naikakukaiPlatformLast[p] = QDateTime::currentMSecsSinceEpoch();
+    closeRunChrome(key);          // 이 판의 캡쳐용 Chrome 창 — 다 받았으니 더 안 쓴다
+    closeIdleCaptureChromes();    // 캡쳐할 판이 하나도 없으면 남은 것(단일 · 출구별)도
+    // 절전 해제는 releaseAwake 가 지금 상태로 정한다 — 맵에 内閣会 폴링만 남아 있어도 화면 몫은 놓게(검토)
+    if (m_window) m_window->releaseAwake();
+
+    // 6) 끝났다고 알리고 7) 이 판이 끝나기를 기다리던 시작을 띄운다
+    tellCollectionEnded(p);
+    startWaiting(key);
+}
+
+// ── 캡쳐 Chrome 정리 ──
+void HanishikiBackend::closeRunChrome(const QString &key)
+{
+    RealChromeCrawler *c = nullptr;
+    {
+        QMutexLocker mapLock(&m_capChromeMapMutex);
+        auto it = m_captureChromesPerThread.find(key);
+        if (it == m_captureChromesPerThread.end()) return;
+        c = it.value();
+        // ★ 자리(노드)는 지우지 않는다 — getChromePtr() 이 이 맵 노드의 '주소' 를 넘겨주고 진행 중인 CDP 콜백들이 그걸 붙들고 있다.
+        //   아래 stop() 이 그 콜백들을 취소가 아니라 강제로 부르므로, 노드가 사라진 뒤 깨어난 콜백은 해제된 메모리를 읽는다. 값만 비운다.
+        it.value() = nullptr;
+    }
+    if (c) { c->stop(); c->deleteLater(); }   // 잠금을 푼 뒤에 — stop() 이 부르는 콜백이 같은 자물쇠를 잡는다
+}
+
+void HanishikiBackend::closeIdleCaptureChromes()
+{
+    // 캡쳐를 하는 일이 하나라도 남아 있으면 두고 간다. ★ 예전에는 수집 스레드만 보아, 크롤 · 유튜브 뒤처리가 캡쳐하는 중에 마지막 수집이 끝나면
+    //   그 Chrome 을 닫아 그 쪽을 잃었다
+    if (!m_collectionThreads.isEmpty() || flagUp(QStringLiteral("crawl"))
+        || ytWorkerBusy(QStringLiteral("youtube")) || ytWorkerBusy(QStringLiteral("niconico"))) return;
+    {
+        QMutexLocker lk(&m_capOwnerMutex);
+        if (m_capOwner.held) return;
+    }
+    if (m_captureChrome) {
+        RealChromeCrawler *c = m_captureChrome;
+        m_captureChrome = nullptr;
+        m_captureChromeStarted = false;
+        c->stop();
+        c->deleteLater();
+    }
+    QList<RealChromeCrawler *> rest;
+    {
+        QMutexLocker mapLock(&m_capChromeMapMutex);
+        for (auto it = m_captureChromesPerThread.begin(); it != m_captureChromesPerThread.end(); ++it)
+            if (it.value()) { rest << it.value(); it.value() = nullptr; }   // 자리는 남긴다(closeRunChrome 과 같은 까닭)
+    }
+    for (RealChromeCrawler *c : std::as_const(rest)) { c->stop(); c->deleteLater(); }
+}
+
+// 캡쳐 자리(동시에 하나) — 기다리는 사이 이 일이 멈추면 곧바로 그만둔다. ★ 예전에는 최대 30분을 그냥 기다려, 멈춘 판이 다른 판의 캡쳐가 끝날 때까지
+//   끝나지 않았다
+bool HanishikiBackend::takeCaptureSlot()
+{
+    QElapsedTimer t; t.start();
+    while (!Common::appQuitting() && !RunFlagScope::stoppedHere() && t.elapsed() < 30 * 60 * 1000)
+        if (m_chromeCapacitySem.tryAcquire(1, 500)) return true;
+    return false;
+}
+void HanishikiBackend::setCaptureOwner(const QString &chromeKey)
+{
+    QMutexLocker lk(&m_capOwnerMutex);
+    m_capOwner = {true, RunFlagScope::nameHere(), chromeKey};
+}
+void HanishikiBackend::clearCaptureOwner()
+{
+    QMutexLocker lk(&m_capOwnerMutex);
+    m_capOwner = CaptureOwner();
+}
+void HanishikiBackend::stopOwnedCapture(const QString &runKey)
+{
+    QString chrome;
+    {
+        QMutexLocker lk(&m_capOwnerMutex);
+        if (!m_capOwner.held || m_capOwner.run != runKey) return;
+        chrome = m_capOwner.chrome;
+    }
+    // 프로세스만 내린다 — 객체는 그 판의 콜백들이 붙들고 있다. stop() 이 기다리던 콜백을 모두 실패로 부르므로 그 판의 스레드가 곧 깨어난다
+    RealChromeCrawler *c = m_captureChrome;
+    if (!chrome.isEmpty()) {
+        QMutexLocker mapLock(&m_capChromeMapMutex);
+        c = m_captureChromesPerThread.value(chrome, nullptr);
+    }
+    if (c) c->stop();
 }
 
 void HanishikiBackend::showLog(const QString &message)
@@ -4689,66 +5440,148 @@ void HanishikiBackend::showLog(const QString &message)
     log(message, "warning");
 }
 
-void HanishikiBackend::loadConfig()
+// ── 화면에 설정 보내기 ─────────────────────────────────────────────────
+//   화면(본 창 · 별도 창 · 다시 읽은 화면)이 뜰 때마다 저마다 부른다. ★ 예전엔 이 한 함수가 앱이 뜰 때의 정비와 화면에 보내기를 함께 했고,
+//   보내기는 모든 창에 했다. 그래서 텀블러 창을 열기만 해도 NAS 백업이 꺼지고(체크는 켜진 채), 본 창의 '이어서 수집' 이 풀리고, 돌던 여럿 받기가
+//   남은 대상의 결과를 잃고, 토큰 · 고침 꾸러미 · yt-dlp 확인이 처음부터 다시 돌았다(검토 15회차).
+void HanishikiBackend::loadConfigFor(const QString &win)
+{
+    const bool first = !m_startupDone;
+    m_startupDone = true;
+    if (first) startupBeforeUi();
+    sendConfigTo(win, first);
+    sendRunStateTo(win);
+    if (first) startupAfterUi();
+}
+
+// 앱이 뜬 뒤 한 번 — 화면에 보내기 전에 설정 자체를 시작 상태로 맞춘다(화면의 체크가 실제와 어긋나지 않게)
+void HanishikiBackend::startupBeforeUi()
+{
+    m_config->load();
+    bool changed = false;
+    // ★ 백업 워커 — 앱 시작 시 자동 시작 X.
+    //   "껐는데도 백업 됨" 버그 방지 — 사용자가 명시적으로 체크박스 ON 누를 때만 시작 (setBackupConfig).
+    //   config 에 backupEnabled=true 가 저장돼 있어도 이번 세션엔 false 로 reset.
+    if (m_config->backupEnabled()) {
+        m_config->setBackupEnabled(false);
+        changed = true;
+        log("ℹ 백업 활성화 상태로 종료됐었음 → 이번 세션엔 비활성으로 시작 (체크박스 다시 ON 해야 작동)", "info", "settings");
+    }
+    // ★ 이어서 수집은 켤 때마다 꺼진 채로 — 켜고 싶으면 그때마다 체크한다(사고 방지)
+    if (m_config->clearResumeForStart()) changed = true;
+    if (changed) m_config->save();
+    applyConfigToHelpers();
+}
+
+// '유닉스 원문 보존' 은 FAT · exFAT · NTFS · SMB 로 받을 때는 쓸 수 없다 — : * ? " < > | 가 든 이름은 저장이 실패한다(맥은 드라이버가 바꿔
+//   적어 준다). 받을 디스크가 정해지는 시작 자리에서 고른다. 규칙은 앱에 하나뿐이라, 도는 판이 있으면 원문 쪽으로는 되돌리지 않는다.
+//   부르는 곳은 모두 제 실행 깃발을 올리기 전이다(isAnyRunning 이 '다른 판' 만 뜻하게).
+void HanishikiBackend::namesForDisk(const QString &savePath, const QString &platform)
+{
+#ifdef Q_OS_LINUX
+    if (!m_config->unixFilenames()) return;
+    const bool no = FileHelper::diskNeedsWindowsNames(savePath);
+    if (no && FileHelper::unixFilenames())
+        log("이 디스크(FAT · exFAT · NTFS · 윈도우 공유)는 : * ? \" < > | 가 든 이름을 받지 못해, 모양이 같은 전각 문자로 바꿔 저장합니다.", "info", platform);
+    if (no || !isAnyRunning()) FileHelper::setUnixFilenames(!no);
+#else
+    Q_UNUSED(savePath); Q_UNUSED(platform);
+#endif
+}
+
+void HanishikiBackend::applyConfigToHelpers()
 {
     // 저장된 파일명 규칙을 적용 (윈도우 호환 / 유닉스 원문 보존)
     FileHelper::setUnixFilenames(m_config->unixFilenames());
+    // WebDAV 설정 복원
+    if (m_webdav) {
+        m_webdav->setSftpKeyFile(m_config->sftpKeyFile());
+        m_webdav->setConfig(m_config->webdavUrl(), m_config->webdavUser(), m_config->webdavPass(),
+                            m_config->tempDir(), m_config->webdavEnabled());
+    }
+    // ★ 앱 전체 출구(전역 프록시)는 두지 않는다 — 윈도우와 같다. 계정이 고른 프로필만
+    //   그 수집 스레드에 걸린다(applyAccountProxyToCurrentThread). 프로필을 고르지 않은 계정과
+    //   계정 없이 도는 요청은 이 컴퓨터의 회선으로 나간다. 예전 '전역 프록시 켬' 은 설정을
+    //   읽을 때 계정마다 '기본' 프로필로 옮겨 붙였다(Config::migrateLegacyProxy).
+    Common::setProxyConfig(false, QString(), 1080, QString(), QString());
+    const QString note = m_config->takeProxyMigrationNote();
+    if (!note.isEmpty()) log("🌐 " + note, "info", "settings");
+}
 
-    m_config->load();
+// 설정을 화면에 — win 이 비면 모든 창(설정 불러오기)
+void HanishikiBackend::sendConfigTo(const QString &win, bool noteMissingDisk)
+{
     // ★ 프록시 프로필·비밀번호는 화면으로 보내지 않는다. 목록은 getProxyProfiles 가 hasPass 만
     //   담아 따로 보낸다. (윈도우는 여기로 프로필을 비밀번호째 통째로 보내고 있다 — 고칠 것.)
     QJsonObject cfgForUi = m_config->toJson();
     cfgForUi.remove("proxyProfiles");
     cfgForUi.remove("proxyPass");
-    QJsonDocument doc(cfgForUi);
-    QString configStr = QString::fromUtf8(doc.toJson(QJsonDocument::Compact));
     // ★ JS literal 안전 전달 — base64 인코딩으로 모든 특수문자 우회.
     //   JS 의 atob() 가 풀어줌. ASCII-only 라서 JS string literal 깨질 일 없음.
-    QString b64 = QString::fromUtf8(configStr.toUtf8().toBase64());
-    runJsAll(QString("setConfig(decodeURIComponent(escape(atob('%1'))))").arg(b64));
+    const QString b64 = QString::fromLatin1(QJsonDocument(cfgForUi).toJson(QJsonDocument::Compact).toBase64());
+    runJsFor(win, QStringLiteral("setConfig(decodeURIComponent(escape(atob('%1'))))").arg(b64));
 
     // Check temp dir: prompt if not set OR path no longer exists
     {
-        QString td = m_config->tempDir();
+        const QString td = m_config->tempDir();
         // ★ 지금 안 보인다고 설정을 지우지 않는다. 예전엔 여기서 비우고 저장했다 — 외장 디스크가
         //   로그인 직후 앱보다 늦게 붙거나 잠깐 빠졌다 붙기만 해도 설정이 영영 사라졌고, 그 뒤로는
         //   (内閣会 무인 수집까지) 모든 수집이 "디스크 설정을 먼저 해주세요!" 로 멈췄다.
         //   디스크가 다시 붙으면 그대로 쓰면 된다. 없는 동안은 수집 시작에서 까닭을 말하고 멈춘다.
-        if (!td.isEmpty() && !QDir(td).exists())
+        if (noteMissingDisk && !td.isEmpty() && (!QDir(td).exists() || !diskThere(td)))
             log(QString("⚠️ 디스크가 지금 보이지 않습니다: %1 — 연결되면 그대로 씁니다. "
                         "디스크를 바꾸셨다면 설정에서 새로 고르십시오.").arg(td), "warning", "settings");
-        runJsAll(QString("checkDiskSetup('%1')").arg(td));
-    }
-
-    // ★ r56 — 지난번에 저장 폴더로 못 옮긴 진짜 캡쳐(임시 디스크 .abiwa_cap)를 디스크 확인 뒤 한 번 옮긴다. NAS 복사가 오래
-    //   걸릴 수 있어 배경 스레드에서. 옆 기록이 없는 옛 것은 트위터 저장 경로 안에서만 바꿀 카드를 찾는다.
-    {
-        static std::atomic<bool> s_startupDelivery{false};
-        if (!s_startupDelivery.exchange(true)) {
-            QString tw = m_config->formData().value(QStringLiteral("twitter-path")).toString();
-            if (tw.startsWith(QLatin1Char('~'))) tw.replace(0, 1, QDir::homePath());
-            const QString twRoot = tw.isEmpty() ? QString() : tw + QStringLiteral("/twitter");
-            consHoldsLoad();   // ★ 검토 14회차 — 지난 실행의 합치기 보류를 배달 전에 읽는다(늦게 읽어 보류를 못 보고 옮긴 받은 곳에 놓았다)
-            QThread *t = QThread::create([this, twRoot]() { deliverStagedCaptures(twRoot); });
-            connect(t, &QThread::finished, t, &QThread::deleteLater);
-            t->start();
-        }
+        runJsFor(win, QStringLiteral("checkDiskSetup(%1)").arg(Common::jsStringLiteral(td)));
     }
 
     // ★ 프록시 프로필 목록을 폼 복원보다 먼저 보낸다. 니코동 '프록시' 칸은 목록이 와야
     //   옵션이 생긴다 — 순서가 바뀌면 저장된 이름이 잠깐 '직접 연결' 로 보인다
     //   (화면 쪽 fillProxySelect 가 dataset.want 로 한 번 더 막는다).
     //   윈도우는 시작 때 목록을 아예 안 보낸다(loadProxyProfiles 를 부르는 곳이 없다).
-    getProxyProfiles();
+    sendProxyProfilesTo(win);
 
     // Restore form inputs (대상, 경로, 유형, 옵션 등)
-    loadFormData();
+    sendFormDataTo(win);
 
-    // WebDAV 설정 복원
-    if (m_webdav) {
-        m_webdav->setSftpKeyFile(m_config->sftpKeyFile());
-        m_webdav->setConfig(m_config->webdavUrl(), m_config->webdavUser(), m_config->webdavPass(),
-                            m_config->tempDir(), m_config->webdavEnabled());
+    // ★ 저장 모드 복원 (이전에 NAS/외장 체크해뒀으면 그 표시)
+    QTimer::singleShot(500, this, [this, win]() {
+        // 옛 NAS UI 잔재 청소
+        // 저장 모드 복원 — backend 콜백 (JSON array 로 wrap 해서 안전 인코딩)
+        QJsonArray args; args.append(m_config->storageMode()); args.append(m_config->storageRoot());
+        runJsFor(win, QStringLiteral("if(window._forceAttachNasButtons) _forceAttachNasButtons(); "
+                                     "if(window.onStorageModeChanged) onStorageModeChanged.apply(null, %1);")
+                          .arg(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact))));
+    });
+
+    // Load trad cover preview
+    const QString cover = tradCoverJs();
+    if (!cover.isEmpty()) runJsFor(win, cover);
+}
+
+// 지금 도는 것을 그 창에 — 나중에 연 창 · 다시 읽은 화면의 시작 · 중지 단추가 실제와 같게
+void HanishikiBackend::sendRunStateTo(const QString &win)
+{
+    for (const QString &p : std::as_const(m_uiRunning))
+        runJsFor(win, QStringLiteral("window.setRunning && setRunning(%1, true);").arg(Common::jsStringLiteral(p)));
+    if (m_naikakukaiRunning) runJsFor(win, QStringLiteral("window.setNaikakukaiRunning && setNaikakukaiRunning(true);"));
+    for (auto it = m_checkNewTargets.constBegin(); it != m_checkNewTargets.constEnd(); ++it)
+        runJsFor(win, QStringLiteral("window.setCheckNew && setCheckNew(%1, %2);")
+                          .arg(Common::jsStringLiteral(it.key()), Common::jsStringLiteral(it.value())));
+}
+
+// 앱이 뜬 뒤 한 번 — 화면이 설정을 받은 다음의 정비
+void HanishikiBackend::startupAfterUi()
+{
+    // ★ r56 — 지난번에 저장 폴더로 못 옮긴 진짜 캡쳐(임시 디스크 .abiwa_cap)를 디스크 확인 뒤 한 번 옮긴다. NAS 복사가 오래
+    //   걸릴 수 있어 배경 스레드에서. 옆 기록이 없는 옛 것은 트위터 저장 경로 안에서만 바꿀 카드를 찾는다.
+    {
+        QString tw = m_config->formData().value(QStringLiteral("twitter-path")).toString();
+        expandTilde(tw);
+        const QString twRoot = tw.isEmpty() ? QString() : tw + QStringLiteral("/twitter");
+        consHoldsLoad();   // ★ 검토 14회차 — 지난 실행의 합치기 보류를 배달 전에 읽는다(늦게 읽어 보류를 못 보고 옮긴 받은 곳에 놓았다)
+        QThread *t = QThread::create([this, twRoot]() { deliverStagedCaptures(twRoot); });
+        connect(t, &QThread::finished, t, &QThread::deleteLater);
+        t->start();
     }
 
     // ★ yt-dlp — 사용자 폴더에 번들 복사 보장 (안전: 앱과 함께 출하된 검증 버전)
@@ -4763,43 +5596,7 @@ void HanishikiBackend::loadConfig()
         m_nasWatchdogTimer->start(30000);  // 30초
     }
 
-    // ★ 백업 워커 — 앱 시작 시 자동 시작 X.
-    //   "껐는데도 백업 됨" 버그 방지 — 사용자가 명시적으로 체크박스 ON 누를 때만 시작 (setBackupConfig).
-    //   config 에 backupEnabled=true 가 저장돼 있어도 이번 세션엔 false 로 reset.
-    if (m_config->backupEnabled()) {
-        m_config->setBackupEnabled(false);
-        m_config->save();
-        log("ℹ 백업 활성화 상태로 종료됐었음 → 이번 세션엔 비활성으로 시작 (체크박스 다시 ON 해야 작동)", "info", "settings");
-    }
-
-    // ★ 저장 모드 복원 (앱 시작 시 — 이전에 NAS/외장 체크해뒀으면 자동 적용)
-    QTimer::singleShot(500, this, [this]() {
-        // 옛 NAS UI 잔재 청소
-        runJs("if(window._forceAttachNasButtons) _forceAttachNasButtons();");
-        // 저장 모드 복원 — backend 콜백 (JSON array 로 wrap 해서 안전 인코딩)
-        QString mode = m_config->storageMode();
-        QString root = m_config->storageRoot();
-        QJsonArray args; args.append(mode); args.append(root);
-        QString js = QString("if(window.onStorageModeChanged) onStorageModeChanged.apply(null, %1);")
-            .arg(QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact)));
-        runJs(js);
-    });
-
-    // Load trad cover preview
-    getTradCoverBase64();
-
     // Startup log (background)
-    // ★ 앱 전체 출구(전역 프록시)는 두지 않는다 — 윈도우와 같다. 계정이 고른 프로필만
-    //   그 수집 스레드에 걸린다(applyAccountProxyToCurrentThread). 프로필을 고르지 않은 계정과
-    //   계정 없이 도는 요청은 이 컴퓨터의 회선으로 나간다. 예전 '전역 프록시 켬' 은 설정을
-    //   읽을 때 계정마다 '기본' 프로필로 옮겨 붙였다(Config::migrateLegacyProxy).
-    Common::setProxyConfig(false, QString(), 1080, QString(), QString());
-    {
-        const QString note = m_config->takeProxyMigrationNote();
-        if (!note.isEmpty()) log("🌐 " + note, "info", "settings");
-    }
-
-
     writeStartupLog();
 
     // 끄기 전에 돌던 감시를 이어 돌린다 — 아래 토큰 새로고침(1초 뒤)이 먼저 끝나도록 조금 늦게.
@@ -4829,12 +5626,21 @@ void HanishikiBackend::loadConfig()
     });
 }
 
+// 별도 창으로만 여는 탭(텀블러 · 스핀스핀 · Asked · 프록시)을 연다 — 메뉴의 '기능' 과 같은 길(MainWindow::openFeatureWindow)
+void HanishikiBackend::openFeatureWindow(const QString &tab, const QString &title)
+{
+    static const QRegularExpression ok(QStringLiteral("\\A[a-z]{2,20}\\z"));
+    if (!ok.match(tab).hasMatch()) return;
+    // 화면의 부름 안에서 바로 만들지 않는다 — 새 화면도 같은 채널에 붙는다
+    QTimer::singleShot(0, this, [this, tab, title]() { if (m_window) m_window->openFeatureWindow(tab, title.left(40)); });
+}
+
 // ★ 内閣会·이메일 감시 — 앱을 끌 때 돌고 있었으면 이어서 돈다.
 //   1년을 켜 두는 물건인데, 전원이 한 번 나갔다 들어오면 그 뒤로 영영 안 돌았다
 //   (설정은 남아도 '시작' 을 다시 눌러야 했다). 윈도우가 먼저 넣었다(cba34f5).
 //   윈도우는 '설정이 차 있으면' 켠다. 여기서는 '끌 때 돌고 있었으면' 켠다 —
 //   사용자가 일부러 중지해 둔 것까지 되살리면 그건 사용자의 뜻을 거스르는 것이다.
-//   화면이 설정을 받은 뒤(loadConfig) 한 번만 — 그래야 화면의 '실행 중' 표시도 맞는다.
+//   화면이 설정을 받은 뒤(startupAfterUi) 한 번만 — 그래야 화면의 '실행 중' 표시도 맞는다.
 // ═════════════════════════════════════════════════════════════════════════
 // 고침 꾸러미(1단계 — 데이터만)
 //   사용자(2026-09-25): "깃헙 저장소 브랜치에다 올려 두고, 개인정보 빼고, 업데이트로 받아서
@@ -5092,6 +5898,9 @@ void HanishikiBackend::checkHotfix(bool manual)
         QDir(td).removeRecursively();
         if (!newTools.isEmpty()) QDir().rename(stage, td); else QDir(stage).removeRecursively();
         Common::setHotfixTools(newTools);
+#ifdef Q_OS_LINUX
+        newTools = Common::hotfixTools();      // 우분투 갈래가 없는 도우미는 거기서 빠진다 — 아래의 수와 이름을 실제로 쓰는 것에 맞춘다
+#endif
         QJsonObject toolsState;
         for (auto it = newTools.constBegin(); it != newTools.constEnd(); ++it) toolsState.insert(it.key(), it.value());
         QString notes = man.value("notes").toString().left(200);
@@ -5163,11 +5972,55 @@ void HanishikiBackend::autoResumeWatchers()
 
 void HanishikiBackend::saveConfig(const QString &configJson)
 {
-    QJsonDocument doc = QJsonDocument::fromJson(configJson.toUtf8());
-    if (doc.isNull()) return;
-
-    m_config->fromJson(doc.object());
+    // ★ 바뀐 것만 받아 합치고, 바뀐 것을 모든 창에 알린다(saveFormData 와 같은 방식 · 검토 15회차). 창(본 창 · 별도 창)마다 계정 · 대상 · 감시
+    //   목록을 따로 든다. 예전엔 저장하는 창이 '자기 것 모두' 를 보냈고 여기서 통째로 바꿨다 — 텀블러 창에서 넣은 계정과 대상을, 그것을 모르는
+    //   본 창이 다음 저장(트위터 대상을 넣거나 여럿 받기의 결과를 적을 때)에서 지웠다. 이제 화면은 달라진 것만(계정 · 대상 · 묶음은 플랫폼마다) 보낸다.
+    const QJsonDocument doc = QJsonDocument::fromJson(configJson.toUtf8());
+    if (!doc.isObject()) return;
+    QJsonObject in = doc.object();
+    const QString from = in.take(QStringLiteral("_from")).toString();   // 보낸 화면의 이름표 — 그 화면은 제 것이 저장됐다는 표시로만 쓴다
+    // 플랫폼마다 따로인 것 — 온 플랫폼만 바꾼다(계정은 Config::fromJson 이 그렇게 한다)
+    auto mergePlatforms = [&in](const QString &key, const QJsonObject &cur) {
+        const QJsonObject part = in.value(key).toObject();
+        QJsonObject all = cur;
+        for (auto it = part.constBegin(); it != part.constEnd(); ++it) all.insert(it.key(), it.value());
+        in.insert(key, all);
+        return part.keys();
+    };
+    QMap<QString, QStringList> plats;
+    if (in.contains(QStringLiteral("accounts"))) plats[QStringLiteral("accounts")] = in.value(QStringLiteral("accounts")).toObject().keys();
+    if (in.contains(QStringLiteral("platformTargets")))
+        plats[QStringLiteral("platformTargets")] = mergePlatforms(QStringLiteral("platformTargets"), m_config->platformTargets());
+    if (in.contains(QStringLiteral("targetGroups")))
+        plats[QStringLiteral("targetGroups")] = mergePlatforms(QStringLiteral("targetGroups"), m_config->targetGroups());
+    m_config->fromJson(in);
     m_config->save();
+
+    // 저장된 값(합친 뒤의 것)을 알린다 — 여러 창이 함께 쓰는 것만. 화면이 비교하는 열쇠는 '플랫폼마다인 것/플랫폼' 이다
+    const QJsonObject now = m_config->toJson();
+    QJsonArray keys;
+    QJsonObject out;
+    for (auto it = plats.constBegin(); it != plats.constEnd(); ++it) {
+        const QJsonObject src = now.value(it.key()).toObject();
+        QJsonObject part;
+        for (const QString &p : it.value()) {
+            part.insert(p, src.value(p));
+            keys.append(it.key() + QLatin1Char('/') + p);
+        }
+        if (!part.isEmpty()) out.insert(it.key(), part);
+    }
+    static const QStringList kShared = {QStringLiteral("debugLogs"), QStringLiteral("secondaryPath"), QStringLiteral("naikakukaiWatches"),
+                                        QStringLiteral("naikakukaiOptions"), QStringLiteral("naikakukaiInterval"), QStringLiteral("knownStop"),
+                                        QStringLiteral("quietSkip")};
+    for (const QString &k : kShared) {
+        if (!in.contains(k)) continue;
+        out.insert(k, now.contains(k) ? now.value(k) : in.value(k));   // 빈 것은 toJson 이 적지 않는다 — 온 빈 값 그대로
+        keys.append(k);
+    }
+    if (keys.isEmpty()) return;
+    runJsAll(QStringLiteral("window.applyConfigPatch && applyConfigPatch(%1, %2, '%3')")
+                 .arg(Common::jsStringLiteral(from), QString::fromUtf8(QJsonDocument(keys).toJson(QJsonDocument::Compact)),
+                      QString::fromLatin1(QJsonDocument(out).toJson(QJsonDocument::Compact).toBase64())));
 }
 
 void HanishikiBackend::saveFormData(const QString &formJson)
@@ -5185,15 +6038,20 @@ void HanishikiBackend::saveFormData(const QString &formJson)
     // ★ 트위터 저장 경로가 바뀌었다 — '새 트윗 확인' 이 옛 계정 폴더에 받지 않게 그 기억을 버린다(검토 10회차)
     const bool twMoved = patch.contains(QStringLiteral("twitter-path"))
                          && patch.value(QStringLiteral("twitter-path")).toString().trimmed() != cur.value(QStringLiteral("twitter-path")).toString().trimmed();
+    const bool bsMoved = patch.contains(QStringLiteral("bsky-path"))   // 블루스카이 [새글확인] 도 같다(검토 15회차 — 옛 폴더에 처음부터 다시 받았다)
+                         && patch.value(QStringLiteral("bsky-path")).toString().trimmed() != cur.value(QStringLiteral("bsky-path")).toString().trimmed();
     for (auto it = patch.constBegin(); it != patch.constEnd(); ++it) cur.insert(it.key(), it.value());
     m_config->setFormData(cur);
     if (twMoved) forgetTwitterSequential(QStringLiteral("트위터 저장 경로가 바뀜"));
+    if (bsMoved) forgetBlueskyCheck(QStringLiteral("블루스카이 저장 경로가 바뀜"));
     m_config->save();
     const QString b64 = QString::fromUtf8(QJsonDocument(patch).toJson(QJsonDocument::Compact).toBase64());
     runJsAll(QString("window.applyFormPatch && applyFormPatch(decodeURIComponent(escape(atob('%1'))))").arg(b64));
 }
 
-void HanishikiBackend::loadFormData()
+void HanishikiBackend::loadFormData() { sendFormDataTo(QString()); }
+
+void HanishikiBackend::sendFormDataTo(const QString &win)
 {
     QJsonObject data = m_config->formData();
     // ★ 비어 있어도 보낸다. 화면 쪽 가드(_formRestored)는 '복원을 한 번 받았는가' 로
@@ -5204,17 +6062,20 @@ void HanishikiBackend::loadFormData()
     QString json = QString::fromUtf8(QJsonDocument(data).toJson(QJsonDocument::Compact));
     // ★ base64 우회 — 모든 특수문자 안전
     QString b64 = QString::fromUtf8(json.toUtf8().toBase64());
-    runJsAll(QString("restoreFormData(decodeURIComponent(escape(atob('%1'))))").arg(b64));
+    runJsFor(win, QString("restoreFormData(decodeURIComponent(escape(atob('%1'))))").arg(b64));
 }
 
-void HanishikiBackend::browsePath(const QString &platform)
+void HanishikiBackend::browsePath(const QString &platform, const QString &win)
 {
     // ★ 시작 디렉토리 /Volumes — Finder 처럼 NAS/외장 목록부터 보임
+#ifdef Q_OS_LINUX
+    QString startDir = pickStartDir();
+#else
     QString startDir = QDir("/Volumes").exists() ? "/Volumes" : QDir::homePath();
+#endif
     QString folder = QFileDialog::getExistingDirectory(m_window, "저장 경로 선택", startDir);
-    if (!folder.isEmpty()) {
-        runJs(QString("setPath('%1', '%2')").arg(platform, folder));
-    }
+    if (!folder.isEmpty())
+        runJsFor(win, QStringLiteral("setPath(%1, %2)").arg(Common::jsStringLiteral(platform), Common::jsStringLiteral(folder)));
 }
 
 // ★ 모든 플랫폼 저장 경로를 NAS 로 일괄 변경
@@ -5237,10 +6098,12 @@ void HanishikiBackend::setAllPathsToNas()
         paths << path;
         items << QString("%1 %2  (%3)").arg(networkMounts.contains(name) ? "🌐" : "💾", name, path);
     }
+#elif defined(Q_OS_LINUX)
+    linuxDisks(&paths, &items);
 #endif
     if (items.isEmpty()) {
-        log("마운트된 NAS/외장 없음 — 설정 → WebDAV → Finder 마운트 먼저", "warning", "settings");
-        runJs("alert('마운트된 NAS/외장 디스크가 없습니다.\\n\\nWebDAV → \"📂 Finder에 마운트\" 먼저.');");
+        log("마운트된 NAS/외장 없음 — 설정 → WebDAV → " FILE_MANAGER " 마운트 먼저", "warning", "settings");
+        runJs("alert('마운트된 NAS/외장 디스크가 없습니다.\\n\\nWebDAV → \"📂 " FILE_MANAGER "에 마운트\" 먼저.');");
         return;
     }
 
@@ -5340,10 +6203,16 @@ void HanishikiBackend::setStorageMode(const QString &mode)
         paths << path;
         items << QString("%1 %2  (%3)").arg(isNet ? "🌐" : "💾", name, path);
     }
+#elif defined(Q_OS_LINUX)
+    linuxDisks(&paths, &items, wantNetwork ? 1 : 0);
 #endif
     if (items.isEmpty()) {
         QString hint = wantNetwork
-            ? "WebDAV → 'Finder에 마운트' 먼저 누르세요"
+#ifdef Q_OS_LINUX
+            ? "WebDAV → ‘파일 앱에 마운트’ 먼저 누르세요"      // 아래에서 JS 의 작은따옴표 글 안에 들어간다 — 곧은 따옴표를 쓰지 않는다
+#else
+            ? "WebDAV → ‘Finder에 마운트’ 먼저 누르세요"
+#endif
             : "외장 디스크 (USB/SSD) 연결 후 다시 시도";
         log(QString("마운트된 %1 없음 — %2").arg(wantNetwork ? "NAS" : "외장", hint), "warning", "settings");
         runJs(QString("alert('마운트된 %1 없음.\\n\\n%2');"
@@ -5436,35 +6305,44 @@ void HanishikiBackend::setStorageMode(const QString &mode)
 void HanishikiBackend::openFolder(const QString &path)
 {
     QString folderPath = path;
-    if (folderPath.startsWith(QLatin1Char('~'))) folderPath.replace(0, 1, QDir::homePath());
+    expandTilde(folderPath);
+    if (!diskThere(folderPath)) {
+        log(QString("디스크가 연결되어 있지 않아 폴더를 열 수 없습니다: %1").arg(folderPath), "warning", "settings");
+        return;
+    }
     QDir().mkpath(folderPath);
 
 #ifdef Q_OS_MACOS
     QProcess::startDetached("open", {folderPath});
 #elif defined(Q_OS_WIN)
     QProcess::startDetached("explorer", {folderPath});
-#else
-    QProcess::startDetached("xdg-open", {folderPath});
+#elif defined(Q_OS_LINUX)
+    if (!LinuxDesktop::openPath(folderPath))
+        log(QString("폴더를 열지 못했습니다: %1").arg(folderPath), "warning", "settings");
 #endif
 }
 
-void HanishikiBackend::pasteToField(const QString &fieldId)
+// 화면의 칸 하나에 값을 넣고, 손으로 적은 것처럼 알린다(input · change) — 화면은 이 알림을 듣고 저장한다
+static QString setFieldJs(const QString &fieldId, const QString &value, bool flash)
 {
-    QString text = QApplication::clipboard()->text().trimmed();
-    if (!text.isEmpty()) {
-        QString escaped = text;
-        escaped.replace("`", "\\`");
-        escaped.replace("$", "\\$");
-        runJs(QString("document.getElementById('%1').value = `%2`").arg(fieldId, escaped));
-    }
+    return QStringLiteral("(function(){ var el = document.getElementById(%1); if (!el) return; el.value = %2;"
+                          " el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true}));%3 })();")
+        .arg(Common::jsStringLiteral(fieldId), Common::jsStringLiteral(value),
+             flash ? QStringLiteral(" el.style.transition = 'background 0.3s'; el.style.background = '#1f3a1f';"
+                                    " setTimeout(function(){ el.style.background = ''; }, 600);")
+                   : QString());
+}
+
+void HanishikiBackend::pasteToField(const QString &fieldId, const QString &win)
+{
+    const QString text = QApplication::clipboard()->text().trimmed();
+    if (!text.isEmpty()) runJsFor(win, setFieldJs(fieldId, text, false));
 }
 
 void HanishikiBackend::pasteClipboard()
 {
-    QString text = QApplication::clipboard()->text().trimmed();
-    if (!text.isEmpty()) {
-        runJs(QString("appendYoutubeUrl(`%1`)").arg(text));
-    }
+    const QString text = QApplication::clipboard()->text().trimmed();
+    if (!text.isEmpty()) runJs(QStringLiteral("appendYoutubeUrl(") + Common::jsStringLiteral(text) + QStringLiteral(")"));
 }
 
 // ★ openExternalApp 제거됨 — anipo/AINU companion apps 더 이상 번들/사용 안 함.
@@ -5572,6 +6450,12 @@ static bool ytFileIsFromUrl(const QString &path, const QString &url)
     QByteArray buf(int(n), '\0');
     if (getxattr(p.constData(), key, buf.data(), size_t(n), 0, 0) != n) return false;
     return buf.contains(("<string>" + url.toHtmlEscaped() + "</string>").toUtf8());
+#elif defined(__linux__)
+    // 우분투 — LinuxDesktop::setFileOrigin 이 적은 주소. 속성을 못 받는 디스크(exFAT 등)의 파일은 늘 '모름' 이다(지우지 않는 쪽)
+    if (url.isEmpty()) return false;
+    char buf[4096];
+    const ssize_t n = getxattr(QFile::encodeName(path).constData(), "user.xdg.origin.url", buf, sizeof(buf));
+    return n > 0 && QByteArray(buf, int(n)) == url.toUtf8();
 #else
     Q_UNUSED(path); Q_UNUSED(url);
     return false;
@@ -5858,8 +6742,10 @@ static YtCleanResult ytLeaveOnlyComplete(const QList<YtCleanTask> &tasks, const 
             if (QFile::remove(p)) { res.freed += sz; ++res.removed; }
         }
         if (QFile::remove(t.base + QStringLiteral(".info.json"))) ++res.removed;
-        else if (QFileInfo::exists(t.base + QStringLiteral(".info.json")))
+        else if (QFileInfo::exists(t.base + QStringLiteral(".info.json"))) {
             res.problems << QStringLiteral("info.json 을 지우지 못함(다음 판이 마저 치운다): %1").arg(baseName);
+            t.doneKey.clear();   // 원본의 크기 기록은 남긴다 — 확장 속성이 없는 디스크에서는 다음 판이 그것으로 사본을 알아본다
+        }
         if (!t.doneKey.isEmpty()) res.doneKeys.insert(t.doneKey);
         ++res.cleaned;
         if (QDir::cleanPath(dir) != QDir::cleanPath(typeDir)) touchedDirs.insert(dir);
@@ -5955,6 +6841,8 @@ static QString proxyProbeUrlFor(const QString &platform)
     if (platform == QLatin1String("tumblr"))    return QStringLiteral("https://www.tumblr.com/");
     if (platform == QLatin1String("discord"))   return QStringLiteral("https://discord.com/");
     if (platform == QLatin1String("niconico"))  return QStringLiteral("https://www.nicovideo.jp/");
+    if (platform == QLatin1String("spinspin"))  return QStringLiteral("https://spin-spin.com/");
+    if (platform == QLatin1String("asked"))     return QStringLiteral("https://asked.kr/");
     return QStringLiteral("https://www.google.com/");
 }
 
@@ -5996,32 +6884,69 @@ void HanishikiBackend::startCollection(const QString &configJson)
 {
     // [DEBUG] window._debugLogsEnabled가 true일 때만 [CPP] 라인 출력 — 직접 runJs로 호출
     auto dbg = [this](const QString &msg, const QString &platform = "twitter") {
-        QString safe = QString(msg).replace("'", "\\'").replace("\n", " ");
-        runJs(QString("window.cppDbgLog && cppDbgLog('%1','%2')").arg(safe, platform));
+        runJs(QStringLiteral("window.cppDbgLog && cppDbgLog(%1,%2)").arg(Common::jsStringLiteral(msg), Common::jsStringLiteral(platform)));
     };
     dbg("startCollection ENTERED");
+    if (Common::appQuitting()) return;   // 받던 판이 끝나기를 기다리는 동안 일괄 창이 다음 대상을 보낼 수 있다
 
     QJsonDocument doc = QJsonDocument::fromJson(configJson.toUtf8());
     if (doc.isNull()) { dbg("config JSON parse fail — early return"); return; }
 
     QJsonObject config = doc.object();
-    QString platformName = config["platform"].toString();
+    const QJsonObject asked = config;   // 화면이 보낸 그대로(보조 경로로 바꾸기 전) — 블루스카이 [새글확인] 이 다시 쓴다
+    const QString platformName = config["platform"].toString();
     // ★ 병렬 모드: JS가 _parallelKey ("plat#idx")를 보냈으면 그 키로 unique tracking
-    //   - 같은 platform에 여러 worker thread 허용 (각각 독립 isRunning, terminal log)
-    //   - updateStats / setRunning / log는 _parallelKey를 platform 자리에 넣어 호출
+    //   - 같은 platform에 여러 worker thread 허용 (각각 독립 깃발 · 상태 · terminal log)
     //   - JS는 platform 문자열에 '#'이 있으면 병렬 키로 인식해서 statsByKey에 라우팅
     const QString parallelKey = config["_parallelKey"].toString();
     const bool isParallel = !parallelKey.isEmpty();
     const QString trackKey = isParallel ? parallelKey : platformName;
     dbg(QString("platform=%1, trackKey=%2").arg(platformName, trackKey), platformName);
 
-    // 시작 전에 멈춘 판의 뒷정리 — 시작 버튼을 돌려주고, '수집 중' 으로 바꿔 둔 상태를 되돌린다.
-    //   ★ '오류' 로 끝낸다. '대기' 는 끝이 아니어서 다중 수집이 그 줄을 영영 기다렸다(검토). 병렬이면 다른 줄이 돌고 있을 수 있어
-    //     버튼은 끝 판정(checkMultiAllDone)에 맡긴다. 스레드가 없어 판 끝 정리('Done')가 오지 않으므로 일괄 창에는 따로 알린다.
+    m_restartWaits.remove(trackKey);   // 기다리던 시작이 있었으면 이 시작이 그것을 대신한다
+
+    // ── 같은 열쇠의 앞 판이 아직 있나 ── 맵에 있으면 그 판의 끝 처리(collectionDone)가 아직 돌지 않았다.
+    //   ★ 스레드가 끝났는지(isFinished)로 보지 않는다 — 끝 처리가 자리를 치우기 전에 새 판을 넣으면 앞 판의 끝 처리가 통째로 건너뛰어진다
+    if (m_collectionThreads.contains(trackKey)) {
+        bool poll;   // 内閣会가 띄운 것인가 — 사용자의 시작은 그것이 끝난 뒤에 이어서 돈다
+        {
+            QMutexLocker lock(&m_runningMutex);
+            poll = m_naikakukaiActivePlatforms.contains(trackKey);
+        }
+        if (flagUp(trackKey) && !poll) {
+            dbg("EARLY RETURN: 이미 수집 중", platformName);
+            log(QString("이미 수집 중입니다! (%1)").arg(trackKey), "warning", platformName);
+            // 화면은 시작을 누르며 수를 0 으로, 상태를 '수집 중' 으로 바꿔 두었을 수 있다 — 돌고 있는 판의 것을 다시 보낸다
+            StatsSent now;
+            {
+                QMutexLocker lk(&m_statsMutex);
+                now = m_statsSent.value(trackKey);
+            }
+            sendStats(now.posts, now.media, QStringLiteral("수집 중"), trackKey, true);
+            pushRunning(platformName, userRunActive(platformName));
+            // 일괄 창에 알린다 — 그 대상은 받지 못했다. 안 알리면 돌고 있던 다른 판의 끝을 그 대상의 끝으로 적거나 영영 기다렸다(검토)
+            if (!isParallel) runJs(QStringLiteral("window.onCollectionRefused && onCollectionRefused(%1)").arg(Common::jsStringLiteral(platformName)));
+            return;
+        }
+        // 멈춘 판이 마무리 중이다(엑셀 저장 · 파일 이름 맞추기 · 목록). 겹치면 새 판이 앞 판이 쓰는 수집기를 지워 앱이 죽는다 — 끝나면 이어서
+        //   시작한다. 하나만 둔다: 다시 누르면 새 것이 앞의 것을 대신하고, 중지가 거둔다(stopRun)
+        m_restartWaits.insert(trackKey, {configJson, m_pressedForgets.value_or(m_blueskyForgets)});
+        showRunningInDock();
+        log(poll ? QString("内閣会가 지금 이 플랫폼을 받는 중입니다 — 그 판이 끝나면 바로 시작합니다. 자동 재시작 (%1)").arg(trackKey)
+                 : QString("이전 수집 마무리 대기 후 자동 재시작 (%1)").arg(trackKey), "info", platformName);
+        beginStats(trackKey);
+        pushRunning(platformName, true);
+        sendStats(0, 0, QStringLiteral("차례 기다리는 중"), trackKey, true);
+        return;
+    }
+
+    // 시작 전에 멈춘 판의 뒷정리 — 단추를 지금 상태로 되돌리고, '수집 중' 으로 바꿔 둔 상태를 되돌린다.
+    //   ★ '오류' 로 끝낸다. '대기' 는 끝이 아니어서 다중 수집이 그 줄을 영영 기다렸다(검토).
+    //     스레드가 없어 판 끝 정리('Done')가 오지 않으므로 일괄 창에는 따로 알린다.
     auto refuseRun = [&]() {
-        if (!isParallel) runJsAll(QString("setRunning('%1', false)").arg(platformName));
-        updateStats(0, 0, "오류", trackKey);
-        if (!isParallel) runJs(QString("window.onCollectionRefused && onCollectionRefused('%1')").arg(platformName));
+        pushRunning(platformName, userRunActive(platformName));
+        sendStats(0, 0, QStringLiteral("오류"), trackKey, true);
+        if (!isParallel) runJs(QStringLiteral("window.onCollectionRefused && onCollectionRefused(%1)").arg(Common::jsStringLiteral(platformName)));
     };
 
     // ★ 합치기가 이 플랫폼의 폴더를 옮기는 중이면 받지 않는다 — 같은 장부(엑셀)를 두 쪽이 고쳐 쓰고, 옮기는 자리에 새 파일이 생긴다
@@ -6035,8 +6960,8 @@ void HanishikiBackend::startCollection(const QString &configJson)
     // 디스크 설정 필수 체크 + 경로 존재 여부
     {
         QString td = m_config->tempDir();
-        // ★ 안 보인다고 설정을 지우지 않는다(loadConfig 의 같은 자리 참고) — 이번 판만 멈춘다.
-        if (!td.isEmpty() && !QDir(td).exists()) {
+        // ★ 안 보인다고 설정을 지우지 않는다(sendConfigTo 의 같은 자리 참고) — 이번 판만 멈춘다.
+        if (!td.isEmpty() && (!QDir(td).exists() || !diskThere(td))) {
             dbg("EARLY RETURN: 디스크가 안 보임", platformName);
             log(QString("⚠️ 디스크가 연결되어 있지 않습니다: %1 — 연결한 뒤 다시 시작하십시오. "
                         "디스크를 바꾸셨다면 설정에서 새로 고르십시오.").arg(td), "error", platformName);
@@ -6053,12 +6978,17 @@ void HanishikiBackend::startCollection(const QString &configJson)
     }
     dbg(QString("disk OK: %1").arg(m_config->tempDir()), platformName);
 
-    m_currentPlatform = platformName;
+    setCurrentPlatform(platformName);
 
     // ★ 보조 저장 경로 자동 분산 — 1번 디스크 free < 10GB이면 2번으로 전환.
     //    config의 모든 부분에 path를 picked path로 교체해서 collector들이 자동 사용.
     {
         QString primary = config["path"].toString();
+        // pickSavePath 는 편 경로를 돌려준다 — 펴지 않고 견주면 늘 '자동 전환' 으로 적는다. 우분투의 '~/Downloads' 는 이 시스템의 받은 파일 폴더다
+        expandTilde(primary);
+#ifdef Q_OS_LINUX
+        config["path"] = primary;
+#endif
         QString secondary = m_config->secondaryPath();
         QString picked = Common::pickSavePath(primary, secondary, 10.0);
         if (picked != primary) {
@@ -6072,11 +7002,18 @@ void HanishikiBackend::startCollection(const QString &configJson)
     //   비어 있거나 만들 수 없는 경로(빠진 외장 디스크 등)면 수집은 끝까지 돌지만 파일이 하나도
     //   안 남는다. 내려받기가 조용히 실패할 뿐이라 원인을 알 수 없었다. 여기서 미리 잡고 말해 준다.
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     if (savePath.trimmed().isEmpty()) {
         dbg("EARLY RETURN: 저장 경로 없음", platformName);
         log("저장 경로가 비어 있습니다 — 이 플랫폼 탭에서 저장 경로를 먼저 정해 주세요.",
             "error", platformName);
+        refuseRun();
+        return;
+    }
+    if (QString top; !diskThere(savePath, &top)) {
+        dbg("EARLY RETURN: 저장 디스크가 빠짐", platformName);
+        log(QString("⚠️ 저장할 디스크가 연결되어 있지 않습니다: %1 — 연결한 뒤 다시 시작하십시오. "
+                    "디스크를 바꾸셨다면 저장 경로를 새로 고르십시오.").arg(top), "error", platformName);
         refuseRun();
         return;
     }
@@ -6089,6 +7026,7 @@ void HanishikiBackend::startCollection(const QString &configJson)
         return;
     }
     config["path"] = savePath;   // ~ 를 펼친 결과를 아래로 넘긴다
+    namesForDisk(savePath, platformName);
 
     // Open terminal log window — 병렬이면 각 trackKey마다 별도 창
     openTerminalLog(trackKey, savePath);
@@ -6096,57 +7034,48 @@ void HanishikiBackend::startCollection(const QString &configJson)
     // Prevent system sleep during collection
     if (m_window) m_window->holdAwake();
 
-    // 중복 방지 — '진짜 실행 중'일 때만 막는다.
-    //   끝났거나(완료 정리 레이스) 중지된(stale) 스레드 엔트리는 정리하고 새로 시작
-    //   → "이미 수집 중" 거짓양성 방지. (실행 플래그가 꺼졌으면 더 이상 수집 중이 아님)
-    if (m_collectionThreads.contains(trackKey)) {
-        QThread *existing = m_collectionThreads[trackKey];
-        const bool reallyRunning = existing && !existing->isFinished()
-                                   && (platformRunning(trackKey) || platformRunning(platformName));
-        if (reallyRunning) {
-            dbg("EARLY RETURN: 이미 수집 중", platformName);
-            log(QString("이미 수집 중입니다! (%1)").arg(trackKey), "warning", platformName);
-            // 일괄 창에 알린다 — 그 대상은 받지 못했다. 안 알리면 돌고 있던 다른 판의 끝을 그 대상의 끝으로 적거나 영영 기다렸다(검토).
-            //   돌고 있는 판의 상태는 건드리지 않는다(refuseRun 을 쓰지 않는 까닭)
-            if (!isParallel) runJs(QString("window.onCollectionRefused && onCollectionRefused('%1')").arg(platformName));
-            if (m_window) m_window->releaseAwake();   // 위에서 붙든 화면 몫을 돌려놓는다(돌고 있는 일이 있으면 그대로 둔다)
-            return;
-        }
-        // ★ 이전 워커가 아직 살아있으면(중지 직후 마무리: Excel 저장/HTTP 대기 등) 끝날 때까지
-        //   기다렸다가 자동 재시작. 살아있는 이전 워커와 새 워커가 겹치면 sequential collector 의
-        //   delete/new 가 동시 use-after-free 를 일으키고, 이전 완료 콜백이 새 수집을 중단시킨다.
-        if (existing && !existing->isFinished()) {
-            log(QString("이전 수집 마무리 대기 후 자동 재시작 (%1)").arg(trackKey), "info", platformName);
-            const QString cfgCopy = configJson;
-            connect(existing, &QThread::finished, this, [this, cfgCopy]() {
-                startCollection(cfgCopy);
-            }, static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::SingleShotConnection));
-            return;
-        }
-        // stale 정리: 끝난 스레드 deleteLater 후 재시작 허용
-        if (existing) existing->deleteLater();
-        m_collectionThreads.remove(trackKey);
-        dbg("stale collection thread cleared — 재시작 허용", platformName);
-    }
-    dbg("collection thread check OK", platformName);
-
     // Crawl은 QWebEnginePage 사용 → 메인 스레드에서 실행
     if (platformName == "crawl") {
+        {
+            QMutexLocker lk(&m_statsMutex);
+            m_statsSent[platformName] = StatsSent();   // 멈출 때 앞 판의 수가 다시 뜨지 않게
+        }
+        m_stopRequested.remove(platformName);
         setPlatformRunning(platformName, true);
+        pushRunning(platformName, true);
         runCrawlCollection(config);
         log("크롤링 시작", "info", platformName);
         return;
     }
 
     // 플랫폼별 독립 스레드 생성 — 병렬: 같은 platform에 여러 thread 가능
-    // ★ 여기서 뮤텍스를 직접 잡으면 안 된다 — 접근자가 안에서 다시 잡는다(비재귀 뮤텍스).
-    setPlatformRunning(trackKey, true);       // 병렬 키별 실행 표시
-    setPlatformRunning(platformName, true);   // platform 단위도 true (collector 코드 호환)
-    runJsAll(QString("setRunning('%1', true)").arg(platformName));
-    m_stopRequested[trackKey] = false;
-    m_stopRequested[platformName] = false;
+    //   ★ 이 판의 깃발만 올린다. 줄이 플랫폼의 깃발까지 올리면 멈춘 뒤 마무리하던 단일 수집이 되살아났다(검토 16회차)
+    m_stopRequested.remove(trackKey);
+    setPlatformRunning(trackKey, true);
+    beginStats(trackKey);
+    pushRunning(platformName, true);
+
+    RunEnd start;   // 끝날 때 쓸 것 — 스레드가 결말을 채워 collectionDone 에 넘긴다
+    start.platform = platformName;
+    start.key = trackKey;
+    start.target = config["_parallelTargetLabel"].toString();
+    start.asked = asked;
+    start.startedMs = QDateTime::currentMSecsSinceEpoch() - 5 * 60 * 1000;   // 서버와 이 컴퓨터의 시계가 조금 달라도 놓치지 않게 넉넉히
+    start.blueskyForgets = m_pressedForgets.value_or(m_blueskyForgets);   // 기다렸다 도는 판은 누른 때의 값 — 설정도 그때의 것이다(옛 폴더)
+    // 하나씩 받는 트위터 판은 '새 트윗 확인' 이 쓰는 수집기를 새로 만든다 — 끝나면 이어 볼 수 있는 판일 때만 그 대상을 다시 알린다.
+    //   (진짜 Chrome · 웹 방식 · 스페이스는 수집기를 건드리지 않는다 — runTwitterCollection)
+    const bool browser = viaRealChrome(config);
+    start.newTwitterCollector = platformName == QLatin1String("twitter") && !isParallel && !browser && config["type"].toString() != QLatin1String("space");
+    if (start.newTwitterCollector) setCheckNewTarget(platformName, QString());
+    // 블루스카이 [새글확인] — 하나씩 받은 판이 제대로 끝나면 그 대상 · 설정 · 시작한 때를 적어 둔다. 끝나지 못한 판(거절 · 중지 · 오류)은 앞의 것을 그대로
+    //   둔다. 진짜 Chrome · 웹 방식은 받아 둔 글을 가리지 않아 '새 글만' 이 없다
+    start.blueskyCheckable = platformName == QLatin1String("bluesky") && !isParallel && !browser;
+    if (start.blueskyCheckable && m_blueskyCollector) m_blueskyCollector->forgetCheck();   // 수집기에 닿기 전에 끝난 판이 앞 판의 것을 다시 알리지 않게
     dbg(QString("about to create QThread (%1)").arg(trackKey), platformName);
-    QThread *thread = QThread::create([this, config, platformName, trackKey, isParallel]() {
+    QThread *thread = QThread::create([this, config, start, flag = runFlag(trackKey)]() {
+        const QString platformName = start.platform, trackKey = start.key;
+        const bool isParallel = trackKey != platformName;
+        RunTally tally(platformName, trackKey, flag);   // 이 스레드가 도는 판 — 수 · 상태 · 오류 · 깃발이 이것으로 모인다
         // ★ 병렬 모드: 워커 스레드가 자기 trackKey 등록 → 모든 log() 호출이
         //   thread-local lookup을 통해 trackKey의 터미널 파일에만 라우팅된다.
         //   이게 없으면 모든 터미널이 platform="twitter"로 수렴된 같은 로그를 보게 됨.
@@ -6182,8 +7111,6 @@ void HanishikiBackend::startCollection(const QString &configJson)
                     .arg(missingProxy), "error", platformName);
             showSystemNotification(QString(APP_NAME_DISPLAY) + " — " + platformName,
                                    QString("계정이 고른 프록시 '%1' 이 없어 수집을 멈췄습니다").arg(missingProxy));
-            updateStats(0, 0, "오류", platformName);
-            ++m_collectionErrorCount;
             proxyDead = true;   // ★ 여기서 return 하면 아래 뒷정리(버튼 복귀)를 건너뛴다
         } else if (Common::proxyEnabled()) {
             const QString pUrl = Common::proxyUrl();
@@ -6199,20 +7126,22 @@ void HanishikiBackend::startCollection(const QString &configJson)
                         .arg(why, pHost).arg(QUrl(pUrl).port()), "error", platformName);
                 showSystemNotification(QString(APP_NAME_DISPLAY) + " — " + platformName,
                                        QStringLiteral("프록시에 닿지 않아 수집을 멈췄습니다 — ") + why);
-                updateStats(0, 0, "오류", platformName);
-                ++m_collectionErrorCount;
                 proxyDead = true;   // ★ 여기서 return 하면 아래 뒷정리(버튼 복귀)를 건너뛴다
             }
         }
 
-        QString safe = trackKey;
-        QMetaObject::invokeMethod(this, [this, safe]() {
-            runJs(QString("window.cppDbgLog && cppDbgLog('WORKER THREAD ENTERED','%1')").arg(safe));
-        }, Qt::QueuedConnection);
+        runJs(QStringLiteral("window.cppDbgLog && cppDbgLog('WORKER THREAD ENTERED',%1)").arg(Common::jsStringLiteral(trackKey)));
+#ifdef Q_OS_LINUX
+        const FileHelper::ThreadNameRule nameRule(m_config->unixFilenames() && !FileHelper::diskNeedsWindowsNames(config["path"].toString()));
+        if (!proxyDead) namesReady(config, platformName);
+#endif
         // ★ 사용자가 선택한 옵션 (체크박스/입력값) 모두 로그에 기록 — 디버깅/재현용
         logCollectionOptions(config, platformName);
         if (proxyDead) {
             // 프록시가 죽었다 — 위에서 까닭을 적었다. 수집기는 부르지 않는다.
+            updateStats(0, 0, "오류", platformName);
+        } else if (!tally.wanted()) {
+            tally.noteNeverStarted();   // 프록시를 보는 사이 멈췄다
         } else if (platformName == "twitter") {
             runTwitterCollection(config);
         } else if (platformName == "bluesky") {
@@ -6241,26 +7170,19 @@ void HanishikiBackend::startCollection(const QString &configJson)
             log(QString("내부 오류: '%1' 을 처리할 수집기가 없습니다. "
                         "이 플랫폼은 아직 연결되지 않았습니다.").arg(platformName),
                 "error", platformName);
-            ++m_collectionErrorCount;   // 완료로 위장하지 않도록(공용 실패 표시)
+            updateStats(0, 0, "오류", platformName);
         }
         // ★ 수집 끝 — manifest 생성 (무결성 검증 + 통계 파일)
         //   ★ 저장 루트 전체(모든 플랫폼·유저, 수십 GB)를 매번 walk 하면 느리고,
         //     작은 증분 수집 후에도 "80GB/17만 파일" 같은 혼란스러운 숫자가 나온다.
         //     → 이번 수집의 대상 폴더(플랫폼/유저)로 한정. 못 찾으면 플랫폼 폴더, 그것도
         //       없으면 루트로 폴백.
+        //   아무것도 하지 않은 판(차례를 기다리다 멈춤 · 프록시가 죽음)은 건너뛴다 — 바뀐 파일이 없는데 큰 폴더를 훑느라 중지가 오래 걸렸다
         QString plPath = config["path"].toString();
-        if (plPath.startsWith(QLatin1Char('~'))) plPath.replace(0, 1, QDir::homePath());
-        if (!plPath.isEmpty() && QDir(plPath).exists()) {
-            QString manifestDir = plPath;
-            if (!platformName.isEmpty()) {
-                const QString platDir = plPath + "/" + platformName;
-                QString tgt = config["target"].toString();
-                if (tgt.isEmpty()) tgt = config["username"].toString();
-                tgt = tgt.trimmed(); tgt.remove('@');
-                const QString tgtDir = platDir + "/" + tgt;
-                if (!tgt.isEmpty() && QDir(tgtDir).exists())      manifestDir = tgtDir;
-                else if (QDir(platDir).exists())                  manifestDir = platDir;
-            }
+        expandTilde(plPath);
+        if (!proxyDead && !tally.neverStarted() && !plPath.isEmpty() && QDir(plPath).exists()) {
+            QString manifestDir = runFolder(plPath, config, platformName);
+            if (manifestDir.isEmpty()) manifestDir = plPath;
             // ★ 맥 Qt 는 이름을 NFD 로 적는다 — 윈도우·리눅스 NAS 와 같은 이름(NFC)으로 맞춘 뒤
             //   목록을 만든다(목록에도 NFC 로 적힌다). 자세한 이유는 FileHelper.h.
             if (const int nfc = FileHelper::normalizeNamesToNfc(manifestDir))
@@ -6268,95 +7190,19 @@ void HanishikiBackend::startCollection(const QString &configJson)
                         .arg(platformName).arg(nfc), "info", platformName);
             writeDownloadManifest(manifestDir, platformName);
         }
-        // 워커 스레드 종료 직전 trackKey 등록 해제
-        if (isParallel) clearThreadTrackKey();
-        // 완료 처리 (메인 스레드)
-        QThread *workerSelf = QThread::currentThread();
-        const QString tgtLabel = config["_parallelTargetLabel"].toString();   // 판 결과가 그 대상에 붙었는지 화면이 확인한다
-        QMetaObject::invokeMethod(this, [this, platformName, trackKey, isParallel, workerSelf, tgtLabel]() {
-            // ★ stale 완료 콜백 가드 — 이 trackKey 를 새 스레드가 이미 넘겨받았으면
-            //   (재시작 레이스) 새 수집의 플래그/터미널/맵을 건드리지 않는다.
-            if (m_collectionThreads.value(trackKey) != workerSelf) return;
-            {
-                setPlatformRunning(trackKey, false);
-                // 같은 platform 에 다른 trackKey 가 아직 돌고 있으면 platform 단위는 유지.
-                //   (platformName 자기 자신은 제외하고 본다)
-                if (!anyRunningFor(platformName, platformName))
-                    setPlatformRunning(platformName, false);
-            }
-            const bool wasStopped = m_stopRequested.value(trackKey, false)
-                                 || m_stopRequested.value(platformName, false);
-            const QString statsKey = isParallel ? trackKey : platformName;
-            if (wasStopped) {
-                // ★ 센 값은 그대로 둔다(stopCollection 과 같다) — 스레드가 끝나는 순간 0 으로 다시 지워졌다
-                runJsAll(QString("(function(p){var s=(typeof platformStats!=='undefined'&&platformStats[p])||{};"
-                                 "updateStats(s.posts||0, s.media||0, '중단됨', p);})('%1')").arg(statsKey));
-                m_lastStatsUpdate[statsKey] = QDateTime::currentMSecsSinceEpoch();
-                log(QString("⏹ 수집이 사용자 요청으로 중단되었습니다. (%1)").arg(trackKey), "warning", platformName);
-            } else {
-                updateStats(0, 0, "Done", statsKey);
-                log(QString("Complete. (%1)").arg(trackKey), "success", platformName);
-                // ★ 자가수리 계층 — 오류 다발 시 로컬 LLM 원인 진단 (백그라운드, 미가동 시 무시)
-                llmDiagnoseIfBroken(platformName, trackKey);
-            }
-            // 이 대상의 이번 판 결과 — 끝 신호 뒤에 보낸다(화면은 끝 신호로 entry.last 를 만들고, 여기서 채운다)
-            if (isParallel) {
-                TrackMeta tm;
-                { QMutexLocker lk(&m_trackMetaMutex); tm = m_trackMeta.take(trackKey); }
-                QJsonObject o{{"errors", tm.errors}, {"newest", double(tm.newest)}, {"early", tm.early}, {"stopped", wasStopped},
-                              {"target", tgtLabel}};
-                if (tm.freshKnown) o["fresh"] = tm.fresh;
-                if (!tm.gone.isEmpty()) o["gone"] = tm.gone;   // 없는 계정(r58) — 화면이 표시하고 한동안 건너뛴다
-                if (tm.reached) o["reached"] = true;           // 대상에 닿았다 — 화면이 '없는 계정' 표시를 걷는다
-                runJsAll(QStringLiteral("window._tlTrackEnd && _tlTrackEnd(%1, %2)")
-                             .arg(Common::jsStringLiteral(statsKey), QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact))));
-            }
-            // 병렬: platform 단위 setRunning(false)는 모든 trackKey가 끝났을 때만
-            bool platformIdle = !platformRunning(platformName);
-            if (platformIdle) {
-                runJsAll(QString("setRunning('%1', false)").arg(platformName));
-            }
-            m_stopRequested[trackKey] = false;
-            closeTerminalLog(trackKey);
-            m_collectionThreads.remove(trackKey);
-            // 内閣会가 켜져 있으면 같은 플랫폼의 쉬는 시간을 지금(끝난 순간)부터 센다 — 손으로 돌린 수집 뒤에도 곧바로 몰아치지
-            //   않게(15초 틱이 '돌고 있다' 고 본 마지막 순간이 아니라 끝난 순간부터 · 검토). 풀릴 때가 되면 틱이 정밀 타이머를 건다.
-            if (m_naikakukaiRunning && platformIdle && !Common::appQuitting())
-                m_naikakukaiPlatformLast[platformName] = QDateTime::currentMSecsSinceEpoch();
-            // ★ 이 트랙의 캡쳐용 Chrome 창 자동 닫기 — 수집/다운로드 끝났으니 더 안 씀.
-            //   ★ take() 하면 안 된다 — 노드를 지우는 것이라 notifyCollectionEnded 에서
-            //     erase 를 없앤 것과 같은 이유로 위험하다. getChromePtr() 이 이 맵 노드의
-            //     '주소' 를 넘겨주고 진행 중인 CDP 콜백들이 그걸 붙들고 있는데, 바로 아래
-            //     stop() 이 그 콜백들을 취소가 아니라 강제 호출한다. 노드가 사라진 뒤
-            //     깨어난 콜백은 해제된 메모리를 역참조한다.
-            //     슬롯은 남기고 값만 비운다. 잠금은 풀고 나서 정리한다.
-            RealChromeCrawler *cc = nullptr;
-            {
-                QMutexLocker mapLock(&m_capChromeMapMutex);
-                auto it = m_captureChromesPerThread.find(trackKey);
-                if (it != m_captureChromesPerThread.end()) {
-                    cc = it.value();
-                    it.value() = nullptr;
-                }
-            }
-            if (cc) { cc->stop(); cc->deleteLater(); }
-            // 절전 해제는 releaseAwake 가 지금 상태로 정한다 — 맵에 内閣会 폴링만 남아 있어도 화면 몫은 놓게(검토)
-            if (m_window) m_window->releaseAwake();
-            // 모든 수집이 끝났으면 남은 캡쳐 Chrome(단일/잔여) 전부 닫기
-            if (m_collectionThreads.isEmpty()) {
-                if (m_captureChrome) {
-                    m_captureChrome->stop();
-                    m_captureChrome->deleteLater();
-                    m_captureChrome = nullptr;
-                    m_captureChromeStarted = false;
-                }
-                QMutexLocker mapLock(&m_capChromeMapMutex);
-                for (auto it = m_captureChromesPerThread.begin(); it != m_captureChromesPerThread.end(); ++it) {
-                    if (it.value()) { it.value()->stop(); it.value()->deleteLater(); }
-                }
-                m_captureChromesPerThread.clear();
-            }
-        });
+        // 이 판의 결말 — 여기까지 왔으면 이 스레드가 할 일은 없다. 화면에 알리는 것은 메인 스레드의 collectionDone 하나다
+        RunEnd end = start;
+        end.worker = QThread::currentThread();
+        end.posts = tally.posts();
+        end.media = tally.media();
+        end.errors = tally.errors();
+        end.failed = tally.failed();
+        if (isParallel) {
+            clearThreadTrackKey();
+            QMutexLocker lk(&m_trackMetaMutex);
+            end.meta = m_trackMeta.take(trackKey);
+        }
+        QMetaObject::invokeMethod(this, [this, end]() { collectionDone(end); }, Qt::QueuedConnection);
     });
     connect(thread, &QThread::finished, thread, &QThread::deleteLater);
     m_collectionThreads[trackKey] = thread;
@@ -6364,54 +7210,43 @@ void HanishikiBackend::startCollection(const QString &configJson)
     log(QString("수집 시작 (%1)").arg(trackKey), "info", platformName);
 }
 
-void HanishikiBackend::stopCollection(const QString &platformName)
+// 판 하나를 멈춘다 — 화면에는 알리지 않는다(stopRuns 가 한다). 기다리던 시작도 거둔다
+bool HanishikiBackend::stopRun(const QString &key)
 {
-    // 1) 플래그 즉시 내림 (모든 폴링 지점에서 다음 체크 시 종료)
-    //    병렬 모드에서는 platform#0, platform#1, ... 도 함께 false로 내려야 함
-    stopAllFor(platformName);   // platform 과 platform#0,#1… 을 한꺼번에 내린다
-    m_stopRequested[platformName] = true;
-    {
-        const QString prefix = platformName + "#";
-        for (auto it = m_collectionThreads.constBegin(); it != m_collectionThreads.constEnd(); ++it) {
-            if (it.key().startsWith(prefix)) m_stopRequested[it.key()] = true;
-        }
-    }
-    log("⏹ 중단 요청 — 진행 중인 작업을 종료합니다...", "warning", platformName);
-
-    // ★ 터미널 동기화 — GUI 중지를 누르면 그 platform 의 터미널에도 멈췄다고 남긴다
-    //   1) 로그 파일에 [DONE] 마커 — 앱이 죽은 뒤에도 어디서 멈췄는지 남는다
-    //   2) 앱 안 창에 '중지됨' — 창은 닫지 않는다
-    {
-        QStringList platKeys;
-        platKeys << platformName;
-        for (const QString &k : runFlagKeys())
-            if (k.startsWith(platformName + "#")) platKeys << k;
-        for (const QString &pk : platKeys) {
-            if (m_terminalLogPaths.contains(pk)) {
-                QString logPath = m_terminalLogPaths[pk];
-                // [DONE] 마커 write — tail script wakeup → 종료 path
-                QFile lf(logPath);
-                if (lf.open(QIODevice::Append | QIODevice::Text)) {
-                    lf.write("\n\033[1;31m⏹ 사용자 중지 — 터미널 종료 중\033[0m\n[DONE]\n");
-                    lf.close();
-                }
+    const bool waited = m_restartWaits.remove(key) > 0;
+    const bool up = flagUp(key);
+    if (up) {
+        setPlatformRunning(key, false);
+        m_stopRequested.insert(key);
+        // ★ 터미널 동기화 — GUI 중지를 누르면 그 판의 터미널에도 멈췄다고 남긴다
+        //   1) 로그 파일에 [DONE] 마커 — 앱이 죽은 뒤에도 어디서 멈췄는지 남는다
+        //   2) 앱 안 창에 '중지됨' — 창은 닫지 않는다(멈춘 뒤에도 읽을 수 있어야 한다)
+        if (const QString path = terminalLogPath(key); !path.isEmpty()) {
+            QFile lf(path);
+            if (lf.open(QIODevice::Append | QIODevice::Text)) {
+                lf.write("\n\033[1;31m⏹ 중단 요청 — 진행 중인 작업을 종료합니다...\033[0m\n[DONE]\n");
+                lf.close();
             }
         }
-        // 앱 안 창에도 멈췄다고 적는다(창은 닫지 않는다 — 멈춘 뒤에도 읽을 수 있어야 한다).
-        //   예전엔 1.5초 뒤 tail 스크립트를 이름으로 pkill 했다. 이제 그 스크립트가 없다.
-        for (const QString &pk : platKeys) terminalWindowDone(pk, QStringLiteral("중지됨"), true);
+        if (TerminalWindow *w = m_terminalWindows.value(key)) w->appendLine(QStringLiteral("⏹ 중단 요청 — 진행 중인 작업을 종료합니다..."));
+        terminalWindowDone(key, QStringLiteral("중지됨"), true);
 #ifdef Q_OS_WIN
         // COMMANDLINE 은 taskkill 에 없는 필터라 아무것도 안 죽었다(그래서 옛 터미널
         // 창이 계속 남았다). 명령줄로 PID 를 골라 그것만 죽인다.
-        QTimer::singleShot(1500, this, [this, platformName]() {
-            killByCommandLine("cmd.exe", "miyo_" + platformName + "_tail.bat");
+        QTimer::singleShot(1500, this, [this, key]() {
+            killByCommandLine("cmd.exe", "miyo_" + key + "_tail.bat");
         });
 #endif
     }
 
-    // 2) 플랫폼별 "블로킹 지점" 즉시 해제 — 데몬 프로세스에 SIGTERM 쏴서
+    // Crawl: SiteCrawler 즉시 중지
+    if (key == QLatin1String("crawl") && m_crawler) m_crawler->stop();
+
+    // 플랫폼별 "블로킹 지점" 즉시 해제 — 데몬 프로세스에 SIGTERM 쏴서
     //    대기중인 HTTP/twikit 호출을 끊어냄. 안 그러면 sendDaemonCommand(60초 timeout),
     //    QNetworkReply 대기 등에 걸려 최대 수십 초까지 terminal 로그가 계속 나옴.
+    //    ★ 단일 수집 · 확인 · 内閣会 폴링이 함께 쓰는 수집기의 데몬이다 — 줄(twitter#3)은 제 수집기가 제 데몬을 끊는다.
+    //      줄 하나를 멈추며 이것을 죽이면 함께 돌던 단일 수집이 끊긴다
     auto killPid = [&](qint64 pid) {
         if (pid <= 0) return;
 #ifdef Q_OS_WIN
@@ -6422,51 +7257,79 @@ void HanishikiBackend::stopCollection(const QString &platformName)
         ::kill(static_cast<pid_t>(pid), SIGTERM);
 #endif
     };
-
-    // Crawl: SiteCrawler 즉시 중지
-    if (platformName == "crawl" && m_crawler) {
-        m_crawler->stop();
-    }
-
-    // Twitter: twikit 데몬 즉시 종료 — 다음 sendDaemonCommand()가 실패하며 루프 탈출
-    if (platformName == "twitter" && m_twitterCollector) {
+    const bool alive = up || m_collectionThreads.contains(key);
+    // ★ 죽였으면 번호를 잊는다. 안 잊으면 다음 중지가 '이미 죽은 pid' 에
+    //   또 taskkill /F /T 를 쏜다. 그 사이 OS 가 그 번호를 다른 프로세스에
+    //   내줬다면 남의 프로세스 트리를 통째로 죽인다.
+    if (alive && key == QLatin1String("twitter") && m_twitterCollector) {
         killPid(m_twitterCollector->daemonPid());
-        // ★ 죽였으면 번호를 잊는다. 안 잊으면 다음 중지가 '이미 죽은 pid' 에
-        //   또 taskkill /F /T 를 쏜다. 그 사이 OS 가 그 번호를 다른 프로세스에
-        //   내줬다면 남의 프로세스 트리를 통째로 죽인다.
         m_twitterCollector->forgetDaemonPid();
     }
-
-    // Bluesky: 데몬 프로세스 즉시 종료
-    if (platformName == "bluesky" && m_blueskyCollector) {
+    if (alive && key == QLatin1String("bluesky") && m_blueskyCollector) {
         killPid(m_blueskyCollector->daemonPid());
         m_blueskyCollector->forgetDaemonPid();
     }
 
-    // ★ stop 시 capture Chrome의 process만 종료 (객체 자체는 destroy 안 함)
-    //   진행 중 lambda chain이 chromePtr 통해 접근 중 → 즉시 deleteLater하면 dangling crash.
-    //   stop() 호출 → ws disconnect → pending callback이 error로 호출 → lambda chain 자연 종료.
-    //   객체 자체는 살아있다가 다음 capture 시 재시작 (start()) 또는 destructor에서 정리.
-    {
-        QMutexLocker mapLock(&m_capChromeMapMutex);
-        if (m_captureChromesPerThread.contains(platformName)) {
-            auto *c = m_captureChromesPerThread.value(platformName);
-            if (c) c->stop();   // process kill만, 객체는 유지
-        }
-        const QString prefix = platformName + "#";
-        for (auto it = m_captureChromesPerThread.constBegin(); it != m_captureChromesPerThread.constEnd(); ++it) {
-            if (it.key().startsWith(prefix) && it.value()) it.value()->stop();
-        }
-    }
+    // 캡쳐 중이면 그 Chrome 을 내린다 — 기다리던 콜백이 모두 실패로 돌아와 그 판의 스레드가 곧 끝난다
+    stopOwnedCapture(key);
+    return waited || up;
+}
 
-    // 3) UI/터미널 즉시 동기화 — 시작 버튼 활성화, 중지 버튼 비활성화,
-    //    상태 배지를 "중단됨"으로 바꿔서 실제 스레드 종료 전에 시각적 피드백 제공
-    runJsAll(QString("setRunning('%1', false)").arg(platformName));
-    // updateStats를 직접 돌려 상태를 "중단됨"으로 바꿈 — throttle 우회 위해 runJs 직접 호출
-    //   ★ 센 값은 그대로 둔다 — 0,0 을 넣으면 멈추는 순간 받은 글·미디어 수가 지워졌다(실측: 크롤 1p → 0p).
-    runJsAll(QString("(function(p){var s=(typeof platformStats!=='undefined'&&platformStats[p])||{};"
-                     "updateStats(s.posts||0, s.media||0, '중단됨', p);})('%1')").arg(platformName));
-    m_lastStatsUpdate[platformName] = QDateTime::currentMSecsSinceEpoch();
+void HanishikiBackend::stopRuns(const QString &platform, const QStringList &keys)
+{
+    emit logSignal(QStringLiteral("⏹ 중단 요청 — 진행 중인 작업을 종료합니다..."), QStringLiteral("warning"), platform);
+    // 화면은 곧바로 — 스레드가 실제로 끝나기 전에 '중단됨' 으로 바꾸고 시작 단추를 돌려준다(센 수는 그대로 둔다)
+    for (const QString &key : keys)
+        if (stopRun(key)) sendStopped(key);
+    pushRunning(platform, userRunActive(platform));
+}
+
+void HanishikiBackend::stopPoll(const QString &key)
+{
+    // ★ 폴링이 끝나기를 기다리던 사용자의 시작은 남긴다 — 内閣会를 껐더니 방금 누른 수집까지 말없이 사라졌다(검토 18회차).
+    //   화면은 이미 그 시작의 것('차례 기다리는 중')이라 폴링이 멈췄다고 알리지 않는다
+    if (!m_restartWaits.contains(key)) { stopRuns(key, {key}); return; }
+    const WaitingStart waiting = m_restartWaits.take(key);
+    stopRun(key);
+    m_restartWaits.insert(key, waiting);
+}
+
+void HanishikiBackend::showRunningInDock()
+{
+    QMetaObject::invokeMethod(this, [this]() {
+        if (m_window && !Common::appQuitting()) m_window->updateDockMenu();
+    }, Qt::QueuedConnection);
+}
+
+void HanishikiBackend::stopAllCollections()
+{
+    // ★ 플랫폼 이름을 적어 두지 않는다 — 적어 둔 목록에는 새 플랫폼이 빠진다(니코동 · 픽시브 · 팬박스 · 스핀스핀 · asked 가 Dock 의 '수집 중지' 로
+    //   멈추지 않았다). 지금 도는 것과 시작을 기다리는 것을 보고 모두 멈춘다.
+    QStringList platforms;
+    auto add = [&platforms](const QString &key) {
+        const QString p = key.section(QLatin1Char('#'), 0, 0);
+        if (!p.isEmpty() && !platforms.contains(p)) platforms << p;
+    };
+    for (const QString &key : runFlagKeys()) if (flagUp(key)) add(key);
+    for (auto it = m_restartWaits.constBegin(); it != m_restartWaits.constEnd(); ++it) add(it.key());
+    for (const QString &p : std::as_const(platforms)) stopCollection(p);
+    runJsAll(QStringLiteral("window.onStopAll && onStopAll()"));   // 일괄 창이 다음 대상까지 쉬는 사이면 멈출 판이 없다 — 화면이 이어 시작하지 않게
+}
+
+void HanishikiBackend::stopCollection(const QString &name)
+{
+    const QString platform = name.section(QLatin1Char('#'), 0, 0);
+    // yt-dlp 배치는 제 중지가 있다 — 깃발만 내려서는 받고 있는 yt-dlp 가 끝나지 않는다
+    if (name == QLatin1String("youtube"))  { stopYoutube();  return; }
+    if (name == QLatin1String("niconico")) { stopNiconico(); return; }
+    if (name != platform) { stopRuns(platform, {name}); return; }   // 줄 하나("twitter#3")
+    // 플랫폼 — 단일 · 확인 · 폴링과 모든 줄, 시작을 기다리는 것까지
+    QStringList keys{platform};
+    auto add = [&](const QString &key) { if (key != platform && runKeyOf(key, platform) && !keys.contains(key)) keys << key; };
+    for (const QString &key : runFlagKeys()) if (flagUp(key)) add(key);
+    for (auto it = m_restartWaits.constBegin(); it != m_restartWaits.constEnd(); ++it) add(it.key());
+    for (auto it = m_collectionThreads.constBegin(); it != m_collectionThreads.constEnd(); ++it) add(it.key());
+    stopRuns(platform, keys);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -6476,7 +7339,7 @@ void HanishikiBackend::stopCollection(const QString &platformName)
 // ═════════════════════════════════════════════════════════════════════════
 // 디버그 진단 — 설정 탭의 진단 버튼들이 호출
 // ═════════════════════════════════════════════════════════════════════════
-void HanishikiBackend::getDiagnosticInfo()
+void HanishikiBackend::getDiagnosticInfo(const QString &win)
 {
     QString info;
 #ifdef Q_OS_MACOS
@@ -6490,12 +7353,27 @@ void HanishikiBackend::getDiagnosticInfo()
     vm.start("/bin/sh", {"-c", "vm_stat | head -5"});
     vm.waitForFinished(1000);
     info += "● vm_stat:\n" + QString::fromUtf8(vm.readAllStandardOutput());
+#elif defined(Q_OS_LINUX)
+    const QString diagAppData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+    const int chromeCount = Common::captureChromePids(diagAppData + "/chrome_capture_profile", true).size()
+                          + Common::orphanedCaptureChromePids(QFileInfo(diagAppData).absolutePath()).size();
+    info += QString("● 좀비/활성 캡쳐 Chrome 프로세스: %1개\n").arg(chromeCount);
+    info += QString("● 시스템: %1\n").arg(QSysInfo::prettyProductName());
+    QFile mem(QStringLiteral("/proc/meminfo"));
+    if (mem.open(QIODevice::ReadOnly)) {
+        info += "● 메모리:\n";
+        for (const QByteArray &line : mem.readAll().split('\n')) {
+            const QByteArray k = line.left(line.indexOf(':'));
+            if (k == "MemTotal" || k == "MemAvailable" || k == "SwapTotal" || k == "SwapFree")
+                info += QStringLiteral("   ") + QString::fromUtf8(line).simplified() + QLatin1Char('\n');
+        }
+    }
 #endif
     info += QString("● m_captureChromesPerThread: %1개\n").arg(m_captureChromesPerThread.size());
     info += QString("● 활성 collection thread: %1개\n").arg(m_collectionThreads.size());
     info += QString("● 디스크 path: %1\n").arg(m_config ? m_config->tempDir() : "(none)");
-    info.replace("'", "\\'").replace("\n", "\\n");
-    runJs(QString("if(window.onDiagInfo) onDiagInfo('%1');").arg(info));
+    const QString js = QStringLiteral("window.onDiagInfo && onDiagInfo(") + Common::jsStringLiteral(info) + QStringLiteral(");");
+    if (win.isEmpty()) runJs(js); else runJsFor(win, js);
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -6564,7 +7442,13 @@ void HanishikiBackend::openDiagnosticsFolder()
     //   윈도우 사용자 홈으로 펼친 뒤 mkpath 까지 해서 있지도 않은 맥 폴더를 새로 만들고 그 빈 폴더를 열었다.
     //   화면에 OS 경로를 박아 두면 한쪽 판에서 반드시 틀린다.
     //   macOS 가 크래시 보고서(.ips)를 남기는 자리가 여기다.
+#ifdef Q_OS_LINUX
+    // 우분투는 앱이 죽은 기록을 /var/crash 에 모은다(apport). 그 폴더가 없으면 앱의 점검 기록을 연다
+    if (QDir("/var/crash").exists()) openFolder("/var/crash");
+    else openSelfDiagnosisFolder();
+#else
     openFolder(QDir::homePath() + "/Library/Logs/DiagnosticReports");
+#endif
 }
 
 void HanishikiBackend::killZombieChromes()
@@ -6574,7 +7458,7 @@ void HanishikiBackend::killZombieChromes()
     //   2) 앱 내부 번들 Chromium (Chrome for Testing) + 모든 helper + crashpad — 새로 추가
     //   사용자 일반 Chrome (/Applications/Google Chrome.app) 은 영향 없음
     int killed = 0;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     // 패턴 1: 우리 capture profile 사용하는 chrome — 이 앱 데이터 폴더의 것만(다른 사본의 Chrome 은 두고)
     {
         const QString appData = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
@@ -6670,7 +7554,9 @@ void HanishikiBackend::setApiOverride(const QString &key, const QString &value)
 //   ★ 앱 전체 출구는 없다(윈도우와 같다) — 프로필을 고르지 않은 계정은 직접 연결이다.
 //   ★ 비밀번호는 화면으로 돌려보내지 않는다. 등록돼 있는지 여부(hasPass)만 알린다.
 //     화면에 뿌린 값은 로그·스크린샷·개발자도구로 새어 나갈 수 있다.
-void HanishikiBackend::getProxyProfiles()
+void HanishikiBackend::getProxyProfiles() { sendProxyProfilesTo(QString()); }
+
+void HanishikiBackend::sendProxyProfilesTo(const QString &win)
 {
     QJsonArray out;
     for (const QJsonValue &v : m_config->proxyProfiles()) {
@@ -6681,8 +7567,8 @@ void HanishikiBackend::getProxyProfiles()
             {"hasPass", !p["pass"].toString().isEmpty()}});
     }
     // 모든 창에 보낸다 — 기능 창(프록시 탭)에서 고친 목록이 본 창의 계정 칸·니코동 칸에도
-    //   곧바로 보이게. 되풀이해도 결과가 같은 화면 갱신이라 runJsAll 이 맞다.
-    runJsAll(QString("if(window.onProxyProfiles)onProxyProfiles(%1);")
+    //   곧바로 보이게. 되풀이해도 결과가 같은 화면 갱신이라 runJsAll 이 맞다(win 이 있으면 막 뜬 그 창에만).
+    runJsFor(win, QString("if(window.onProxyProfiles)onProxyProfiles(%1);")
                  .arg(QString::fromUtf8(QJsonDocument(out).toJson(QJsonDocument::Compact))));
 }
 
@@ -7245,8 +8131,41 @@ void HanishikiBackend::mountWebDavInFinder()
         log("WebDAV URL 미설정 — 먼저 URL 입력하세요", "warning", "settings");
         return;
     }
-    log(QString("Finder에 마운트 시도: %1").arg(url), "info", "settings");
+    log(QString(FILE_MANAGER "에 마운트 시도: %1").arg(url), "info", "settings");
 
+#ifdef Q_OS_LINUX
+    QThread *t = QThread::create([this, url, user, pass]() {
+        auto shares = []() {
+            QStringList out;
+            for (const LinuxDesktop::Mount &m : LinuxDesktop::mounts()) if (m.network) out << m.path;
+            return out;
+        };
+        const QStringList before = shares();
+        QString why;
+        const bool ok = gioMountShare(url, user, pass, 60000, &why);
+        // 폴더는 붙은 뒤 조금 있다 보인다(gvfsd-fuse). 이미 붙어 있던 것이면 서버 이름으로 찾는다
+        QString p;
+        const QString host = QStringLiteral("host=") + QUrl(url.trimmed()).host();
+        for (int i = 0; ok && p.isEmpty() && i < 15 && !Common::appQuitting(); ++i) {
+            if (i) QThread::msleep(200);
+            const QStringList now = shares();
+            for (const QString &m : now) if (!before.contains(m)) { p = m; break; }
+            if (p.isEmpty() && i >= 5)
+                for (const QString &m : now) if (m.contains(host, Qt::CaseInsensitive)) { p = m; break; }
+        }
+        QMetaObject::invokeMethod(this, [this, ok, why, p]() {
+            if (!ok) { log(QString("❌ 마운트 실패: %1").arg(why), "error", "settings"); return; }
+            if (p.isEmpty()) {
+                log("✅ 서버에 연결했습니다 — 파일 앱의 왼쪽 목록에서 확인하십시오. 저장 폴더로는 아직 보이지 않습니다(gvfs-fuse 패키지가 필요합니다)", "warning", "settings");
+                return;
+            }
+            log(QString("✅ 파일 앱에 마운트됨: %1").arg(p), "success", "settings");
+            log("   ► 저장 경로를 위 경로로 변경하면 다운로드가 NAS 로 직행", "info", "settings");
+            runJs(QString("if(window.onWebDavMounted) onWebDavMounted(%1);")
+                  .arg(QString::fromUtf8(QJsonDocument(QJsonObject{{"path", p}, {"name", QFileInfo(p).fileName()}}).toJson(QJsonDocument::Compact))));
+        }, Qt::QueuedConnection);
+    });
+#else
     // AppleScript escape (백슬래시, 큰따옴표)
     auto esc = [](const QString &s) {
         QString r = s;
@@ -7319,6 +8238,7 @@ void HanishikiBackend::mountWebDavInFinder()
             }
         }, Qt::QueuedConnection);
     });
+#endif
     connect(t, &QThread::finished, t, &QThread::deleteLater);
     t->start();
 }
@@ -7345,7 +8265,11 @@ void HanishikiBackend::openSecurityPrefs()
     // macOS 13+ : 시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더
     QProcess::startDetached("open", {"x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"});
 #endif
+#ifdef Q_OS_LINUX
+    log("이 시스템에는 앱마다 폴더 접근을 허락하는 설정이 없습니다 — 저장하지 못하면 그 폴더의 권한과 디스크가 읽기 전용인지 확인하십시오", "info", "settings");
+#else
     log("시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더 → 앱 권한 ✅", "info", "settings");
+#endif
 }
 
 // ═════════════════════════════════════════════════════════════════════════
@@ -7379,6 +8303,12 @@ void HanishikiBackend::listMountedVolumes()
         o["isNetwork"] = networkMounts.contains(name);
         vols.append(o);
     }
+#elif defined(Q_OS_LINUX)
+    for (const LinuxDesktop::Mount &m : LinuxDesktop::mounts()) {
+        const QFileInfo fi(m.path);
+        if (fi.isDir() && fi.isWritable())
+            vols.append(QJsonObject{{"path", m.path}, {"name", m.name}, {"isNetwork", m.network}});
+    }
 #endif
     QString json = QString::fromUtf8(QJsonDocument(vols).toJson(QJsonDocument::Compact));
     QStringList names;
@@ -7394,7 +8324,7 @@ void HanishikiBackend::listMountedVolumes()
 // ═════════════════════════════════════════════════════════════════════════
 #include <QInputDialog>
 
-void HanishikiBackend::pickMountedVolume(const QString &targetInputId)
+void HanishikiBackend::pickMountedVolume(const QString &targetInputId, const QString &win)
 {
     qDebug() << "[pickMountedVolume] called targetInputId=" << targetInputId;
     log(QString("[NAS] pickMountedVolume(%1) 호출됨").arg(targetInputId), "info", "settings");
@@ -7434,14 +8364,22 @@ void HanishikiBackend::pickMountedVolume(const QString &targetInputId)
             items << QString("🦆 %1  (Mountain Duck — %2)").arg(displayName, path);
         }
     }
+#elif defined(Q_OS_LINUX)
+    linuxDisks(&paths, &items);
 #endif
     // 3) 항상 직접 선택 옵션 — Default 로 맨 위에 (사용자가 안 만져도 안전)
     paths.prepend("__MANUAL__");
+#ifdef Q_OS_LINUX
+    items.prepend("📂 직접 폴더 선택 (내장 디스크 · 외장 디스크 · 공유 폴더 어디든)");
+    const char *pickAsk = "저장할 디스크나 공유 폴더(또는 직접 선택):";
+#else
     items.prepend("📂 직접 폴더 선택 (Finder dialog — Mountain Duck/NAS/외장 어디든)");
+    const char *pickAsk = "저장할 NAS/외장/Mountain Duck (또는 직접 선택):";
+#endif
 
     qDebug() << "[pickMountedVolume] items=" << items.size();
 
-    QMetaObject::invokeMethod(this, [this, items, paths, targetInputId]() {
+    QMetaObject::invokeMethod(this, [this, items, paths, targetInputId, win, pickAsk]() {
         qDebug() << "[pickMountedVolume] showing volume dialog with" << items.size() << "items";
         if (m_window) {
             m_window->raise();
@@ -7450,7 +8388,7 @@ void HanishikiBackend::pickMountedVolume(const QString &targetInputId)
         // 1단계: 볼륨 / 직접 선택
         bool ok = false;
         QString chosen = QInputDialog::getItem(m_window, "저장 경로 — 1단계: 볼륨 선택",
-            QString("저장할 NAS/외장/Mountain Duck (또는 직접 선택):"),
+            QString(pickAsk),
             items, 0, false, &ok);
         qDebug() << "[pickMountedVolume] volume dialog returned ok=" << ok << "chosen=" << chosen;
         if (!ok) { log("저장 경로 선택 취소됨", "info", "settings"); return; }
@@ -7479,41 +8417,51 @@ void HanishikiBackend::pickMountedVolume(const QString &targetInputId)
         }
         QDir().mkpath(chosenPath);
         log(QString("[저장경로] 선택됨: %1 → %2").arg(targetInputId, chosenPath), "success", "settings");
-        // input 값 직접 갱신 + change 이벤트
-        QString js = QString(
-            "(function(){"
-            " var el = document.getElementById(%1);"
-            " if (el) { el.value = %2; "
-            "   el.dispatchEvent(new Event('change'));"
-            "   el.dispatchEvent(new Event('input'));"
-            "   el.style.transition = 'background 0.3s';"
-            "   el.style.background = '#1f3a1f';"
-            "   setTimeout(function(){el.style.background='';}, 600);"
-            " }"
-            "})();"
-        ).arg(
-            Common::jsStringLiteral(targetInputId),
-            Common::jsStringLiteral(chosenPath)
-        );
-        runJs(js);
+        runJsFor(win, setFieldJs(targetInputId, chosenPath, true));   // 부른 창의 칸에만
     }, Qt::QueuedConnection);
 }
 
 void HanishikiBackend::showSystemNotification(const QString &title, const QString &body)
 {
+    // 점검용 사본은 사용자의 화면에 알림을 띄우지 않는다(HANISHIKI_NO_OPEN_URL 과 같은 시험 표시)
+    if (qEnvironmentVariableIsSet("HANISHIKI_NO_NOTIFICATION")) {
+        qInfo().noquote() << "[NOTIFICATION]" << title << "|" << body;
+        return;
+    }
 #ifdef Q_OS_MACOS
-    // 작은따옴표 escape
-    QString safeTitle = title; safeTitle.replace("\"", "\\\"");
-    QString safeBody  = body;  safeBody.replace("\"", "\\\"");
-    QString script = QString(
-        "display notification \"%1\" with title \"%2\" sound name \"Glass\""
-    ).arg(safeBody, safeTitle);
-    QProcess::startDetached("osascript", {"-e", script});
+    // ★ 값은 스크립트에 끼워 넣지 않고 osascript 의 인자로 준다 — 예전엔 " 만 바꾸고 \ 는 그대로 두어, \" 가 든 대상 이름이면
+    //   글이 스크립트로 읽혔다(2026-12-24). FileHelper::setFinderComment 와 같은 방식.
+    static const QString script = QStringLiteral(
+        "on run argv\n"
+        "  display notification (item 1 of argv) with title (item 2 of argv) sound name \"Glass\"\n"
+        "end run");
+    // 앞의 '--' — '-' 로 시작하는 글이 osascript 의 옵션으로 읽히지 않게
+    QProcess::startDetached("/usr/bin/osascript", {"-e", script, "--", body, title});
+#elif defined(Q_OS_LINUX)
+    LinuxDesktop::notify(title, body);
 #elif defined(Q_OS_WIN)
     // Windows: PowerShell BurntToast 또는 systray balloon — 간단히 systray 활용
     Q_UNUSED(title); Q_UNUSED(body);
     // (구현 미정 — Windows 사용자용 fallback은 GUI 로그로 충분)
 #endif
+}
+
+// 적어 둔 계정은 지금 목록의 어느 것인가 — 토큰이 같으면 그 계정이다. 토큰을 새로 넣었으면 이름으로 찾되, 그 이름이 목록에 하나뿐일 때만.
+//   ★ 이름을 안 적은 계정은 모두 'Account' 다. 이름만 보던 때는 둘째 계정으로 받은 뒤의 확인이 첫째의 토큰과 출구로 나갔다(검토 18회차)
+static QJsonObject findTwitterAccount(const QJsonObject &had, const QJsonArray &now)
+{
+    const QString token = had.value(QLatin1String("auth_token")).toString();
+    if (!token.isEmpty())
+        for (const QJsonValue &v : now) if (v.toObject().value(QLatin1String("auth_token")).toString() == token) return v.toObject();
+    for (const char *k : {"handle", "name"}) {
+        const QString name = had.value(QLatin1String(k)).toString();
+        if (name.isEmpty()) continue;
+        QJsonObject found;
+        int n = 0;
+        for (const QJsonValue &v : now) if (v.toObject().value(QLatin1String(k)).toString() == name) { found = v.toObject(); ++n; }
+        return n == 1 ? found : QJsonObject();
+    }
+    return QJsonObject();
 }
 
 void HanishikiBackend::checkNewPosts(const QString &platformName)
@@ -7525,17 +8473,20 @@ void HanishikiBackend::checkNewPosts(const QString &platformName)
         return;
     }
     if (platformName == "twitter") {
-        if (!m_twitterCollector) {
-            log("먼저 수집을 실행하세요", "warning", "twitter");
-            return;
-        }
-        if (m_twitterCollector->newestTweetId().isEmpty()) {
-            log("아직 수집된 트윗이 없습니다", "warning", "twitter");
-            return;
-        }
-        // 이미 실행 중이면 무시 (동시 접근 방지)
-        if (platformRunning("twitter")) {
+        // 이미 실행 중이면 무시 (동시 접근 방지) — 단일 · 줄 · 内閣会 폴링 · 시작을 기다리는 것 모두
+        if (anyRunningFor("twitter") || userRunActive("twitter")) {
             log("이미 실행 중입니다", "warning", "twitter");
+            return;
+        }
+        // ★ 중지한 판이 아직 마무리 중이면 받지 않는다(검토 15회차) — 깃발은 중지를 누른 순간 내려가지만 그 스레드는 같은 수집기를 쓰고 있다.
+        //   여기서 깃발을 다시 올리면 멈추던 판이 다음 단계로 되살아나고, 둘이 같은 HttpClient · 도우미를 지우고 만들어 앱이 죽을 수 있었다
+        if (platformBusy("twitter")) {
+            log("중지한 수집이 아직 마무리 중입니다 — 잠시 뒤에 다시 누르십시오", "warning", "twitter");
+            return;
+        }
+        const QString seen = m_checkNewTargets.value(QStringLiteral("twitter"));
+        if (!m_twitterCollector || seen.isEmpty() || m_twitterCollector->checkTarget() != seen) {
+            log("아직 수집된 트윗이 없습니다 — 대상 하나의 트윗을 한 번 수집한 뒤에 쓰십시오", "warning", "twitter");
             return;
         }
         QJsonObject config = m_lastConfig.value("twitter");
@@ -7543,22 +8494,48 @@ void HanishikiBackend::checkNewPosts(const QString &platformName)
             log("설정 정보 없음", "warning", "twitter");
             return;
         }
-        // ★ 받을 계정 폴더는 '지금' 설정의 트위터 저장 경로 안이어야 한다(검토 10회차) — 합치기 · 저장 경로 바꾸기 뒤에도 수집기는 옛 계정
-        //   폴더를 기억해, 옮겨 간 받은 곳에 media/ 를 다시 만들어 받았다. 지금 설정의 경로로 config 를 맞추고, 기억한 폴더가 그 안에 없거나
-        //   없어졌으면 받지 않는다(수집을 한 번 다시 하면 새 자리로 정해진다)
+        // ★ 계정(토큰 · 출구)은 지금 설정의 것을 쓴다(검토 16회차) — 적어 둔 설정은 마지막 수집이 시작할 때의 것이라, 토큰을 새로 넣거나 출구를 바꿔도
+        //   확인만 옛 토큰으로, 옛 출구로 나갔다. 그 계정이 목록에서 빠졌으면 다른 계정으로 대신하지 않고 말한다
         {
-            QString root = m_config ? m_config->formData().value(QStringLiteral("twitter-path")).toString().trimmed() : QString();
-            if (root.isEmpty()) root = config.value("path").toString().trimmed();
+            const QJsonArray had = config["accounts"].toArray(), now = m_config->getAccounts(QStringLiteral("twitter"));
+            QJsonArray use;
+            QStringList lost;
+            for (const QJsonValue &v : had) {
+                const QJsonObject a = v.toObject();
+                const QJsonObject found = findTwitterAccount(a, now);
+                if (found.isEmpty()) lost << (a["name"].toString().isEmpty() ? QStringLiteral("이름 없음") : a["name"].toString()); else use.append(found);
+            }
+            if (!lost.isEmpty()) {
+                log(QString("마지막에 쓴 계정(%1)이 계정 목록에 없습니다 — 수집을 한 번 다시 시작한 뒤에 쓰십시오").arg(lost.join(", ")), "warning", "twitter");
+                return;
+            }
+            config["accounts"] = use;
+        }
+        // ★ 받을 계정 폴더는 마지막 수집이 저장한 경로 안에 지금도 있어야 한다(검토 10회차) — 합치기 · 저장 경로 바꾸기 뒤에도 수집기는 옛 계정
+        //   폴더를 기억해, 옮겨 간 받은 곳에 media/ 를 다시 만들어 받았다. 그 둘이 있었으면 forgetTwitterSequential 이 '마지막 경로' 를 지금
+        //   설정으로 고쳐 두므로 여기서 막힌다(수집을 한 번 다시 하면 새 자리로 정해진다).
+        //   ★ 지금 설정과 바로 견주지 않는다(검토 14회차) — 1번 디스크가 모자라 보조 경로로 저장한 판, 제 경로로 받는 内閣会 감시 뒤에는 둘이
+        //   본디 달라, 다시 수집해도 늘 거절했다
+        {
+            const QString root = Common::consTwitterCheckRoot(config, m_config ? m_config->formData().value(QStringLiteral("twitter-path")).toString()
+                                                                               : QString());
             config["path"] = root;
             const QString dir = m_twitterCollector->currentUserDir();
             if (!Common::consTwitterDirCurrent(dir, root)) {
-                log(QString("'새 트윗 확인' 이 기억한 계정 폴더(%1)가 지금 트위터 저장 경로(%2) 안에 없습니다 — 합치기 · 저장 경로 바꾸기 뒤에는 "
+                log(QString("'새 트윗 확인' 이 기억한 계정 폴더(%1)가 없어졌거나 트위터 저장 경로(%2) 밖입니다 — 합치기 · 저장 경로 바꾸기 뒤에는 "
                             "수집을 한 번 다시 시작하십시오").arg(dir.isEmpty() ? QStringLiteral("없음") : dir, root), "warning", "twitter");
                 return;
             }
         }
+        m_stopRequested.remove("twitter");
         setPlatformRunning("twitter", true);
-        QThread *thread = QThread::create([this, config]() {
+        if (m_window) m_window->holdAwake();
+        // 화면의 시작 · 중지 단추를 도는 판으로 바꾼다(모든 창) — 끝나면 checkNewDone 이 되돌린다
+        beginStats(QStringLiteral("twitter"));
+        pushRunning(QStringLiteral("twitter"), true);
+        sendStats(0, 0, QStringLiteral("수집 중"), QStringLiteral("twitter"), true);
+        QThread *thread = QThread::create([this, config, flag = runFlag("twitter")]() {
+            RunTally tally(QStringLiteral("twitter"), QStringLiteral("twitter"), flag);
             // ★ 계정별 프록시 — startCollection 워커와 똑같이 이 스레드에만 건다.
             //   collector 는 이제 진입할 때마다 '지금 스레드' 의 HttpClient 를 새로 만들고
             //   (adoptHttpToCurrentThread), 그 HttpClient 와 데몬(bundledProcessEnv)은 이 스레드의
@@ -7569,32 +8546,97 @@ void HanishikiBackend::checkNewPosts(const QString &platformName)
             QString missingProxy;
             applyAccountProxyToCurrentThread(this, config, nullptr, nullptr, &missingProxy, nullptr);
             struct ProxyScope { ~ProxyScope() { Common::clearThreadProxy(); } } _proxyScope;
-            if (!missingProxy.isEmpty()) {
+            TwitterCollector::NewCheck r;
+            PlaceTurn turn(this, QStringLiteral("twitter"), config);   // 확인하는 사이 시작한 같은 계정의 줄과 장부를 함께 쓰지 않게
+            if (!turn.ok)
+                r.state = TwitterCollector::NewCheck::Stopped;
+            else if (!missingProxy.isEmpty())
                 log(QString("이 계정이 고른 프록시 '%1' 이 목록에 없어 새 트윗 확인을 멈춥니다 — "
                             "'프록시 (VPN)' 탭에서 다시 등록하거나 계정의 출구를 다시 고르십시오")
                         .arg(missingProxy), "error", "twitter");
-                setPlatformRunning("twitter", false);
-                QMetaObject::invokeMethod(this, [this]() { updateStats(0, 0, "오류", "twitter"); },
-                                          Qt::QueuedConnection);
-                return;
-            }
-            // twitter 의 중지 플래그를 넘긴다. 맵 노드가 아니라 shared_ptr 이 쥔
-            // 원자값이라, 맵이 커지든 줄든 이 참조는 살아 있다.
-            m_twitterCollector->checkNewPosts(config, *runFlag("twitter"));
-            setPlatformRunning("twitter", false);
-            QMetaObject::invokeMethod(this, [this]() {
-                updateStats(0, 0, "완료", "twitter");
-                // 이 확인이 도는 사이 다른 수집이 끝났으면 releaseAwake 는 이 깃발을 보고 놓지 않았다
-                if (m_window) m_window->releaseAwake();
-                // '새 글 체크' 는 수집 가드 밖이라 onCollectionEnded 가 오지 않는다 — 받은 뒤 자동 정리를 여기서 부른다
-                runJs("window.organizeAfterCollection && organizeAfterCollection('twitter')");
+            else   // twitter 의 중지 플래그를 넘긴다. 맵 노드가 아니라 shared_ptr 이 쥔
+                   // 원자값이라, 맵이 커지든 줄든 이 참조는 살아 있다.
+                r = m_twitterCollector->checkNewPosts(config, *flag);
+            // 깃발을 내리고 맵에서 빼는 일은 메인 스레드에서(검토 15회차 — 예전엔 여기서 깃발을 바로 내려, 그 사이 시작한 새 판을 멈췄다)
+            QThread *self = QThread::currentThread();
+            const bool stopped = r.state == TwitterCollector::NewCheck::Stopped, failed = r.state == TwitterCollector::NewCheck::Failed;
+            const int tweets = r.tweets, media = r.media;
+            QMetaObject::invokeMethod(this, [this, self, tweets, media, stopped, failed]() {
+                checkNewDone(self, tweets, media, stopped, failed);
             }, Qt::QueuedConnection);
         });
         connect(thread, &QThread::finished, thread, &QThread::deleteLater);
+        // ★ 이 워커도 m_collectionThreads 에 넣는다(内閣会 폴링과 같다 · 검토 15회차). 시작하는 쪽(startCollection · 内閣会 · 합치기)은 이 맵만
+        //   보므로, 여기 없으면 확인이 도는 사이 일괄 다운로드 · 다시 누른 수집이 이 워커가 쓰는 수집기를 지웠다
+        m_collectionThreads["twitter"] = thread;
         thread->start();
-    } else if (platformName == "bluesky") {
-        log("새 글 체크 — 블루스카이는 아직 미구현", "warning", "bluesky");
     }
+    if (platformName == "bluesky") {
+        // 마지막으로 받은 판을 같은 설정으로 다시 돌리되, 그 판이 시작한 뒤에 올라온 글만 본다(BlueskyCollector 의 checkNew). 받은 것은 보통 수집과
+        //   같은 장부 · 폴더에 남는다. ★ 예전엔 화면이 '받아 둔 글이 10개 이어지면 끝' 만 넘겼는데, 그 표시는 끝까지 본 판 뒤에만 있어서 기간 지정 ·
+        //   최대 수로 받은 뒤에 누르면 그 계정의 옛 글을 처음부터 모두 받았다(검토 15회차)
+        if (anyRunningFor("bluesky") || userRunActive("bluesky")) {
+            log("이미 실행 중입니다", "warning", "bluesky");
+            return;
+        }
+        if (m_blueskyCheck.isEmpty() || m_checkNewTargets.value(platformName).isEmpty()) {
+            log("아직 받은 글이 없습니다 — 대상 하나를 한 번 받은 뒤에 쓰십시오", "warning", "bluesky");
+            return;
+        }
+        const QJsonArray accounts = m_config->getAccounts(QStringLiteral("bluesky"));
+        if (accounts.isEmpty()) {
+            log("계정을 먼저 추가하세요", "error", "bluesky");
+            return;
+        }
+        QJsonObject c = m_blueskyCheck;
+        c["accounts"] = accounts;                                    // 그새 바뀐 계정 · 출구를 쓴다
+        c["handle"] = accounts.at(0).toObject().value("handle");
+        c["password"] = accounts.at(0).toObject().value("password");
+        c["mode"] = "all"; c["since"] = QString(); c["until"] = QString();
+        c["count"] = 0;                                              // 최대 수를 두면 새 글이 그보다 많을 때 나머지를 놓친다
+        c["checkNew"] = true;
+        c["checkSince"] = double(m_blueskyCheckSince);
+        c["stopAfterKnown"] = 10;
+        startCollection(QString::fromUtf8(QJsonDocument(c).toJson(QJsonDocument::Compact)));
+    }
+}
+
+// 새 트윗 확인이 끝났다(메인 스레드) — 아직 이 워커의 자리일 때만 깃발 · 단추 · 숫자를 정리한다
+void HanishikiBackend::checkNewDone(QThread *self, int tweets, int media, bool stopped, bool failed)
+{
+    const QString p = QStringLiteral("twitter");
+    if (m_collectionThreads.value(p) != self) return;
+    m_collectionThreads.remove(p);
+    setPlatformRunning(p, false);   // 확인의 깃발은 확인의 것이다 — 함께 도는 줄(twitter#n)은 제 깃발이 있다
+    const bool wasStopped = m_stopRequested.remove(p) || stopped;
+    if (!m_restartWaits.contains(p))   // 이 확인이 끝나기를 기다리는 시작이 있으면 화면은 이미 그 판의 것이다
+        sendStats(tweets, media, wasStopped ? QStringLiteral("중단됨") : failed ? QStringLiteral("오류") : QStringLiteral("완료"), p, true);
+    pushRunning(p, userRunActive(p));
+    // 内閣会의 같은 플랫폼 쉬는 시간은 지금(끝난 순간)부터 — 방금 같은 계정으로 물었다(collectionDone 과 같다)
+    if (m_naikakukaiRunning && !anyRunningFor(p) && !Common::appQuitting()) m_naikakukaiPlatformLast[p] = QDateTime::currentMSecsSinceEpoch();
+    closeIdleCaptureChromes();
+    if (m_window) m_window->releaseAwake();
+    if (media > 0) tellCollectionEnded(p);   // 받은 것이 있으면 — 켜 두었으면 자동 정리
+    startWaiting(p);
+}
+
+// [새트윗확인]이 볼 대상을 정하고 모든 창의 단추에 알린다 — 빈 글이면 끈다. 화면은 이것만 믿는다(검토 15회차: 좋아요 · 팔로워 뒤에도, 거절된
+//   시작 뒤에도 켜졌고, 内閣会 폴링이 수집기를 바꾼 뒤에는 사용자가 받은 계정이 아닌 다른 계정을 확인했다)
+void HanishikiBackend::setCheckNewTarget(const QString &platform, const QString &target)
+{
+    m_checkNewTargets[platform] = target;
+    runJsAll(QStringLiteral("window.setCheckNew && setCheckNew(%1, %2)").arg(Common::jsStringLiteral(platform), Common::jsStringLiteral(target)));
+}
+
+// 받은 곳이 바뀌었다(합치기 · 되돌리기 · 저장 경로 바꿈 · 설정 불러오기) — 옛 폴더를 처음부터 다시 받지 않게 버린다. 한 번 다시 받으면 새 자리로 정해진다
+void HanishikiBackend::forgetBlueskyCheck(const QString &why)
+{
+    ++m_blueskyForgets;   // 적어 둔 것이 없어도 — 지금 도는 판이 끝나며 옛 폴더를 적지 않게(collectionDone)
+    if (m_blueskyCheck.isEmpty()) return;
+    m_blueskyCheck = QJsonObject();
+    m_blueskyCheckSince = 0;
+    setCheckNewTarget(QStringLiteral("bluesky"), QString());
+    log(QString("'새 글 확인' 이 기억한 대상을 버렸습니다(%1) — 다음 수집 뒤에 다시 쓸 수 있습니다").arg(why), "info", "bluesky");
 }
 
 bool HanishikiBackend::ytWorkerBegin(const QString &platform)
@@ -7661,6 +8703,12 @@ void HanishikiBackend::startYoutube(const QString &configJson)
     // ★ 받는 중(중지한 판의 마무리 포함)이면 새 판을 띄우지 않는다 — 두 판이 같은 상태 파일을 써서, 먼저 끝난 판의 DONE 이 다른 판의
     //   뒤처리를 그 판의 yt-dlp 가 아직 쓰는 중에 돌렸다('분석' 단추는 받는 중에도 눌린다). 깃발도 건드리지 않는다 — 앞 판이 아직
     //   돌고 있으므로, 여기서 내리면 앞 판이 '중지됨' 으로 끊긴다.
+    if (QString p = config["path"].toString(), top; expandTilde(p), !diskThere(p, &top)) {
+        ytRefuseStart("youtube", QString("저장할 디스크가 연결되어 있지 않습니다: %1 — 연결한 뒤 다시 시작하십시오").arg(top));
+        return;
+    } else {
+        namesForDisk(p, "youtube");
+    }
     if (ytBatchAlive("youtube") || !ytWorkerBegin("youtube")) {
         ytRefuseStart("youtube", "이미 받는 중입니다 — 지금 판(중지했으면 그 마무리)이 끝난 뒤에 다시 시작하십시오");
         return;
@@ -7673,10 +8721,11 @@ void HanishikiBackend::startYoutube(const QString &configJson)
     //   띄워서 터미널이 둘이 되기 때문이었다. 이제 스크립트 출력을 이 창으로 보내므로 창은
     //   하나다. 덤으로 이 창의 ⏹ 중지가 유튜브에도 먹는다(윈도우 c0b90fd 와 같다).
     QString ytSavePath = config["path"].toString();
-    if (ytSavePath.startsWith(QLatin1Char('~'))) ytSavePath.replace(0, 1, QDir::homePath());
+    expandTilde(ytSavePath);
     openTerminalLog("youtube", ytSavePath + "/youtube");
 
-    QThread *thread = QThread::create([this, config]() {
+    QThread *thread = QThread::create([this, config, flag = runFlag("youtube")]() {
+        RunFlagScope here(QStringLiteral("youtube"), flag);   // 뒤처리의 캡쳐가 [중지] 를 바로 보게
         runYoutubeDownload(config);
         // 완료 처리 — 메인 스레드에서 실행 (QProcess/QSocketNotifier는 cross-thread 접근 불가)
         QMetaObject::invokeMethod(this, [this]() {
@@ -7687,6 +8736,7 @@ void HanishikiBackend::startYoutube(const QString &configJson)
             //   주소 없음·스크립트 못 만듦)은 '완료' 를 알리지 않아서, 중지 버튼이 켜진 채 시작
             //   버튼이 잠겨 앱을 다시 켜기 전엔 그 탭을 못 썼다(실측 2026-09-19).
             runJs("if(window.onCollectionEnded)window.onCollectionEnded('youtube');");
+            closeIdleCaptureChromes();   // 뒤처리가 띄운 캡쳐용 Chrome — 다른 일이 쓰고 있지 않으면 내린다
             if (!isAnyRunning() && m_window) m_window->releaseAwake();
         });
     });
@@ -7697,6 +8747,7 @@ void HanishikiBackend::startYoutube(const QString &configJson)
 void HanishikiBackend::stopYoutube()
 {
     setPlatformRunning("youtube", false);
+    stopOwnedCapture(QStringLiteral("youtube"));   // 뒤처리가 캡쳐하는 중이면 그 Chrome 을 내린다 — 기다리던 콜백이 곧 돌아온다
     // 터미널 스크립트에 중지 신호 — 실행부(runYoutubeDownload)와 '같은 자리' 에 쓴다.
     //   ★ 예전엔 저장 경로가 있으면 <저장경로>/youtube/.abiwa_tmp 에 썼다. 실행부는 늘
     //     <임시 디스크>/abiwa_yt 를 보므로 스크립트가 표식을 영영 못 봤고(pkill 만 멈췄다),
@@ -7760,6 +8811,12 @@ void HanishikiBackend::startNiconico(const QString &configJson)
         return;
     }
     // ★ 유튜브와 같다 — 받는 중(内閣会의 니코동 감시 · 중지한 판의 마무리 포함)이면 새 판을 띄우지 않는다
+    if (QString p = config["path"].toString(), top; expandTilde(p), !diskThere(p, &top)) {
+        ytRefuseStart("niconico", QString("저장할 디스크가 연결되어 있지 않습니다: %1 — 연결한 뒤 다시 시작하십시오").arg(top));
+        return;
+    } else {
+        namesForDisk(p, "niconico");
+    }
     if (ytBatchAlive("niconico") || !ytWorkerBegin("niconico")) {
         ytRefuseStart("niconico", "이미 받는 중입니다(内閣会의 니코동 감시일 수 있습니다) — 지금 판이 끝난 뒤에 다시 시작하십시오");
         return;
@@ -7768,12 +8825,13 @@ void HanishikiBackend::startNiconico(const QString &configJson)
     setPlatformRunning("niconico", true);
     {   // 유튜브와 같은 이유로 앱 터미널 창을 연다 — ⏹ 중지가 여기에도 먹는다.
         QString nicoPath = config["path"].toString();
-        if (nicoPath.startsWith(QLatin1Char('~'))) nicoPath.replace(0, 1, QDir::homePath());
+        expandTilde(nicoPath);
         openTerminalLog("niconico", nicoPath + "/niconico");
     }
     if (m_window) m_window->holdAwake();
 
-    QThread *thread = QThread::create([this, config]() {
+    QThread *thread = QThread::create([this, config, flag = runFlag("niconico")]() {
+        RunFlagScope here(QStringLiteral("niconico"), flag);   // 뒤처리의 캡쳐가 [중지] 를 바로 보게
         runYoutubeDownload(config);
         QMetaObject::invokeMethod(this, [this]() {
             setPlatformRunning("niconico", false);
@@ -7783,6 +8841,7 @@ void HanishikiBackend::startNiconico(const QString &configJson)
             //   주소 없음·스크립트 못 만듦)은 '완료' 를 알리지 않아서, 중지 버튼이 켜진 채 시작
             //   버튼이 잠겨 앱을 다시 켜기 전엔 그 탭을 못 썼다(실측 2026-09-19).
             runJs("if(window.onCollectionEnded)window.onCollectionEnded('niconico');");
+            closeIdleCaptureChromes();   // 뒤처리가 띄운 캡쳐용 Chrome — 다른 일이 쓰고 있지 않으면 내린다
             if (!isAnyRunning() && m_window) m_window->releaseAwake();
         });
     });
@@ -7793,6 +8852,7 @@ void HanishikiBackend::startNiconico(const QString &configJson)
 void HanishikiBackend::stopNiconico()
 {
     setPlatformRunning("niconico", false);   // 모니터 루프 즉시 탈출
+    stopOwnedCapture(QStringLiteral("niconico"));
     // 터미널 스크립트에 stop 신호 (스크립트가 STOP_MARKER 폴링하며 자기 yt-dlp 만 kill — 동시 youtube 보호)
     QString tempDir = Common::resolveTempBase(m_config ? m_config->tempDir() : QString()) + "/abiwa_niconico";
     QFile stopFile(tempDir + "/miyo_yt_status.txt.stop");
@@ -8028,21 +9088,32 @@ bool HanishikiBackend::captureRealTweetPage(const QString &tweetUrl,
 // ★ r56 — 다 쓴 캡쳐의 바이트 수를 파일에 적어 둔다(xattr). 머리 주석만 보면 끝이 잘린 파일(쓰다 디스크가 차거나 NAS 가
 //   끊김)도 '다 받음' 으로 남아 영영 다시 받지 않았다. 적힌 크기와 다르면 다 받지 않은 것으로 본다(적히지 않은 옛 파일 · xattr 을
 //   못 다는 NAS 는 예전처럼 머리만 본다).
+#ifdef Q_OS_LINUX
+static const char *kCapSizeXattr = "user.hanishiki.capsize";      // 리눅스는 'user.' 로 시작하는 이름만 앱이 쓸 수 있다
+#else
 static const char *kCapSizeXattr = "com.hanishiki.capsize";
+#endif
 static void setCaptureSizeMark(const QString &filePath, qint64 bytes)
 {
 #ifdef Q_OS_MACOS
     const QByteArray v = QByteArray::number(bytes);
     setxattr(QFile::encodeName(filePath).constData(), kCapSizeXattr, v.constData(), size_t(v.size()), 0, 0);
+#elif defined(__linux__)
+    const QByteArray v = QByteArray::number(bytes);
+    if (setxattr(QFile::encodeName(filePath).constData(), kCapSizeXattr, v.constData(), size_t(v.size()), 0) != 0) return;   // 속성이 없는 디스크 — 표시 없이 간다
 #else
     Q_UNUSED(filePath); Q_UNUSED(bytes);
 #endif
 }
 static qint64 captureSizeMark(const QString &filePath)   // 없으면 -1
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(__linux__)
     char buf[32] = {0};
+#ifdef __linux__
+    const ssize_t n = getxattr(QFile::encodeName(filePath).constData(), kCapSizeXattr, buf, sizeof(buf) - 1);
+#else
     const ssize_t n = getxattr(QFile::encodeName(filePath).constData(), kCapSizeXattr, buf, sizeof(buf) - 1, 0, 0);
+#endif
     if (n <= 0) return -1;
     bool ok = false;
     const qint64 v = QByteArray(buf, int(n)).toLongLong(&ok);
@@ -8470,14 +9541,15 @@ bool HanishikiBackend::captureRealPageCDP(const QString &url,
 
     // ★ RAM 제한 — 동시 Chrome 인스턴스 1개로 제한 (8GB Mac OOM 방지).
     //   슬롯 확보까지 최대 30분 대기, 함수 끝에서 release.
-    if (!m_chromeCapacitySem.tryAcquire(1, 30 * 60 * 1000)) {
-        log("Chrome 캡쳐 슬롯 30분 대기 타임아웃 — 캡쳐 스킵", "warning", "twitter");
+    if (!takeCaptureSlot()) {
+        if (!RunFlagScope::stoppedHere() && !Common::appQuitting())
+            log("Chrome 캡쳐 슬롯 30분 대기 타임아웃 — 캡쳐 스킵", "warning", "twitter");
         return false;
     }
     struct CapacityGuard {
-        QSemaphore *sem;
-        ~CapacityGuard() { if (sem) sem->release(); }
-    } _guard{&m_chromeCapacitySem};
+        HanishikiBackend *b;
+        ~CapacityGuard() { b->clearCaptureOwner(); b->m_chromeCapacitySem.release(); }
+    } _guard{this};
 
     // ★ 병렬 캡쳐 복구 — 각 trackKey 마다 Chrome 인스턴스 + 고유 포트(9224+)
     //   m_captureChrome (port 9223) 은 LoginAware 도 같은 trackKey 의 per-track chrome 쓰니까
@@ -8494,6 +9566,8 @@ bool HanishikiBackend::captureRealPageCDP(const QString &url,
     const QString exitTag = Common::proxyExitTag();
     const QString chromeKey = (trackKey.isEmpty() && !exitTag.isEmpty())
                               ? QStringLiteral("~exit:") + exitTag : trackKey;
+    setCaptureOwner(chromeKey);   // 이 판을 멈추면 이 Chrome 이 곧바로 내려간다(stopOwnedCapture)
+    if (RunFlagScope::stoppedHere()) return false;   // 자리를 얻는 사이 멈췄다 — 주인을 적기 전의 중지는 Chrome 을 내리지 못했다
     RealChromeCrawler **chromePtr = nullptr;
     QMutex *chromeMutex = nullptr;
     const int debugPort = capturePortFor(chromeKey);   // 잠금 밖에서 배정/조회
@@ -8560,15 +9634,20 @@ bool HanishikiBackend::captureRealPageCDP(const QString &url,
                 "info", "twitter");
             auto startDone = std::make_shared<QSemaphore>(0);
             auto startOk = std::make_shared<bool>(false);
-            QMetaObject::invokeMethod(this, [this, chromePtr, startDone, startOk]() {
+            QMetaObject::invokeMethod(this, [chromePtr, startDone, startOk]() {
                 if (!*chromePtr) { startDone->release(); return; }   // 트랙 종료로 슬롯이 비워짐
-                (*chromePtr)->start([this, startDone, startOk](bool ok) {
+                (*chromePtr)->start([startDone, startOk](bool ok) {
                     *startOk = ok;
-                    if (!ok) log("실제 Chrome 시작 실패 — Chrome/Edge 설치 확인", "error", "twitter");
                     startDone->release();
                 });
             }, Qt::QueuedConnection);
-            if (!startDone->tryAcquire(1, 30000) || !*startOk) return false;
+            const bool answered = startDone->tryAcquire(1, 30000);
+            if (!answered || !*startOk) {
+                // 뜨는 사이 멈췄으면 까닭을 적지 않는다 — 중지를 눌렀을 뿐인데 'Chrome 설치 확인' 이라고 했다(검토 18회차)
+                if (!RunFlagScope::stoppedHere() && !Common::appQuitting())
+                    log(answered ? "실제 Chrome 시작 실패 — Chrome/Edge 설치 확인" : "실제 Chrome 이 30초 안에 뜨지 않았습니다 — 이번 캡쳐를 건너뜁니다", "error", "twitter");
+                return false;
+            }
         }
     }
 
@@ -9159,6 +10238,7 @@ bool HanishikiBackend::captureRealPageCDP(const QString &url,
     bool finished = false;
     for (;;) {
         if (done->tryAcquire(1, 500)) { finished = true; break; }
+        if (Common::appQuitting()) break;   // 끄는 중 — 이 판은 곧 장부를 쓰고 끝나야 한다
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
         const qint64 sfAt = run->phaseAt[CapRun::SingleFile].load();
         if ((sfAt <= 0 ? now - tStart > prepBudget : now - sfAt > saveBudget) || now - tStart > hardCap) break;
@@ -9166,8 +10246,9 @@ bool HanishikiBackend::captureRealPageCDP(const QString &url,
     if (!finished) {
         int expected = 0;
         if (run->state.compare_exchange_strong(expected, 2)) {
-            log(QString("captureRealPageCDP 타임아웃 (%1) — 이 캡쳐 Chrome 을 내리고 다음 항목은 새로 띄웁니다")
-                .arg(run->summary(QDateTime::currentMSecsSinceEpoch())), "warning", "twitter");
+            if (!Common::appQuitting())
+                log(QString("captureRealPageCDP 타임아웃 (%1) — 이 캡쳐 Chrome 을 내리고 다음 항목은 새로 띄웁니다")
+                    .arg(run->summary(QDateTime::currentMSecsSinceEpoch())), "warning", "twitter");
             // ★ 그냥 돌아가면 슬롯·잠금이 풀린 뒤에도 콜백 사슬이 계속 돈다 — 다음 캡쳐가 같은 Chrome 을 navigate 하면
             //   늦게 온 getPageData/조각 전송이 다음 페이지 내용을 이 파일에 쓰거나 잘린 파일을 남겼다.
             //   슬롯을 먼저 비워(사슬의 if (!*chromePtr) 가드가 받는다) 그 다음에 내린다 — stop() 이 대기 콜백을 바로 부른다.
@@ -9462,15 +10543,18 @@ bool HanishikiBackend::captureRealPageCDPLoginAware(const QString &url,
     //   하나(m_captureChrome)를 같이 쓰는데, 이 navigate 가 잠금 없이 나가 다른 수집의 captureRealPageCDP 가
     //   스크롤·SingleFile 중이던 탭을 다른 URL 로 바꿨다 — 그 수집의 파일에 이쪽 페이지가 저장됐다.
     //   로그인 대기·본 캡쳐 전에 내려놓는다(본 캡쳐가 다시 잡는다).
-    if (!m_chromeCapacitySem.tryAcquire(1, 30 * 60 * 1000)) {
-        log("Chrome 캡쳐 슬롯 30분 대기 타임아웃 — 캡쳐 스킵", "warning", p);
+    if (!takeCaptureSlot()) {
+        if (!RunFlagScope::stoppedHere() && !Common::appQuitting())
+            log("Chrome 캡쳐 슬롯 30분 대기 타임아웃 — 캡쳐 스킵", "warning", p);
         return false;
     }
     struct PreNavSlot {
-        QSemaphore *sem;
-        void release() { if (sem) { sem->release(); sem = nullptr; } }
+        HanishikiBackend *b;
+        void release() { if (b) { b->clearCaptureOwner(); b->m_chromeCapacitySem.release(); b = nullptr; } }
         ~PreNavSlot() { release(); }
-    } preNavSlot{&m_chromeCapacitySem};
+    } preNavSlot{this};
+    setCaptureOwner(chromeKey);
+    if (RunFlagScope::stoppedHere()) return false;
 
     QMetaObject::invokeMethod(this, [this, url, p, loginCheckJs, cookieArr, sem, needsLogin, navOk, trackKey, reservedPort,
                                      capProxyOn, capProxy, chromeKey]() {
@@ -9655,12 +10739,13 @@ bool HanishikiBackend::captureRealPageCDPLoginAware(const QString &url,
         // 사용자 confirm 대기 — 최대 1시간. ★ 중지(실행 깃발 내림)도 0.5초마다 본다 — 안 보면
         //   크롤 '로그인 후 확인'(기본 체크: 비밀번호 칸)에서 중지해도 워커가 최대 1시간 붙들려 있었다.
         bool loginConfirmed = false;
-        for (int waitedMs = 0; waitedMs < 3600 * 1000 && platformRunning(p, true); waitedMs += 500) {
+        auto goOn = [&]() { return runWanted(p) && !RunFlagScope::stoppedHere(); };
+        for (int waitedMs = 0; waitedMs < 3600 * 1000 && goOn(); waitedMs += 500) {
             if (waitSem->tryAcquire(1, 500)) { loginConfirmed = true; break; }
         }
         if (!loginConfirmed) {
-            log(platformRunning(p, true) ? QStringLiteral("로그인 대기 타임아웃 (1시간)")
-                                         : QStringLiteral("로그인 대기 중 중지됨"), "warning", p);
+            log(goOn() ? QStringLiteral("로그인 대기 타임아웃 (1시간)")
+                       : QStringLiteral("로그인 대기 중 중지됨"), "warning", p);
             showCaptureChrome(false);
             runJs(QString("if(window.onLoginResume) onLoginResume('%1');").arg(p));
             return false;
@@ -9730,909 +10815,6 @@ void HanishikiBackend::injectCdpCookies(const QList<QNetworkCookie> &cookies)
     else log("CDP 쿠키 주입 실패", "warning", "twitter");
 }
 
-// ===== Web Crawl Engine (API 대체 수집 — 정책 변경 대비) =====
-
-void HanishikiBackend::runWebCrawlCollection(const QJsonObject &config)
-{
-    // ★ 워커 스레드 차단용 세마포어. 다중대상 시나리오에서 1번째 세션이 다 끝나기
-    //    전에 워커 스레드가 리턴 → 중지 플래그 false → 메인 스레드의 스크롤
-    //    타이머가 첫 tick에서 빠져나감 → 아무것도 다운로드 안 됨.
-    //    체인 끝(에러/정상완료/스크롤 종료)에서 release()를 부른다.
-    auto crawlDone = std::make_shared<QSemaphore>(0);
-
-    // QWebEngine 기반 웹 크롤 수집: 실제 브라우저로 페이지 로드 → JS로 스크롤 + 미디어 추출
-    QString platform = config["platform"].toString();
-    QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
-
-    // 플랫폼별 URL 생성
-    QString targetUrl;
-    QString target = config["target"].toString();
-    if (platform == "twitter") {
-        QString type = config["type"].toString("posts");
-        if (type == "likes") targetUrl = QString("https://x.com/%1/likes").arg(target);
-        else if (type == "following") targetUrl = QString("https://x.com/%1/following").arg(target);
-        else if (type == "followers") targetUrl = QString("https://x.com/%1/followers").arg(target);
-        else if (type == "media") targetUrl = QString("https://x.com/%1/media").arg(target);
-        else if (type == "thread_comments") targetUrl = QString("https://x.com/%1").arg(target);
-        else targetUrl = QString("https://x.com/%1").arg(target);
-    } else if (platform == "bluesky") {
-        if (target.contains("bsky.app"))
-            targetUrl = target;
-        else
-            targetUrl = QString("https://bsky.app/profile/%1").arg(target);
-    } else if (platform == "instagram") {
-        targetUrl = QString("https://www.instagram.com/%1/").arg(config["username"].toString());
-    } else if (platform == "pixiv") {
-        targetUrl = QString("https://www.pixiv.net/users/%1").arg(target);
-    } else if (platform == "discord") {
-        targetUrl = QString("https://discord.com/channels/%1/%2").arg(
-            config["server"].toString(), config["channel"].toString());
-    } else if (platform == "tumblr") {
-        targetUrl = QString("https://%1.tumblr.com/").arg(target);
-    } else if (platform == "spinspin") {
-        if (target.contains("spin-spin.com"))
-            targetUrl = target;
-        else
-            targetUrl = QString("https://spin-spin.com/%1").arg(target);
-    } else if (platform == "asked") {
-        if (target.contains("asked.kr"))
-            targetUrl = target;
-        else
-            targetUrl = QString("https://asked.kr/%1").arg(target);
-    } else if (platform == "youtube") {
-        if (target.startsWith("http"))
-            targetUrl = target;
-        else
-            targetUrl = QString("https://www.youtube.com/@%1/videos").arg(target);
-    }
-
-    if (targetUrl.isEmpty()) {
-        log("웹 크롤: 대상 URL을 생성할 수 없습니다", "error", platform);
-        crawlDone->release();
-        return;
-    }
-
-    log(QString("═══ 웹 크롤 모드 ═══"), "success", platform);
-    log(QString("  URL: %1").arg(targetUrl), "info", platform);
-    log("  브라우저 로드 중...", "info", platform);
-
-    // ── 트위터 thread_comments 전용: 멀티스텝 크롤링 ──
-    // (이 분기는 기존 비동기 콜백을 그대로 유지 — 워커 스레드는 30분 안전망 후 풀린다)
-    if (platform == "twitter" && config["type"].toString() == "thread_comments") {
-        log("게시물 댓글 크롤링 (웹 크롤 모드)...", "info", platform);
-
-        QMetaObject::invokeMethod(this, [this, targetUrl, platform, savePath, config]() {
-            auto *bv = m_window->browserView();
-            if (!bv) { log("브라우저를 사용할 수 없습니다", "error", platform); return; }
-
-            showBrowser(true);
-            bv->load(QUrl(targetUrl));
-
-            // State machine: Phase 1 = collect tweet URLs, Phase 2 = visit each tweet, collect replies
-            auto *state = new QJsonObject();
-            (*state)["phase"] = 1;  // 1: tweet URL 수집, 2: 답글 수집
-            (*state)["scrollCount"] = 0;
-            (*state)["tweetIdx"] = 0;
-            (*state)["commentCount"] = 0;
-            (*state)["mediaCount"] = 0;
-            auto *tweetUrls = new QStringList();
-            auto *collectedReplies = new QJsonArray();
-            auto *mediaUrls = new QSet<QString>();
-            auto *processedUrls = new QSet<QString>();
-
-            auto *timer = new QTimer(this);
-            timer->setInterval(2500);
-
-            QString target = config["target"].toString();
-            int maxScrolls = config["count"].toInt(0);
-            if (maxScrolls <= 0) maxScrolls = 200;
-
-            connect(timer, &QTimer::timeout, this, [=]() mutable {
-                if (!platformRunning(platform)) {
-                    timer->stop(); timer->deleteLater();
-                    delete state; delete tweetUrls; delete collectedReplies; delete mediaUrls; delete processedUrls;
-                    return;
-                }
-
-                int phase = (*state)["phase"].toInt();
-
-                if (phase == 1) {
-                    // Phase 1: 프로필 페이지 스크롤하며 트윗 URL 수집
-                    int sc = (*state)["scrollCount"].toInt();
-                    if (sc >= maxScrolls / 5 + 30) {
-                        // Phase 1 완료 → Phase 2
-                        (*state)["phase"] = 2;
-                        (*state)["tweetIdx"] = 0;
-                        log(QString("Phase 1 완료: 트윗 %1개 발견").arg(tweetUrls->size()), "success", platform);
-                        if (tweetUrls->isEmpty()) {
-                            log("트윗을 찾지 못했습니다", "warning", platform);
-                            timer->stop(); timer->deleteLater();
-                            delete state; delete tweetUrls; delete collectedReplies; delete mediaUrls; delete processedUrls;
-                            return;
-                        }
-                        // 첫 번째 트윗 페이지로 이동
-                        bv->load(QUrl(tweetUrls->at(0)));
-                        return;
-                    }
-
-                    (*state)["scrollCount"] = sc + 1;
-                    updateStats(tweetUrls->size(), 0, QString("트윗 URL 수집 (스크롤 %1)").arg(sc + 1), platform);
-
-                    // JS: 트윗 링크 추출 + 스크롤
-                    QString js = QString(
-                        "(function(){"
-                        "  var urls=[];"
-                        "  document.querySelectorAll('a[href*=\"/status/\"]').forEach(function(a){"
-                        "    var h=a.href;"
-                        "    if(h.match(/\\/status\\/\\d+$/) && h.includes('/%1/')) urls.push(h);"
-                        "  });"
-                        "  window.scrollBy(0, window.innerHeight * 2);"
-                        "  return JSON.stringify([...new Set(urls)]);"
-                        "})()"
-                    ).arg(target);
-
-                    bv->page()->runJavaScript(js, [tweetUrls, processedUrls, this, platform](const QVariant &result) {
-                        QJsonArray urls = QJsonDocument::fromJson(result.toString().toUtf8()).array();
-                        for (const auto &u : urls) {
-                            QString url = u.toString();
-                            if (!url.isEmpty() && !processedUrls->contains(url)) {
-                                processedUrls->insert(url);
-                                tweetUrls->append(url);
-                            }
-                        }
-                    });
-
-                } else if (phase == 2) {
-                    // Phase 2: 현재 트윗 페이지에서 답글 추출
-                    int idx = (*state)["tweetIdx"].toInt();
-                    int sc = (*state)["scrollCount"].toInt();
-
-                    // 스크롤 5회 후 다음 트윗으로
-                    if (sc >= 5) {
-                        idx++;
-                        (*state)["tweetIdx"] = idx;
-                        (*state)["scrollCount"] = 0;
-
-                        if (idx >= tweetUrls->size()) {
-                            // 모든 트윗 처리 완료
-                            timer->stop(); timer->deleteLater();
-
-                            // 결과 저장
-                            int commentCount = (*state)["commentCount"].toInt();
-                            int mediaCount = (*state)["mediaCount"].toInt();
-
-                            if (commentCount > 0 || !mediaUrls->isEmpty()) {
-                                // Excel 저장
-                                QString userDir = savePath + "/twitter/" + sanitizeFilename(target, 50);
-                                QDir().mkpath(userDir);
-
-                                if (collectedReplies->size() > 0) {
-                                    ExcelWriter writer;
-                                    QStringList hdrs = {"reply_url", "author", "text", "date", "likes", "parent_tweet"};
-                                    writer.writeHeader(hdrs, QColor("#d97757"));
-                                    for (int r = 0; r < collectedReplies->size(); ++r) {
-                                        QJsonObject row = collectedReplies->at(r).toObject();
-                                        writer.writeRow(r + 2, {
-                                            row["reply_url"].toString(),
-                                            row["author"].toString(),
-                                            row["text"].toString(),
-                                            Common::jstText(row["date"].toString(), "yyyy/MM/dd HH:mm"),   // 페이지의 값은 UTC
-                                            row["likes"].toString(),
-                                            row["parent_tweet"].toString()
-                                        });
-                                    }
-                                    writer.save(userDir + "/" + target + "_comments_crawl.xlsx");
-                                    log(QString("Excel 저장: %1_comments_crawl.xlsx").arg(target), "info", platform);
-                                }
-
-                                // 미디어 다운로드
-                                if (!mediaUrls->isEmpty()) {
-                                    QString commentMediaDir = userDir + "/media/comments";
-                                    QDir().mkpath(commentMediaDir);
-                                    HttpClient http;
-                                    http.setRunFlag(runFlag(platform).get());  // 중지 시 즉시 abort
-                                    int dl = 0;
-                                    for (const QString &url : *mediaUrls) {
-                                        if (!platformRunning(platform)) break;
-                                        QString fn = QUrl(url).fileName();
-                                        if (fn.isEmpty() || fn.length() > 100) fn = QString("media_%1").arg(dl + 1);
-                                        if (!fn.contains('.')) fn += ".jpg";
-                                        QString fp = commentMediaDir + "/" + fn;
-                                        if (!QFile::exists(fp) && http.downloadFile(url, fp)) {
-                                            FileHelper::setDownloadMeta(fp, url);
-                                            dl++;
-                                        }
-                                    }
-                                    log(QString("미디어 %1개 다운로드").arg(dl), "info", platform);
-                                }
-                            }
-
-                            log(QString("✅ 웹 크롤 댓글 완료: %1개 댓글, %2개 트윗 처리")
-                                .arg(commentCount).arg(tweetUrls->size()), "success", platform);
-                            updateStats(commentCount, mediaCount, "완료", platform);
-
-                            delete state; delete tweetUrls; delete collectedReplies; delete mediaUrls; delete processedUrls;
-                            return;
-                        }
-
-                        // 다음 트윗 페이지로 이동
-                        log(QString("  [%1/%2] %3").arg(idx + 1).arg(tweetUrls->size()).arg(tweetUrls->at(idx)), "info", platform);
-                        bv->load(QUrl(tweetUrls->at(idx)));
-                        return;
-                    }
-
-                    (*state)["scrollCount"] = sc + 1;
-                    int commentCount = (*state)["commentCount"].toInt();
-                    updateStats(commentCount, (*state)["mediaCount"].toInt(),
-                        QString("댓글 수집 (%1/%2 트윗)").arg(idx + 1).arg(tweetUrls->size()), platform);
-
-                    // JS: 답글 텍스트 + 미디어 추출 + 스크롤
-                    QString parentUrl = (idx < tweetUrls->size()) ? tweetUrls->at(idx) : "";
-                    QString js = QString(
-                        "(function(){"
-                        "  var replies=[];"
-                        "  var mediaUrls=[];"
-                        "  document.querySelectorAll('article[data-testid=\"tweet\"]').forEach(function(article, i){"
-                        "    if(i===0) return;"  // 첫 번째는 원본 트윗
-                        "    var textEl=article.querySelector('[data-testid=\"tweetText\"]');"
-                        "    var text=textEl?textEl.textContent:'';"
-                        "    var authorEl=article.querySelector('[data-testid=\"User-Name\"] a');"
-                        "    var author=authorEl?authorEl.textContent:'';"
-                        "    var timeEl=article.querySelector('time');"
-                        "    var date=timeEl?timeEl.getAttribute('datetime'):'';"
-                        "    var linkEl=article.querySelector('a[href*=\"/status/\"]');"
-                        "    var replyUrl=linkEl?linkEl.href:'';"
-                        "    var likesEl=article.querySelector('[data-testid=\"like\"]');"
-                        "    var likes=likesEl?likesEl.textContent:'0';"
-                        "    replies.push({author:author,text:text,date:date,reply_url:replyUrl,likes:likes,parent_tweet:'%1'});"
-                        "    article.querySelectorAll('img[src*=\"pbs.twimg.com/media\"]').forEach(function(img){"
-                        "      mediaUrls.push(img.src.replace(/&name=\\w+/,'&name=orig'));"
-                        "    });"
-                        "  });"
-                        "  window.scrollBy(0, window.innerHeight * 2);"
-                        "  return JSON.stringify({replies:replies,media:mediaUrls});"
-                        "})()"
-                    ).arg(parentUrl.replace("'", "\\'"));
-
-                    bv->page()->runJavaScript(js, [state, collectedReplies, mediaUrls, processedUrls, this, platform](const QVariant &result) {
-                        QJsonObject data = QJsonDocument::fromJson(result.toString().toUtf8()).object();
-                        QJsonArray replies = data["replies"].toArray();
-                        QJsonArray media = data["media"].toArray();
-
-                        int newReplies = 0;
-                        for (const auto &r : replies) {
-                            QJsonObject reply = r.toObject();
-                            QString rUrl = reply["reply_url"].toString();
-                            if (rUrl.isEmpty() || processedUrls->contains(rUrl)) continue;
-                            processedUrls->insert(rUrl);
-                            collectedReplies->append(reply);
-                            newReplies++;
-                        }
-
-                        for (const auto &m : media) {
-                            QString url = m.toString();
-                            if (!url.isEmpty()) mediaUrls->insert(url);
-                        }
-
-                        if (newReplies > 0) {
-                            (*state)["commentCount"] = (*state)["commentCount"].toInt() + newReplies;
-                            (*state)["mediaCount"] = mediaUrls->size();
-                        }
-                    });
-                }
-            });
-
-            QTimer::singleShot(3000, this, [timer]() { timer->start(); });
-        }, Qt::QueuedConnection);
-        // thread_comments 분기는 자체 비동기 체인 — 30분 안전망 acquire에 맡긴다.
-        // (이 분기에서 release하지 않으면 워커가 30분 후에 타임아웃으로 풀린다)
-        if (!crawlDone->tryAcquire(1, 30 * 60 * 1000)) {
-            log("웹 크롤(thread_comments) 30분 타임아웃", "warning", platform);
-        }
-        return;
-    }
-
-    // 메인 스레드에서 브라우저 조작 — QWebEngine은 메인 스레드에서만 사용 가능
-    QMetaObject::invokeMethod(this, [this, crawlDone, targetUrl, platform, savePath, config]() {
-        auto *bv = m_window->browserView();
-        if (!bv) {
-            log("브라우저를 사용할 수 없습니다", "error", platform);
-            crawlDone->release();
-            return;
-        }
-
-        // ★ 로그인 쿠키 주입 — 익명 크롤은 로그인 필요한 컨텐츠를 못 보니까
-        //   계정에 저장된 auth_token/sessionId/cookie를 브라우저 쿠키 스토어에 박는다.
-        auto *profile = bv->page()->profile();
-        auto *cookieStore = profile->cookieStore();
-        auto setCookie = [&](const QString &name, const QString &val,
-                              const QString &domain, const QString &path = "/") {
-            if (val.isEmpty()) return;
-            QNetworkCookie ck(name.toUtf8(), val.toUtf8());
-            ck.setDomain(domain);
-            ck.setPath(path);
-            ck.setSecure(true);
-            ck.setHttpOnly(false);
-            cookieStore->setCookie(ck);
-        };
-
-        // accounts 배열 첫 번째 또는 단일 필드에서 가져옴
-        QJsonObject acct;
-        QJsonArray accs = config["accounts"].toArray();
-        if (!accs.isEmpty()) acct = accs[0].toObject();
-
-        int injectedCount = 0;
-        if (platform == "twitter") {
-            QString authTok = acct["auth_token"].toString();
-            QString ct0 = acct["ct0"].toString();
-            if (!authTok.isEmpty()) {
-                setCookie("auth_token", authTok, ".x.com");
-                setCookie("auth_token", authTok, ".twitter.com");
-                injectedCount++;
-            }
-            if (!ct0.isEmpty()) {
-                setCookie("ct0", ct0, ".x.com");
-                setCookie("ct0", ct0, ".twitter.com");
-                injectedCount++;
-            }
-        } else if (platform == "instagram") {
-            QString sid = acct["sessionId"].toString();
-            if (sid.isEmpty()) sid = config["sessionId"].toString();
-            if (!sid.isEmpty()) {
-                setCookie("sessionid", sid, ".instagram.com");
-                injectedCount++;
-            }
-        } else if (platform == "pixiv") {
-            QString sid = acct["sessionId"].toString();
-            if (!sid.isEmpty()) {
-                setCookie("PHPSESSID", sid, ".pixiv.net");
-                injectedCount++;
-            }
-        } else if (platform == "asked" || platform == "spinspin") {
-            // 사용자가 브라우저에서 추출한 raw Cookie 문자열을 통째로 파싱
-            QString rawCookie = acct["cookie"].toString();
-            if (rawCookie.isEmpty()) rawCookie = config["cookie"].toString();
-            if (!rawCookie.isEmpty()) {
-                QString domain = (platform == "asked") ? ".asked.kr" : ".spin-spin.com";
-                for (const QString &part : rawCookie.split(';', Qt::SkipEmptyParts)) {
-                    int eq = part.indexOf('=');
-                    if (eq <= 0) continue;
-                    QString name = part.left(eq).trimmed();
-                    QString val = part.mid(eq + 1).trimmed();
-                    setCookie(name, val, domain);
-                    injectedCount++;
-                }
-            }
-        }
-        // bluesky는 핸들/패스워드 → API로 로그인하므로 쿠키 주입 불가
-        // tumblr는 API key 기반이므로 쿠키 불필요
-
-        if (injectedCount > 0) {
-            log(QString("로그인 쿠키 %1개 주입 (%2)").arg(injectedCount).arg(platform),
-                "success", platform);
-        } else {
-            log("로그인 쿠키 없음 — 익명 크롤로 진행 (계정 추가하면 로그인된 페이지 받음)",
-                "warning", platform);
-        }
-
-        // 브라우저 표시 + 네비게이션 (쿠키 주입 후 약간 대기 — cookieStore는 비동기)
-        showBrowser(true);
-        QTimer::singleShot(injectedCount > 0 ? 500 : 0, this, [bv, targetUrl]() {
-            bv->load(QUrl(targetUrl));
-        });
-
-        int maxCount = config["count"].toInt(0);
-        int scrollCount = 0;
-        int maxScrolls = maxCount > 0 ? maxCount / 5 + 50 : 500;  // 예상 스크롤 횟수
-
-        // 페이지 로드 완료 후 자동 스크롤 시작
-        auto *scrollTimer = new QTimer(this);
-        scrollTimer->setInterval(2000);  // 2초 간격 스크롤
-
-        auto *mediaUrls = new QSet<QString>();
-
-        connect(scrollTimer, &QTimer::timeout, this, [=]() mutable {
-            if (!platformRunning(platform) || scrollCount >= maxScrolls) {
-                scrollTimer->stop();
-                scrollTimer->deleteLater();
-
-                // 수집된 미디어 다운로드
-                log(QString("스크롤 완료 — %1개 미디어 URL 발견").arg(mediaUrls->size()), "success", platform);
-
-                // 플랫폼별 저장 경로 (캡쳐도 여기에 저장)
-                QString platformDir = savePath + "/" + platform;
-                QString target = config["target"].toString();
-                if (target.isEmpty()) target = config["username"].toString();
-                QString userDir = platformDir + "/" + sanitizeFilename(target, 50);
-                QDir().mkpath(userDir);
-
-                // ★ 브라우저 렌더된 HTML을 그대로 저장 (HTTP GET이 아니라 toHtml)
-                //   HTTP 기반 capturePageHtml은 JS shell만 받아서 skip하던 버그 회피
-                bv->page()->toHtml([userDir, target, targetUrl, this, platform](const QString &renderedHtml) {
-                    if (renderedHtml.isEmpty()) {
-                        log("브라우저 HTML 캡쳐 실패 (빈 응답)", "warning", platform);
-                        return;
-                    }
-                    QString capturesDir = userDir + "/captures";
-                    QString safeTitle = sanitizeFilename(target, 60);
-                    QString saved = FileHelper::capturePageHtmlFromContent(
-                        capturesDir, targetUrl, safeTitle, renderedHtml,
-                        nullptr, QMap<QString, QString>());
-                    if (!saved.isEmpty()) {
-                        log(QString("✅ 페이지 캡쳐 저장: %1 (%2KB)")
-                            .arg(QFileInfo(saved).fileName())
-                            .arg(renderedHtml.size() / 1024), "success", platform);
-                    } else {
-                        log("페이지 캡쳐 저장 실패", "warning", platform);
-                    }
-                });
-
-                if (!mediaUrls->isEmpty()) {
-                    int downloaded = 0;
-                    HttpClient http;
-                    http.setRunFlag(runFlag(platform).get());  // 중지 시 즉시 abort
-                    for (const QString &url : *mediaUrls) {
-                        if (!platformRunning(platform)) break;
-                        QString filename = QUrl(url).fileName();
-                        if (filename.isEmpty() || filename.length() > 100)
-                            filename = QString("media_%1").arg(downloaded + 1);
-                        // 확장자 보정
-                        if (!filename.contains('.')) {
-                            if (url.contains(".jpg") || url.contains("format=jpg")) filename += ".jpg";
-                            else if (url.contains(".png")) filename += ".png";
-                            else if (url.contains(".mp4")) filename += ".mp4";
-                            else if (url.contains(".webp")) filename += ".webp";
-                            else filename += ".jpg";
-                        }
-                        QString filePath = userDir + "/" + filename;
-                        if (QFile::exists(filePath)) continue;
-
-                        if (http.downloadFile(url, filePath)) {
-                            FileHelper::setDownloadMeta(filePath, url);
-                            downloaded++;
-                            updateStats(downloaded, mediaUrls->size(),
-                                QString("다운로드 %1/%2").arg(downloaded).arg(mediaUrls->size()), platform);
-                        }
-                    }
-                    log(QString("✅ 웹 크롤 완료: %1개 다운로드").arg(downloaded), "success", platform);
-                }
-
-                delete mediaUrls;
-                crawlDone->release();  // ★ 워커 스레드 unblock — 멀티타겟 큐가 다음 대상으로 진행
-                return;
-            }
-
-            scrollCount++;
-            updateStats(mediaUrls->size(), scrollCount,
-                QString("스크롤 %1/%2").arg(scrollCount).arg(maxScrolls), platform);
-
-            // 현재 페이지에서 미디어 URL 추출 + 스크롤
-            QString extractJs;
-            if (platform == "twitter") {
-                extractJs =
-                    "(function(){"
-                    "  var urls=[];"
-                    "  document.querySelectorAll('img[src*=\"pbs.twimg.com/media\"]').forEach(function(i){"
-                    "    var u=i.src.replace(/&name=\\w+/,'&name=orig').replace(/name=\\w+/,'name=orig');"
-                    "    urls.push(u);"
-                    "  });"
-                    "  document.querySelectorAll('video source, video[src]').forEach(function(v){"
-                    "    if(v.src) urls.push(v.src);"
-                    "  });"
-                    "  window.scrollBy(0, window.innerHeight * 2);"
-                    "  return JSON.stringify(urls);"
-                    "})()";
-            } else if (platform == "bluesky") {
-                extractJs =
-                    "(function(){"
-                    "  var urls=[];"
-                    "  document.querySelectorAll('img[src*=\"cdn.bsky.app\"]').forEach(function(i){"
-                    "    urls.push(i.src);"
-                    "  });"
-                    "  document.querySelectorAll('video source, video[src]').forEach(function(v){"
-                    "    if(v.src) urls.push(v.src);"
-                    "  });"
-                    "  window.scrollBy(0, window.innerHeight * 2);"
-                    "  return JSON.stringify(urls);"
-                    "})()";
-            } else if (platform == "instagram") {
-                extractJs =
-                    "(function(){"
-                    "  var urls=[];"
-                    "  document.querySelectorAll('img[src*=\"cdninstagram\"], img[src*=\"scontent\"]').forEach(function(i){"
-                    "    if(i.width>100) urls.push(i.src);"
-                    "  });"
-                    "  document.querySelectorAll('video source, video[src]').forEach(function(v){"
-                    "    if(v.src) urls.push(v.src);"
-                    "  });"
-                    "  window.scrollBy(0, window.innerHeight * 2);"
-                    "  return JSON.stringify(urls);"
-                    "})()";
-            } else if (platform == "pixiv") {
-                extractJs =
-                    "(function(){"
-                    "  var urls=[];"
-                    "  document.querySelectorAll('img[src*=\"i.pximg.net\"]').forEach(function(i){"
-                    "    var u=i.src.replace('/c/','/img-original/').replace(/_master\\d+/,'');"
-                    "    urls.push(i.src);"
-                    "  });"
-                    "  document.querySelectorAll('a[href*=\"/artworks/\"]').forEach(function(a){"
-                    "    urls.push('ARTWORKS:'+a.href);"
-                    "  });"
-                    "  window.scrollBy(0, window.innerHeight * 2);"
-                    "  return JSON.stringify(urls);"
-                    "})()";
-            } else if (platform == "asked") {
-                // asked.kr: 프로필 아바타 + 질문/답변 안의 이미지/동영상
-                extractJs =
-                    "(function(){"
-                    "  var urls=[];"
-                    "  document.querySelectorAll('img').forEach(function(i){"
-                    "    var s=i.src||i.dataset.src||'';"
-                    "    if(!s||s.startsWith('data:')) return;"
-                    "    if(s.includes('asked') || s.includes('cdn') || s.includes('cloudfront') || "
-                    "       s.includes('amazonaws') || s.includes('googleusercontent') || "
-                    "       s.includes('cloudinary') || s.includes('imgix') || "
-                    "       (i.naturalWidth>120 && i.naturalHeight>120))"
-                    "      urls.push(s);"
-                    "  });"
-                    "  document.querySelectorAll('video source, video[src]').forEach(function(v){"
-                    "    if(v.src) urls.push(v.src);"
-                    "  });"
-                    "  window.scrollBy(0, window.innerHeight * 2);"
-                    "  return JSON.stringify(urls);"
-                    "})()";
-            } else {
-                extractJs =
-                    "(function(){"
-                    "  var urls=[];"
-                    "  document.querySelectorAll('img[src], video source, video[src], a[href$=\".png\"], a[href$=\".jpg\"]').forEach(function(e){"
-                    "    urls.push(e.src||e.href);"
-                    "  });"
-                    "  window.scrollBy(0, window.innerHeight * 2);"
-                    "  return JSON.stringify(urls);"
-                    "})()";
-            }
-
-            bv->page()->runJavaScript(extractJs, [mediaUrls, this, platform](const QVariant &result) {
-                QJsonArray urls = QJsonDocument::fromJson(result.toString().toUtf8()).array();
-                int newCount = 0;
-                for (const auto &u : urls) {
-                    QString url = u.toString();
-                    if (!url.isEmpty() && !url.startsWith("data:") && !mediaUrls->contains(url)) {
-                        mediaUrls->insert(url);
-                        newCount++;
-                    }
-                }
-                if (newCount > 0) {
-                    log(QString("  +%1 URL (총 %2)").arg(newCount).arg(mediaUrls->size()), "info", platform);
-                }
-            });
-        });
-
-        // 3초 후 스크롤 시작 (페이지 로드 대기)
-        QTimer::singleShot(3000, this, [scrollTimer]() {
-            scrollTimer->start();
-        });
-
-    }, Qt::QueuedConnection);
-
-    // ★ 워커 스레드 차단 — 메인 스레드의 비동기 체인이 crawlDone->release()를 부를 때까지.
-    //    이게 없으면 워커가 즉시 리턴 → 중지 플래그 false → 메인 스레드의 scrollTimer 첫 tick에
-    //    "!platformRunning" 분기로 빠져 아무 작업도 안 됨 (다중대상 1개도 다운 안 되던 원인).
-    //    안전망: 30분 후 강제 풀림 (페이지가 영구히 멎으면 멀티타겟 큐가 막히는 것 방지)
-    if (!crawlDone->tryAcquire(1, 30 * 60 * 1000)) {
-        log("웹 크롤 30분 타임아웃 — 워커 스레드 강제 풀림", "warning", platform);
-    }
-}
-
-// ───────────────────────────────────────────────────────────
-// 실제 Chrome (CDP) 모드 — config["method"] == "chrome"
-// ───────────────────────────────────────────────────────────
-//
-// 임베디드 QWebEngine은 navigator.webdriver / 자동화 시그널로 차단되는
-// 사이트가 늘어났다. 사용자의 실제 Chrome 브라우저를 CDP로 조종하면
-// 사용자 쿠키/로그인/익스텐션을 그대로 사용하므로 사람으로 인식된다.
-//
-// config:
-//   target / url   — 수집 대상
-//   path           — 저장 경로
-//   maxScrolls     — 스크롤 횟수 (기본 30)
-//   useUserProfile — true면 사용자 기본 Chrome 프로필 사용 (로그인 공유)
-//                    false면 임시 프로필 (기본값, 다른 Chrome과 충돌 방지)
-
-void HanishikiBackend::runRealChromeCollection(const QJsonObject &config)
-{
-    // ★ 워커 스레드를 차단하기 위한 세마포어.
-    //    다중대상 시나리오에서 비동기 체인이 끝나기 전에 워커 스레드가 리턴하면
-    //    상위 QThread가 "Done" 시그널을 쏴서 큐가 다음 대상으로 넘어감 → 다음
-    //    Chrome 세션이 m_realChrome을 덮어씀 → 1번째 세션이 잘림.
-    //    체인 끝(또는 stop 요청)에서 done.release()로 풀어준다.
-    auto done = std::make_shared<QSemaphore>(0);
-
-    QMetaObject::invokeMethod(this, [this, config, done]() {
-        QString platform = config["platform"].toString();
-        QString target = config["target"].toString();
-        QString savePath = config["path"].toString();
-        if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
-
-        // URL 생성 (runWebCrawlCollection과 동일한 패턴)
-        QString targetUrl;
-        if (platform == "twitter") targetUrl = "https://x.com/" + target;
-        else if (platform == "bluesky") {
-            targetUrl = target.contains("bsky.app") ? target : "https://bsky.app/profile/" + target;
-        }
-        else if (platform == "asked") {
-            targetUrl = target.contains("asked.kr") ? target : "https://asked.kr/" + target;
-        }
-        else if (platform == "instagram") targetUrl = "https://www.instagram.com/" + target + "/";
-        else if (platform == "pixiv") targetUrl = "https://www.pixiv.net/users/" + target;
-        else if (platform == "tumblr") targetUrl = "https://" + target + ".tumblr.com/";
-        else if (platform == "spinspin") {
-            targetUrl = target.contains("spin-spin.com") ? target : "https://spin-spin.com/" + target;
-        }
-        else targetUrl = target;  // 임의 URL
-
-        if (targetUrl.isEmpty()) {
-            log("실제 Chrome: URL 생성 실패", "error", platform);
-            done->release();
-            return;
-        }
-
-        QString userDir = savePath + "/" + platform + "/" + sanitizeFilename(target, 50);
-        QString capturesDir = userDir + "/captures";
-        QString mediaDir = userDir + "/media";
-        QString apiRespDir = userDir + "/api_responses";
-        QDir().mkpath(capturesDir);
-        QDir().mkpath(mediaDir);
-        QDir().mkpath(apiRespDir);
-
-        log("═══ 실제 Chrome 모드 ═══", "success", platform);
-        log("URL: " + targetUrl, "info", platform);
-        log("저장: " + userDir, "info", platform);
-
-        if (m_realChrome) { m_realChrome->stop(); m_realChrome->deleteLater(); m_realChrome = nullptr; }
-        m_realChrome = new RealChromeCrawler(this, this);
-
-        // ★ useUserProfile=true 인데 사용자 Chrome 이미 실행 중이면 락 충돌 → CDP 응답 없음.
-        //   감지 후 자동으로 펜/체르노빌 전용 프로필로 fallback.
-        bool useUP = config["useUserProfile"].toBool(false);
-#ifdef Q_OS_MACOS
-        if (useUP) {
-            QProcess pgrep;
-            pgrep.start("/bin/sh", {"-c", "pgrep -f 'Google Chrome.app/Contents/MacOS/Google Chrome' | head -1"});
-            pgrep.waitForFinished(2000);
-            QString out = QString::fromUtf8(pgrep.readAllStandardOutput()).trimmed();
-            if (!out.isEmpty()) {
-                log("⚠ 사용자 Chrome 이미 실행 중 — 락 충돌 회피 위해 전용 프로필로 자동 전환", "warning", platform);
-                log("  (사용자 본인 프로필 쓰려면 Chrome 완전 종료 후 다시 시작)", "info", platform);
-                useUP = false;
-            }
-        }
-#endif
-        m_realChrome->setUseUserProfile(useUP);
-        m_realChrome->setResponseSaveDir(apiRespDir);
-
-        int maxScrolls = config["maxScrolls"].toInt(30);
-        QString platformCopy = platform;
-        QString targetCopy = target;
-        QString userDirCopy = userDir;
-        QString capturesDirCopy = capturesDir;
-        QString mediaDirCopy = mediaDir;
-        QString targetUrlCopy = targetUrl;
-
-        // ★ 플랫폼별 로그인 쿠키 추출 — Chrome 시작 후 navigate 전 주입
-        QJsonArray loginCookies;
-        auto pushCookie = [&](const QString &name, const QString &val, const QString &domain) {
-            if (val.isEmpty()) return;
-            QJsonObject c;
-            c["name"] = name; c["value"] = val; c["domain"] = domain;
-            c["path"] = "/"; c["secure"] = true; c["httpOnly"] = false;
-            loginCookies.append(c);
-        };
-        QJsonArray accs = config["accounts"].toArray();
-        QJsonObject acct = accs.isEmpty() ? QJsonObject() : accs[0].toObject();
-        if (platform == "twitter") {
-            QString at = acct["auth_token"].toString();
-            QString ct0 = acct["ct0"].toString();
-            pushCookie("auth_token", at, ".x.com");
-            pushCookie("auth_token", at, ".twitter.com");
-            pushCookie("ct0", ct0, ".x.com");
-            pushCookie("ct0", ct0, ".twitter.com");
-        } else if (platform == "instagram") {
-            QString sid = acct["sessionId"].toString();
-            if (sid.isEmpty()) sid = config["sessionId"].toString();
-            pushCookie("sessionid", sid, ".instagram.com");
-        } else if (platform == "pixiv") {
-            QString sid = acct["sessionId"].toString();
-            if (sid.isEmpty()) sid = config["sessionId"].toString();
-            pushCookie("PHPSESSID", sid, ".pixiv.net");
-        } else if (platform == "asked" || platform == "spinspin") {
-            QString rawCookie = acct["cookie"].toString();
-            if (rawCookie.isEmpty()) rawCookie = config["cookie"].toString();
-            QString domain = (platform == "asked") ? ".asked.kr" : ".spin-spin.com";
-            for (const QString &part : rawCookie.split(';', Qt::SkipEmptyParts)) {
-                int eq = part.indexOf('=');
-                if (eq <= 0) continue;
-                pushCookie(part.left(eq).trimmed(), part.mid(eq + 1).trimmed(), domain);
-            }
-        }
-
-        // ★ 여기는 메인 스레드다 — 수집 워커에 걸어 둔 thread_local 프록시가 없다.
-        //   start() 안에서 중계기를 만들어 --proxy-server 인자를 짓기 때문에,
-        //   그 전에 이 스레드에도 같은 계정 프록시를 걸어야 한다.
-        //   인자를 다 지은 뒤(=start 반환 뒤) 곧바로 지운다 — 메인 스레드에 남기면
-        //   앱의 다른 통신까지 그 계정 프록시를 타게 된다.
-        struct MainProxyScope {
-            bool on = false;
-            ~MainProxyScope() { if (on) Common::clearThreadProxy(); }
-        } _mainProxy;
-        m_realChromeProxyProfile = QJsonObject();
-        {
-            QString ph; int pp = 0;
-            if (applyAccountProxyToCurrentThread(this, config, &ph, &pp, nullptr, &m_realChromeProxyProfile)) {
-                _mainProxy.on = true;
-                log(QString("🔒 Chrome 도 %1:%2 로 내보냅니다").arg(ph).arg(pp), "info", platform);
-            }
-        }
-
-        m_realChrome->start([this, done, platformCopy, targetCopy, userDirCopy, capturesDirCopy,
-                              mediaDirCopy, targetUrlCopy, maxScrolls, loginCookies](bool ok) {
-            if (!ok) {
-                log("실제 Chrome 시작 실패 — Chrome/Edge가 설치돼있는지 확인", "error", platformCopy);
-                updateStats(0, 0, "오류", platformCopy);
-                done->release();
-                return;
-            }
-            // 쿠키 주입 (있으면) → 그 후 navigate
-            auto afterCookies = [this, done, platformCopy, targetCopy, userDirCopy, capturesDirCopy,
-                                  mediaDirCopy, targetUrlCopy, maxScrolls]() {
-                m_realChrome->navigate(targetUrlCopy, [this, done, platformCopy, targetCopy, userDirCopy,
-                                                         capturesDirCopy, mediaDirCopy,
-                                                         targetUrlCopy, maxScrolls](bool navOk) {
-                if (!navOk) {
-                    log("페이지 이동 실패", "error", platformCopy);
-                    done->release();
-                    return;
-                }
-                log("페이지 로드 시작 — 5초 대기", "info", platformCopy);
-                QTimer::singleShot(5000, this, [this, done, platformCopy, targetCopy, userDirCopy,
-                                                 capturesDirCopy, mediaDirCopy,
-                                                 targetUrlCopy, maxScrolls]() {
-                    if (!m_realChrome) { done->release(); return; }
-
-                    auto scrollCounter = std::make_shared<int>(0);
-                    auto prevHeight = std::make_shared<int>(0);
-                    auto scrollLoop = std::make_shared<std::function<void()>>();
-                    *scrollLoop = [this, done, scrollLoop, scrollCounter, prevHeight,
-                                    platformCopy, targetCopy, userDirCopy, capturesDirCopy,
-                                    mediaDirCopy, targetUrlCopy, maxScrolls]() {
-                        if (!platformRunning(platformCopy) || *scrollCounter >= maxScrolls) {
-                            // 스크롤 종료 → HTML 캡쳐 + 미디어 추출
-                            log(QString("스크롤 완료 (%1회)").arg(*scrollCounter), "success", platformCopy);
-                            m_realChrome->getRenderedHtml([this, done, platformCopy, targetCopy, capturesDirCopy,
-                                                            mediaDirCopy, userDirCopy, targetUrlCopy](const QString &html) {
-                                if (html.isEmpty()) {
-                                    log("HTML 캡쳐 실패", "warning", platformCopy);
-                                } else {
-                                    QString fname = sanitizeFilename(targetCopy, 60) + ".html";
-                                    QString path = capturesDirCopy + "/" + fname;
-                                    QFile f(path);
-                                    if (f.open(QIODevice::WriteOnly)) {
-                                        f.write(html.toUtf8());
-                                        f.close();
-                                        log(QString("✅ 페이지 캡쳐: %1 (%2KB)").arg(fname).arg(html.size() / 1024),
-                                            "success", platformCopy);
-                                    }
-                                }
-                                QString mediaJs = R"JS(
-                                    (function(){
-                                        var urls = [];
-                                        document.querySelectorAll('img').forEach(function(im){
-                                            var s = im.src || im.dataset.src || '';
-                                            if (!s || s.startsWith('data:')) return;
-                                            s = s.replace(/&name=\w+/, '&name=orig')
-                                                 .replace(/\?name=\w+/, '?name=orig');
-                                            if (im.naturalWidth > 100 || s.includes('media')) urls.push(s);
-                                        });
-                                        document.querySelectorAll('video source, video[src]').forEach(function(v){
-                                            if (v.src) urls.push(v.src);
-                                        });
-                                        return JSON.stringify([...new Set(urls)]);
-                                    })();
-                                )JS";
-                                m_realChrome->evaluate(mediaJs, [this, done, platformCopy, mediaDirCopy](const QJsonValue &v) {
-                                    QJsonArray urls = QJsonDocument::fromJson(v.toString().toUtf8()).array();
-                                    if (urls.isEmpty()) {
-                                        log("미디어 URL 없음", "warning", platformCopy);
-                                        updateStats(0, 0, "완료", platformCopy);   // 'Done' 은 판 끝 정리가 보낸다 — 둘이면 일괄이 대상을 건너뛴다
-                                        done->release();
-                                        return;
-                                    }
-                                    // ★ 여기는 메인 스레드다(CDP 콜백) — 계정 프록시가 안 보인다. 그대로 두면 Chrome 은
-                                    //   계정 출구로, 미디어는 이 컴퓨터의 회선으로 나가 한 세션이 두 IP 가 됐다.
-                                    //   HttpClient 를 만드는 동안만 이 스레드에 계정 출구를 건다(생성자가 그때 읽는다) —
-                                    //   곧바로 풀어 메인 스레드의 다른 통신은 타지 않게.
-                                    const QJsonObject mp = m_realChromeProxyProfile;
-                                    if (!mp.isEmpty())
-                                        Common::setThreadProxy(true, mp["host"].toString(), mp["port"].toInt(),
-                                                               mp["user"].toString(), mp["pass"].toString(),
-                                                               mp["type"].toString());
-                                    HttpClient http;
-                                    if (!mp.isEmpty()) Common::clearThreadProxy();
-                                    http.setRunFlag(runFlag(platformCopy).get());
-                                    int dl = 0;
-                                    for (int i = 0; i < urls.size(); ++i) {
-                                        if (!platformRunning(platformCopy)) break;
-                                        QString url = urls[i].toString();
-                                        if (url.isEmpty()) continue;
-                                        QString fn = QUrl(url).fileName();
-                                        if (fn.isEmpty() || fn.length() > 100) fn = QString("media_%1").arg(dl + 1);
-                                        if (!fn.contains('.')) fn += ".jpg";
-                                        QString fp = mediaDirCopy + "/" + fn;
-                                        if (QFile::exists(fp)) continue;
-                                        if (http.downloadFile(url, fp)) {
-                                            FileHelper::setDownloadMeta(fp, url);
-                                            dl++;
-                                            updateStats(dl, urls.size(),
-                                                QString("다운로드 %1/%2").arg(dl).arg(urls.size()), platformCopy);
-                                        }
-                                    }
-                                    log(QString("✅ 실제 Chrome 완료: 미디어 %1개").arg(dl), "success", platformCopy);
-                                    updateStats(dl, urls.size(), "완료", platformCopy);   // 'Done' 은 판 끝 정리가 보낸다 — 둘이면 일괄이 대상을 건너뛴다
-                                    done->release();
-                                });
-                            });
-                            return;
-                        }
-
-                        m_realChrome->evaluate("document.body.scrollHeight", [this, scrollLoop, scrollCounter,
-                                                  prevHeight, platformCopy, maxScrolls](const QJsonValue &v) {
-                            int h = v.toInt();
-                            *prevHeight = h;
-                            m_realChrome->scrollToBottom([this, scrollLoop, scrollCounter, prevHeight,
-                                                           platformCopy, maxScrolls]() {
-                                (*scrollCounter)++;
-                                updateStats(0, 0, QString("스크롤 %1/%2").arg(*scrollCounter).arg(maxScrolls),
-                                    platformCopy);
-                                QTimer::singleShot(2000, this, [scrollLoop]() { (*scrollLoop)(); });
-                            });
-                        });
-                    };
-                    (*scrollLoop)();
-                });
-            });
-            };  // close afterCookies lambda
-            // 쿠키 있으면 주입 후 afterCookies, 없으면 바로 afterCookies
-            if (!loginCookies.isEmpty()) {
-                log(QString("로그인 쿠키 주입 (%1개)").arg(loginCookies.size()), "info", platformCopy);
-                m_realChrome->setCookies(loginCookies, [afterCookies](bool){ afterCookies(); });
-            } else {
-                afterCookies();
-            }
-        });
-    }, Qt::QueuedConnection);
-
-    // ★ 워커 스레드 차단 — 메인 스레드의 비동기 체인이 done->release()를 호출할 때까지 대기.
-    //    체인이 stop / 에러 / 정상완료 모두 release를 부른다 (탈출 보장).
-    //    안전망: 30분 타임아웃 (Chrome이 멎거나 사용자가 stop 안 할 때 영구 hang 방지)
-    if (!done->tryAcquire(1, 30 * 60 * 1000)) {
-        log("실제 Chrome 모드 30분 타임아웃 — 강제 종료", "warning", config["platform"].toString());
-        QMetaObject::invokeMethod(this, [this]() {
-            if (m_realChrome) m_realChrome->stop();
-        }, Qt::QueuedConnection);
-    }
-    // 다음 collector가 새 m_realChrome을 만들 수 있도록 메인 스레드에서 정리
-    QMetaObject::invokeMethod(this, [this]() {
-        if (m_realChrome) {
-            m_realChrome->stop();
-            m_realChrome->deleteLater();
-            m_realChrome = nullptr;
-        }
-    }, Qt::QueuedConnection);
-}
-
 // ===== Collection Runners =====
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -10661,7 +10843,11 @@ bool HanishikiBackend::downloadSpaceUrl(const QString &urlIn, const QString &out
     }
     // 위 후보가 모두 없으면 --ffmpeg-location 생략 → PATH(bundledProcessEnv 에 homebrew 포함) 에서 탐색.
     args << "--embed-metadata"
+#ifdef Q_OS_LINUX
+         << "-o" << (outDir + "/%(title).200B [%(id)s].%(ext)s")      // 이름 한 칸은 255 '바이트' 까지다 — 한글 · 일본어 180글자는 넘친다
+#else
          << "-o" << (outDir + "/%(title).180s [%(id)s].%(ext)s")
+#endif
          << url;
 
     log(QString("🎙️ 스페이스 다운로드: %1").arg(url), "info", "twitter");
@@ -10718,28 +10904,25 @@ void HanishikiBackend::runTwitterSpace(const QJsonObject &config)
         return;
     }
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     if (savePath.isEmpty()) { log("저장 경로가 없습니다.", "error", "twitter"); return; }
+    if (!diskThere(savePath)) { log(QString("저장할 디스크가 연결되어 있지 않습니다: %1").arg(savePath), "error", "twitter"); return; }
+    namesForDisk(savePath, "twitter");
     downloadSpaceUrl(url, savePath + "/twitter/spaces");
 }
 
 void HanishikiBackend::runTwitterCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("twitter"), this, "twitter");
+    CollectionGuard _cg(platformSem("twitter"), this, "twitter", config);
+    if (!_cg.ok) return;
     // ★ 스페이스(오디오 라이브) — twikit 경로가 아니라 yt-dlp 로 직접 다운로드
     if (config["type"].toString() == "space") {
         runTwitterSpace(config);
         return;
     }
     setIntegrityActiveForPlatform("twitter", config["integrityCheck"].toBool(false));
-    // 실제 Chrome (CDP) 모드 — 사이트 봇 차단 회피
-    if (config["method"].toString() == "chrome") {
+    if (viaRealChrome(config)) {
         runRealChromeCollection(config);
-        return;
-    }
-    // 임베디드 웹 크롤 모드
-    if (config["method"].toString() == "web") {
-        runWebCrawlCollection(config);
         return;
     }
 
@@ -10747,7 +10930,7 @@ void HanishikiBackend::runTwitterCollection(const QJsonObject &config)
     // 임시파일 — 사용자 임시 디스크 우선, 없으면 저장 경로 안 .abiwa_tmp
     //   (사용자가 빠른 SSD 를 임시 디스크로 지정했으면 그것 사용 — NAS write 회피)
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     QString tempDir;
     QString userTmp = m_config ? m_config->tempDir() : QString();
     if (!userTmp.isEmpty() && QDir(userTmp).exists()) {
@@ -10764,9 +10947,7 @@ void HanishikiBackend::runTwitterCollection(const QJsonObject &config)
     const QString parallelKey = config["_parallelKey"].toString();
     if (!parallelKey.isEmpty()) {
         TwitterCollector localCollector(this);
-        // 이 병렬 키의 중지 플래그를 넘긴다 — startCollection 에서 true 로 세팅됨
-        if (!platformKnown(parallelKey)) setPlatformRunning(parallelKey, true);
-        localCollector.collect(enrichedConfig, *runFlag(parallelKey));
+        localCollector.collect(enrichedConfig, *runFlag(parallelKey));   // 이 줄의 깃발 — startCollection 이 올렸다
         return;
     }
 
@@ -10789,14 +10970,14 @@ void HanishikiBackend::runTwitterCollection(const QJsonObject &config)
     //     둘이 같이 있어야 맞다. 계정별 프록시(setThreadProxy)도 그때 이 워커 것으로 다시 읽힌다.
     //   ※ 이미 메인이면 BlockingQueued 로 부르면 그대로 멈춘다 — 나눠서 부른다.
     {
-        auto makeCollector = [this]() {
+        auto makeCollector = [this, enrichedConfig]() {
             delete m_twitterCollector;
             m_twitterCollector = new TwitterCollector(this);
+            m_lastConfig["twitter"] = enrichedConfig;   // 메인 스레드도 읽는 맵이다(새 트윗 확인 · 内閣会) — 여기서만 고친다
         };
         if (QThread::currentThread() == thread()) makeCollector();
         else QMetaObject::invokeMethod(this, makeCollector, Qt::BlockingQueuedConnection);
     }
-    m_lastConfig["twitter"] = enrichedConfig;
     m_twitterCollector->collect(enrichedConfig, *runFlag("twitter"));
     // 받은 것으로 '옛 트위터 보기' 페이지를 갱신한다(뒤에서 · 바뀐 계정만). 사용자가 단추를 누를 때
     //   처음부터 만들면 클라우드 보관 폴더에서는 계정마다 한참 걸린다.
@@ -10805,20 +10986,17 @@ void HanishikiBackend::runTwitterCollection(const QJsonObject &config)
 
 void HanishikiBackend::runBlueskyCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("bluesky"), this, "bluesky");
+    CollectionGuard _cg(platformSem("bluesky"), this, "bluesky", config);
+    if (!_cg.ok) return;
     setIntegrityActiveForPlatform("bluesky", config["integrityCheck"].toBool(false));
-    if (config["method"].toString() == "chrome") {
+    if (viaRealChrome(config)) {
         runRealChromeCollection(config);
-        return;
-    }
-    if (config["method"].toString() == "web") {
-        runWebCrawlCollection(config);
         return;
     }
 
     QJsonObject enrichedConfig = config;
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     QString tempDir;
     {
         QString userTmp = m_config ? m_config->tempDir() : QString();
@@ -10831,7 +11009,6 @@ void HanishikiBackend::runBlueskyCollection(const QJsonObject &config)
     const QString parallelKey = config["_parallelKey"].toString();
     if (!parallelKey.isEmpty()) {
         BlueskyCollector localCollector(this);
-        if (!platformKnown(parallelKey)) setPlatformRunning(parallelKey, true);
         localCollector.collect(enrichedConfig, *runFlag(parallelKey));
         return;
     }
@@ -10867,27 +11044,55 @@ static QJsonArray discordList(const QByteArray &raw)
     return QJsonArray();
 }
 
+// 이어 쓸 옛 엑셀의 줄을 읽는다. false = 그 이름에 쓰면 안 된다(읽지도, 옮기지도 못했다) — 부르는 쪽은 엑셀을 건너뛰고 판을 '오류' 로 끝낸다
+static bool takeOldRows(HanishikiBackend *b, const char *platform, const QString &path, int columns, QList<QStringList> *rows, const QString &sheet = QString())
+{
+    const ExcelWriter::OldTable t = ExcelWriter::takeOldTable(path, columns, sheet);
+    if (!t.safe) {
+        b->log(QString("엑셀을 읽지 못해 덮어쓰지 않습니다: %1 — 파일이 깨졌으면 다른 이름으로 옮겨 두고 다시 받으십시오").arg(path), "error", platform);
+        return false;
+    }
+    if (!t.setAside.isEmpty())
+        b->log(QString("전에 만든 엑셀을 읽지 못해 새로 만듭니다 — 그 파일은 「%1」 로 옮겨 두었습니다. 전에 적은 줄은 거기에 있습니다")
+                   .arg(QFileInfo(t.setAside).fileName()), "warning", platform);
+    *rows = t.rows;
+    return true;
+}
+
+// 받지 못한 그림 · 영상을 한 줄로 알린다. 그 때문에 판을 '오류' 로 보아야 하면 true
+static bool tellMissed(HanishikiBackend *b, const MediaTally &m, const char *platform, const QString &what = QStringLiteral("그림 · 영상"))
+{
+    if (m.missed() == 0) return false;
+    b->log(QStringLiteral("⚠ ") + m.words(what), m.failed() ? "error" : "warning", platform);
+    return m.failed();
+}
+
 void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("discord"), this, "discord");
-    if (config["method"].toString() == "chrome") {
-        runRealChromeCollection(config);
-        return;
+    // 하위 판('전체' 의 메시지 · 고정 메시지, 서버의 채널 하나)은 바깥 판이 쥔 자리를 함께 쓴다. ★ 예전엔 하위 판도 자리를 잡아, 동시 1개이거나
+    //   '전체' 줄 여럿이 함께 돌면 서로의 자리를 기다리며 영영 섰다(2026-12-24)
+    std::optional<CollectionGuard> _cg;
+    if (!config["_nested"].toBool(false)) {
+        _cg.emplace(platformSem("discord"), this, "discord", config);
+        if (!_cg->ok) return;
     }
-    if (config["method"].toString() == "web") {
-        runWebCrawlCollection(config);
+    if (viaRealChrome(config)) {
+        runRealChromeCollection(config);
         return;
     }
     QString token = config["token"].toString();
     QString channelId = config["channel"].toString();
     QString serverId = config["server"].toString();
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     int maxCount = config["count"].toInt(0); // 0 = 무제한
     bool downloadMedia = config["media"].toBool(true);
     bool saveExcel = config["excel"].toBool(true);
     bool downloadProfiles = config["profiles"].toBool(true);
     QString discordType = config["type"].toString("messages");
+    // 서버를 통째로 받을 때 채널마다 무엇을 받나. ★ 예전엔 '서버 전체' 로 바꾸며 잊어 늘 보통 메시지를 받았다 — 고정 메시지를 골라도, '전체' 의
+    //   둘째 판에서도. 같은 메시지를 두 번 받고 고정 메시지는 한 번도 받지 않았다(2026-12-24)
+    const QString kind = discordType == "pins" ? QStringLiteral("pins") : QStringLiteral("messages");
 
     // Adaptive delay system
     double dcDelay = 1.0;       // base delay
@@ -10909,68 +11114,99 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
         .arg(downloadProfiles ? "O" : "X")
         .arg(maxCount > 0 ? QString::number(maxCount) : "무제한"), "info", "discord");
 
-    HttpClient http;
-    http.setRunFlag(runFlag("discord").get());  // 중지 요청 시 진행 중 HTTP 즉시 abort
-
     // ── ALL: 전체 수집 (메시지 + 고정 메시지) ──
     if (discordType == "all") {
         log("═══ 전체 수집 모드 ═══", "success", "discord");
-        QStringList subTypes = {"messages", "pins"};
-        // ★ 하위 수집의 성패를 세어 둔다.
-        //   예전엔 runDiscordCollection() 이 void 라 하위가 전부 실패해도 결과를
-        //   보지 않고 마지막에 "전체 수집 완료!" 를 success 로 찍었다. 실제로
-        //   403 으로 한 건도 못 받은 채 '완료' 만 뜬 적이 있다. 아카이버에서
-        //   이건 가장 나쁜 고장이다 — 사용자가 받았다고 믿고 넘어가기 때문이다.
-        m_collectionErrorCount = 0;
-        for (int i = 0; i < subTypes.size(); ++i) {
-            if (!platformRunning("discord")) break;
-            log(QString("▶ [%1/%2] %3 수집...").arg(i+1).arg(subTypes.size()).arg(subTypes[i]), "info", "discord");
+        // ★ 하위 수집의 성패를 본다. 예전엔 하위가 전부 실패해도 마지막에 "전체 수집 완료!" 를 success 로 찍었다. 실제로 403 으로 한 건도
+        //   못 받은 채 '완료' 만 뜬 적이 있다. 아카이버에서 이건 가장 나쁜 고장이다 — 사용자가 받았다고 믿고 넘어가기 때문이다.
+        static const QList<QPair<QString, QString>> kParts = {
+            {QStringLiteral("messages"), QStringLiteral("메시지")}, {QStringLiteral("pins"), QStringLiteral("고정 메시지")}};
+        QStringList failedParts;
+        for (int i = 0; i < kParts.size(); ++i) {
+            if (!platformRunning("discord")) return;
+            log(QString("▶ [%1/%2] %3 수집...").arg(i + 1).arg(kParts.size()).arg(kParts[i].second), "info", "discord");
             QJsonObject subConfig = config;
-            subConfig["type"] = subTypes[i];
+            subConfig["type"] = kParts[i].first;
+            subConfig["_nested"] = true;
+            NestedRun part(kParts[i].first);
             runDiscordCollection(subConfig);
+            if (part.failed()) failedParts << kParts[i].second;
         }
-        if (m_collectionErrorCount > 0) {
-            log(QString("═══ 전체 수집 실패 — %1건이 오류로 끝났습니다 ═══")
-                    .arg(m_collectionErrorCount), "error", "discord");
-            updateStats(0, 0, "오류", "discord");
-        } else {
-            log("═══ 전체 수집 완료! ═══", "success", "discord");
-        }
+        if (!platformRunning("discord")) return;
+        if (failedParts.isEmpty()) log("═══ 전체 수집 완료! ═══", "success", "discord");
+        else log(QString("═══ 받지 못한 것이 있습니다: %1 — 까닭은 위에 적었습니다 ═══").arg(failedParts.join(", ")), "error", "discord");
+        updateStats(0, 0, "완료", "discord");   // 통째로 실패한 하위 판이 있으면 판은 '오류' 로 끝난다(RunTally)
         return;
     }
+
+    HttpClient http;
+    http.setRunFlag(runFlag("discord").get());  // 중지 요청 시 진행 중 HTTP 즉시 abort
+    QMap<QString, QString> apiHeaders;
+    apiHeaders["Authorization"] = token;
+    apiHeaders["Content-Type"] = "application/json";
+
+    // 디스코드에 한 번 묻는다. 잠시 멈추라고 하면(429) 그만큼 쉬고 다시, 끊겼거나 서버가 고장이면(5xx) 조금 뒤 한 번 더. 쉬는 동안에도 중지를 본다
+    auto askDiscord = [&](const QString &url, int leastWait = 5) -> HttpResponse {
+        for (int limited = 0, broken = 0;;) {
+            const HttpResponse r = http.get(url, apiHeaders);
+            if (!platformRunning("discord")) return r;
+            int wait = 0;
+            if (r.statusCode == 429 && ++limited <= 20) {
+                dcRateLimitHits++;
+                dcConsecutiveOk = 0;
+                dcDelay = qMin(dcDelay * 2.0, 15.0);
+                wait = qMax(static_cast<int>(std::ceil(r.json()["retry_after"].toDouble(30.0))), leastWait);
+                log(QString("⚠️ Rate Limit (%1回) - %2秒 대기 (適応ﾃﾞｨﾚｲ: %3秒)")
+                    .arg(dcRateLimitHits).arg(wait).arg(dcDelay, 0, 'f', 1), "warning", "discord");
+            } else if ((r.statusCode <= 0 || r.statusCode >= 500) && ++broken <= 1) {
+                wait = 2;
+            } else {
+                return r;
+            }
+            for (int s = wait; s > 0 && platformRunning("discord"); --s) {
+                updateStats(0, 0, QString("대기 %1s").arg(s), "discord");   // 0 · 0 = 센 수는 그대로
+                QThread::sleep(1);
+            }
+            if (!platformRunning("discord")) return r;
+        }
+    };
+    // 200 이어도 디스코드의 답이 아닐 수 있다(앞단의 안내 쪽 · 끊긴 몸). ★ 예전엔 그것을 '글 없음' 으로 읽고 '완료' 로 끝냈다
+    auto readable = [](const HttpResponse &r) { return r.isOk() && !QJsonDocument::fromJson(r.data).isNull(); };
+    auto reason = [](const HttpResponse &r) {
+        return r.isOk() ? QStringLiteral("디스코드가 읽을 수 없는 답을 주었습니다(HTTP %1)").arg(r.statusCode) : describeDiscordError(r);
+    };
+    // 이 판(또는 하위 판)을 실패로 끝낸다. 서버를 통째로 받을 때 볼 수 없는 채널은 흔한 일이라 판 전체의 실패로 세지 않는다 — 바깥 판이 이름을 모아 알린다
+    auto failRun = [&](const QString &what, const HttpResponse &r) {
+        const bool hidden = config["_inServer"].toBool(false) && (r.statusCode == 403 || r.statusCode == 404);
+        log(QString("%1: %2").arg(what, reason(r)), hidden ? "warning" : "error", "discord");
+        if (RunTally *run = RunTally::here(); run && hidden) run->forgive();
+        updateStats(0, 0, "오류", "discord");
+    };
 
     // ── Server-all mode: fetch all channels, then collect each ──
     if (discordType == "server-all" && !serverId.isEmpty()) {
         // 서버 이름 조회
         QString srvName;
         {
-            QString guildInfoUrl = QString("https://discord.com/api/v10/guilds/%1").arg(serverId);
-            QMap<QString, QString> gh;
-            gh["Authorization"] = token;
-            HttpResponse gResp = http.get(guildInfoUrl, gh);
+            const HttpResponse gResp = askDiscord(QString("https://discord.com/api/v10/guilds/%1").arg(serverId));
+            if (!platformRunning("discord")) return;
             if (gResp.isOk()) {
                 srvName = gResp.json()["name"].toString();
             } else {
                 // 예전엔 여기서 아무 말이 없었다. 서버 이름을 못 얻는다는 건 대개
                 // 그 서버에 접근할 수 없다는 첫 신호인데, 조용히 넘어가서 바로 뒤의
                 // 채널 목록 실패가 갑자기 튀어나온 것처럼 보였다.
-                log(QString("서버 정보 조회 실패: %1").arg(describeDiscordError(gResp)),
-                    "warning", "discord");
+                log(QString("서버 정보 조회 실패: %1").arg(reason(gResp)), "warning", "discord");
             }
         }
         if (srvName.isEmpty()) srvName = serverId;
         log(QString("서버: %1 (%2)").arg(srvName, serverId), "info", "discord");
         log(QString("채널 목록 조회 중..."), "info", "discord");
 
-        QString url = QString("https://discord.com/api/v10/guilds/%1/channels").arg(serverId);
-        QMap<QString, QString> headers;
-        headers["Authorization"] = token;
-        HttpResponse resp = http.get(url, headers);
-        if (!resp.isOk()) {
-            log(QString("서버 채널 목록 조회 실패: %1").arg(describeDiscordError(resp)),
-                "error", "discord");
-            updateStats(0, 0, "오류", "discord");
-            ++m_collectionErrorCount;   // 상위 'all' 루프가 이걸 보고 완료를 거짓말하지 않는다
+        const HttpResponse resp = askDiscord(QString("https://discord.com/api/v10/guilds/%1/channels").arg(serverId));
+        if (!platformRunning("discord")) return;
+        if (!readable(resp)) {
+            failRun(QStringLiteral("서버 채널 목록 조회 실패"), resp);
             return;
         }
         QJsonArray channels = discordList(resp.data);
@@ -11006,6 +11242,11 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 
         // 채널 목록 로그
         log(QString("텍스트 채널 %1개 발견 (전체 %2개 중)").arg(textChannelList.size()).arg(channels.size()), "success", "discord");
+        if (textChannelList.isEmpty()) {
+            log("이 서버에서 받을 텍스트 채널을 찾지 못했습니다 — 서버 ID 와 계정이 들어가 있는 서버인지 확인해 주십시오", "error", "discord");
+            updateStats(0, 0, "오류", "discord");
+            return;
+        }
         QString currentCategory;
         for (const auto &ch : textChannelList) {
             QString parentId = ch["parent_id"].toString();
@@ -11018,9 +11259,10 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
             log(QString("  #%1 (%2)").arg(ch["name"].toString(), ch["id"].toString()), "info", "discord");
         }
 
-        int totalMsgs = 0, totalMedia = 0;
+        int received = 0;
+        QStringList hidden, failed;   // 볼 수 없는 채널 · 받다 실패한 채널
         for (int ci = 0; ci < textChannelList.size(); ++ci) {
-            if (!platformRunning("discord")) break;
+            if (!platformRunning("discord")) return;
             const QJsonObject &ch = textChannelList[ci];
             QString chId = ch["id"].toString();
             QString chName = ch["name"].toString(chId);
@@ -11032,13 +11274,33 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
             // Build sub-config for this channel (서버 이름 전달하여 중복 API 호출 방지)
             QJsonObject subConfig = config;
             subConfig["channel"] = chId;
-            subConfig["type"] = "messages";
+            subConfig["type"] = kind;
             subConfig["_serverName"] = srvName;
+            subConfig["_nested"] = true;
+            subConfig["_inServer"] = true;
+            NestedRun part(chId);
             runDiscordCollection(subConfig);
+            if (!platformRunning("discord")) return;
 
-            log(QString("채널 #%1 완료").arg(chName), "success", "discord");
+            if (part.succeeded()) {
+                ++received;
+                log(QString("채널 #%1 완료").arg(chName), "success", "discord");
+            } else {
+                (part.forgiven() ? hidden : failed) << QStringLiteral("#") + chName;
+            }
         }
-        log(QString("서버 전체 수집 완료 (%1개 채널)").arg(textChannelList.size()), "success", "discord");
+        if (!platformRunning("discord")) return;
+        auto names = [](const QStringList &l) {
+            return l.size() > 10 ? l.mid(0, 10).join(", ") + QString(" 밖 %1개").arg(l.size() - 10) : l.join(", ");
+        };
+        if (!hidden.isEmpty()) log(QString("이 계정이 볼 수 없는 채널 %1개: %2").arg(hidden.size()).arg(names(hidden)), "warning", "discord");
+        if (!failed.isEmpty()) log(QString("끝까지 받지 못한 채널 %1개: %2 — 다시 받으면 이어집니다").arg(failed.size()).arg(names(failed)), "error", "discord");
+        if (received == 0) {
+            log("받은 채널이 하나도 없습니다", "error", "discord");
+            updateStats(0, 0, "오류", "discord");
+            return;
+        }
+        log(QString("서버 전체 수집 완료 (%1개 채널 중 %2개)").arg(textChannelList.size()).arg(received), failed.isEmpty() ? "success" : "warning", "discord");
         updateStats(0, 0, "완료", "discord");
         return;
     }
@@ -11046,7 +11308,6 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
     // ── 채널/서버 ID 둘 다 없으면 에러 ──
     if (channelId.isEmpty() && serverId.isEmpty()) {
         log("채널 ID 또는 서버 ID를 입력하세요.", "error", "discord");
-        ++m_collectionErrorCount;   // 이것도 실패다 — 상위 'all' 이 완료라고 하면 안 된다
         updateStats(0, 0, "오류", "discord");
         return;
     }
@@ -11058,18 +11319,17 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 
     if (!channelId.isEmpty()) {
         log(QString("채널 정보 조회 중... (%1)").arg(channelId), "info", "discord");
-        QString url = QString("https://discord.com/api/v10/channels/%1").arg(channelId);
-        QMap<QString, QString> headers;
-        headers["Authorization"] = token;
-        HttpResponse resp = http.get(url, headers);
-        if (resp.isOk()) {
-            channelInfo = resp.json();
-            channelName = channelInfo["name"].toString(channelId);
-            if (guildId.isEmpty()) guildId = channelInfo["guild_id"].toString();
-            log(QString("채널: #%1 (서버: %2)").arg(channelName, guildId), "success", "discord");
-        } else {
-            log(QString("채널 정보 조회 실패: HTTP %1").arg(resp.statusCode), "error", "discord");
+        const HttpResponse resp = askDiscord(QString("https://discord.com/api/v10/channels/%1").arg(channelId));
+        if (!platformRunning("discord")) return;
+        // ★ 채널에 닿지 못하면 여기서 끝낸다. 예전엔 그대로 이어 가서 폴더를 '번호_번호' · 'DM' 으로 새로 만들고, 있던 색인(index.json)을 0건으로 덮었다
+        if (!readable(resp)) {
+            failRun(QStringLiteral("채널 정보 조회 실패"), resp);
+            return;
         }
+        channelInfo = resp.json();
+        channelName = channelInfo["name"].toString(channelId);
+        if (guildId.isEmpty()) guildId = channelInfo["guild_id"].toString();
+        log(QString("채널: #%1 (서버: %2)").arg(channelName, guildId), "success", "discord");
     }
 
     // ── 폴더 구조: discord/{서버이름}/{채널이름}_{채널ID}/ ──
@@ -11079,10 +11339,8 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
     // 서버 이름 조회 (server-all에서 전달받은 경우 스킵)
     QString serverName = config["_serverName"].toString();
     if (serverName.isEmpty() && !guildId.isEmpty()) {
-        QString guildUrl = QString("https://discord.com/api/v10/guilds/%1").arg(guildId);
-        QMap<QString, QString> headers;
-        headers["Authorization"] = token;
-        HttpResponse guildResp = http.get(guildUrl, headers);
+        const HttpResponse guildResp = askDiscord(QString("https://discord.com/api/v10/guilds/%1").arg(guildId));
+        if (!platformRunning("discord")) return;
         if (guildResp.isOk()) {
             serverName = guildResp.json()["name"].toString();
         }
@@ -11110,10 +11368,15 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
     QDir().mkpath(bufTempDir);
     DiskJsonBuffer allMessages(bufTempDir, "discord");
     int mediaCount = 0;
+    MediaTally dcMedia;
+    int dcPreviewLost = 0;   // 링크 미리보기의 그림은 남의 사이트에 있다 — 사라진 것은 몇 번을 받아도 없다
+    // 저장한 이름 → 그 메시지. ★ 같은 초에 올라온, 글이 없는 두 메시지(봇 · 웹훅의 image.png)는 이름이 같다 — 둘째 그림은 받지도 않고 받은 것으로 셌다
+    //   (검토 18회차). 먼저 온 것은 예전 이름 그대로(이미 받아 둔 것과 맞게), 겹치는 것만 메시지 번호를 붙인다. 디스크는 대소문자를 가리지 않는다
+    QHash<QString, QString> nameOwner;
     QMap<QString, QJsonObject> uniqueUsers;
 
-    // 파일명 생성: [업로드순서prefix] 내용 (원본파일명).확장자
-    auto dcFilename = [](const QJsonObject &msg, const QString &origFilename, int idx = -1) -> QString {
+    // 파일명 생성: [업로드순서prefix] 내용 (원본파일명).확장자 — 길어서 잘려도 번호와 확장자는 남는다(oldCut: 예전처럼 끝에서 자른 이름)
+    auto dcFilename = [](const QJsonObject &msg, const QString &origFilename, int idx = -1, bool oldCut = false) -> QString {
         QString content = msg["content"].toString().left(40).trimmed();
         content.replace('\n', ' ');
         content = sanitizeFilename(content, 40);
@@ -11128,110 +11391,184 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
         QString baseName = QFileInfo(origFilename).completeBaseName();
         if (ext.isEmpty()) ext = "bin";
 
-        QString name = prefix + content + " (" + baseName;
-        if (idx >= 0) name += "_" + QString::number(idx);
-        name += ")." + ext;
-        return sanitizeFilename(name, 200);
+        const QString name = prefix + content + " (" + baseName;
+        const QString tail = (idx >= 0 ? "_" + QString::number(idx) : QString()) + ")." + ext;
+        return oldCut ? sanitizeFilename(name + tail, 200) : FileHelper::fitFilename(name, tail, 200);
     };
 
     log(QString("저장 경로: %1").arg(channelDir), "info", "discord");
 
+    // 받은 메시지 하나 — 모아 두고, 첨부 · 임베드 · 스티커를 받는다(보통 메시지와 고정 메시지가 함께 쓴다)
+    struct Batch { int img = 0, vid = 0, sticker = 0; } batchMedia;
+    //   preview — 링크 미리보기(남의 사이트의 그림). other — 첫 주소가 주지 않을 때 물을 주소(디스코드가 떠 둔 사본)
+    auto saveMedia = [&](const QJsonObject &msg, const QString &url, QString filename, const QString &text, bool preview = false, const QString &other = QString()) -> bool {
+        if (!platformRunning("discord")) return false;   // 멈춘 뒤에는 이미 받은 글만 마저 담는다
+        const QString msgId = msg["id"].toString();
+        if (const QString owner = nameOwner.value(filename.toLower()); !owner.isEmpty() && owner != msgId) {
+            const qsizetype dot = filename.lastIndexOf(QLatin1Char('.')) < 0 ? filename.size() : filename.lastIndexOf(QLatin1Char('.'));
+            filename = FileHelper::fitFilename(filename.left(dot), QStringLiteral(" [%1]").arg(msgId) + filename.mid(dot), 200);
+        }
+        nameOwner.insert(filename.toLower(), msgId);
+        const QString filepath = mediaDir + "/" + filename;
+        const QString at = msg["timestamp"].toString();
+        // _complete 미러 — ★ 이미 받은 것도 본다. 사본을 만들다 디스크가 찼거나 앱이 꺼졌으면 다음 판이 메운다(검토 19회차)
+        const auto mirror = [&]() {
+            const QString cp = FileHelper::typeFolder(channelDir, "complete") + "/" + filename;
+            if (!QFile::exists(cp) && QFile::copy(filepath, cp)) Common::setFileTimes(cp, at);
+        };
+        if (QFileInfo(filepath).size() > 0) { mirror(); dcMedia.had(); mediaCount++; return true; }
+        bool ok = http.downloadFile(url, filepath);
+        if (!ok && !other.isEmpty() && http.lastDownloadStatus() >= 0 && platformRunning("discord")) ok = http.downloadFile(other, filepath);
+        if (!ok) {
+            if (platformRunning("discord")) {   // 중지로 끊긴 것은 실패가 아니다
+                // ★ 사라진 사이트의 미리보기 몇 장 때문에 다 받은 채널이 받을 때마다 '오류' 로 끝났다(검토 19회차) — 세어 알리기만 한다
+                if (preview && http.lastDownloadStatus() >= 0) ++dcPreviewLost;
+                else dcMedia.miss(http.lastDownloadStatus(), QStringLiteral("메시지 ") + msgId);
+            }
+            return false;
+        }
+        dcMedia.got();
+        const QString author = msg["author"].toObject()["username"].toString();
+        Common::addExifMetadata(filepath, "@" + author, text, "Discord @" + author, url, at);
+        FileHelper::setFinderComment(filepath, url);
+        FileHelper::setDownloadMeta(filepath, url);
+        Common::setFileTimes(filepath, at);
+        mirror();
+        mediaCount++;
+        return true;
+    };
+    auto takeMessage = [&](const QJsonObject &msg) {
+        allMessages.append(msg);
+        const QJsonObject author = msg["author"].toObject();
+        if (const QString authorId = author["id"].toString(); !authorId.isEmpty() && !uniqueUsers.contains(authorId))
+            uniqueUsers[authorId] = author;
+        const QJsonArray attachments = msg["attachments"].toArray(), embeds = msg["embeds"].toArray();
+
+        // Per-message detailed log
+        {
+            QString content = msg["content"].toString().left(80);
+            content.replace('\n', ' ');
+            QDateTime dt = Common::parseISODate(msg["timestamp"].toString());
+            QString dateStr;
+            if (dt.isValid()) dateStr = dt.toUTC().addSecs(9 * 3600).toString("MM/dd HH:mm");
+            QString mediaTags;
+            if (!attachments.isEmpty()) mediaTags += QString(" 📎%1").arg(attachments.size());
+            if (!embeds.isEmpty()) mediaTags += QString(" 🔗%1").arg(embeds.size());
+            log(QString("[%1] %2 @%3%4 %5")
+                .arg(allMessages.count()).arg(dateStr, author["username"].toString(), mediaTags, content), "info", "discord");
+        }
+        if (!downloadMedia) return;
+
+        // Download attachments
+        // ★ 한 메시지에 같은 이름의 첨부(붙여 넣은 image.png 여러 장)가 오면 저장 이름이 같아져
+        //   둘째부터 downloadFile 의 '이미 받음' 검사에 걸려 사라졌다. 첫째는 예전 이름 그대로
+        //   (이미 받아 둔 것과 맞게), 겹치는 둘째부터만 순번을 붙인다.
+        //   ★ 대소문자만 다른 이름(1.JPG · 1.jpg)도 겹친다 — 보통 맥 디스크에서는 한 파일이라 둘째를 받지 않고 받은 것으로 셌다(검토 19회차)
+        QSet<QString> usedNames;
+        for (int ai = 0; ai < attachments.size(); ++ai) {
+            const QJsonObject att = attachments.at(ai).toObject();
+            const QString attUrl = JsonShape::pickString(att, {"url", "proxy_url", "attachment_url"});
+            if (attUrl.isEmpty()) continue;
+            const QString origName = att["filename"].toString("file");
+            QString filename = dcFilename(msg, origName);
+            // 예전 판은 긴 이름을 끝에서 잘라 확장자까지 잃었다 — 그렇게 받아 둔 것이 있으면(크기가 같으면) 그것이 이 첨부다
+            if (const QString old = dcFilename(msg, origName, -1, true); old != filename && !usedNames.contains(old.toLower())
+                && att["size"].toDouble() > 0 && QFileInfo(mediaDir + "/" + old).size() == qint64(att["size"].toDouble()))
+                filename = old;
+            if (usedNames.contains(filename.toLower())) filename = dcFilename(msg, origName, ai);
+            usedNames.insert(filename.toLower());
+            const bool isVideo = att["content_type"].toString().toLower().startsWith("video")
+                              || filename.endsWith(".mp4") || filename.endsWith(".webm") || filename.endsWith(".mov");
+            if (saveMedia(msg, attUrl, filename, msg["content"].toString().left(200))) ++(isVideo ? batchMedia.vid : batchMedia.img);
+        }
+
+        // Download embeds (images/thumbnails/videos)
+        for (int ei = 0; ei < embeds.size(); ++ei) {
+            const QJsonObject embed = embeds[ei].toObject();
+            QString imgUrl, proxied;
+            for (const char *part : {"image", "thumbnail", "video"}) {
+                const QJsonObject pic = embed[QLatin1String(part)].toObject();
+                if (imgUrl = pic["url"].toString(); imgUrl.isEmpty()) continue;
+                proxied = pic["proxy_url"].toString();
+                break;
+            }
+            if (imgUrl.isEmpty()) continue;
+            const bool isVid = imgUrl.contains(".mp4") || imgUrl.contains(".webm") || embed.contains("video");
+            const QString ext = imgUrl.contains(".gif") ? ".gif"
+                              : imgUrl.contains(".mp4") ? ".mp4"
+                              : imgUrl.contains(".webm") ? ".webm" : ".jpg";
+            if (saveMedia(msg, imgUrl, dcFilename(msg, "embed" + ext, ei), QString(), true, proxied)) ++(isVid ? batchMedia.vid : batchMedia.img);
+        }
+
+        // Download stickers
+        const QJsonArray stickers = msg["sticker_items"].toArray();
+        for (int si = 0; si < stickers.size(); ++si) {
+            const QString stickerId = stickers[si].toObject()["id"].toString();
+            if (stickerId.isEmpty()) continue;
+            // 꼴마다 주소가 다르다 — ★ 움직이는 것(3 로티 · 4 GIF)은 .png 로 물으면 주지 않아 늘 '받지 못한 그림' 이 됐다(검토 19회차).
+            //   전에 .png 로 받아 둔 것은 그대로 둔다
+            const int format = stickers[si].toObject()["format_type"].toInt();
+            const bool hadPng = QFileInfo(mediaDir + "/" + dcFilename(msg, "sticker.png", si)).size() > 0;
+            const QString kind = hadPng ? "png" : format == 3 ? "json" : format == 4 ? "gif" : "png";
+            const QString stickerUrl = kind == "json" ? QString("https://cdn.discordapp.com/stickers/%1.json").arg(stickerId)
+                                     : kind == "gif"  ? QString("https://media.discordapp.net/stickers/%1.gif").arg(stickerId)
+                                                      : QString("https://media.discordapp.net/stickers/%1.png?size=1024").arg(stickerId);
+            if (saveMedia(msg, stickerUrl, dcFilename(msg, "sticker." + kind, si), QString())) { ++batchMedia.sticker; ++batchMedia.img; }
+        }
+    };
+    bool cutShort = false;   // 도중에 끊겼다 — 받은 것까지는 저장하고 '오류' 로 끝낸다
+    // 묻다 실패했다. 받은 것이 하나도 없으면 여기서 판을 끝낸다(참) — 장부와 색인을 빈 것으로 덮지 않는다
+    auto brokenOff = [&](const QString &what, const HttpResponse &r) -> bool {
+        if (allMessages.count() == 0) {
+            failRun(QString("%1를 받지 못했습니다").arg(what), r);
+            return true;
+        }
+        cutShort = true;
+        log(QString("%1 %2개까지 받고 끊겼습니다: %3").arg(what).arg(allMessages.count()).arg(reason(r)), "error", "discord");
+        return false;
+    };
+
     if (discordType == "pins") {
         // ── Pinned Messages ──
         log("고정 메시지 수집 중...", "info", "discord");
-        QString pinsUrl = QString("https://discord.com/api/v10/channels/%1/pins").arg(channelId);
-        QMap<QString, QString> headers;
-        headers["Authorization"] = token;
-        headers["Content-Type"] = "application/json";
-
-        HttpResponse resp = http.get(pinsUrl, headers);
-
-        if (resp.statusCode == 429) {
-            QJsonObject rateLimitBody = QJsonDocument::fromJson(resp.data).object();
-            int retryAfter = qMax(static_cast<int>(rateLimitBody["retry_after"].toDouble(30.0)), 5);
-            log(QString("Rate limited, waiting %1s...").arg(retryAfter), "warning", "discord");
-            for (int r = retryAfter; r > 0 && platformRunning("discord"); --r) {
-                updateStats(0, 0, QString("대기 %1s").arg(r), "discord");
-                QThread::sleep(1);
+        // 지금 길(/messages/pins)은 50개씩 {items:[{pinned_at, message}], has_more} 로 준다. 옛 길(/pins)은 없어질 것이고 처음 50개뿐이다
+        //   (디스코드 문서, 2026-12-25) — 지금 길을 모르는 서버일 때만 쓴다
+        bool oldWay = false;
+        QString before;
+        QSet<QString> seen;
+        while (platformRunning("discord")) {
+            QString url = QString("https://discord.com/api/v10/channels/%1/").arg(channelId)
+                        + (oldWay ? QStringLiteral("pins") : QStringLiteral("messages/pins?limit=50"));
+            if (!before.isEmpty()) url += "&before=" + QString::fromLatin1(QUrl::toPercentEncoding(before));
+            const HttpResponse resp = askDiscord(url);
+            if (!platformRunning("discord")) break;
+            if (!oldWay && seen.isEmpty() && (resp.statusCode == 400 || resp.statusCode == 404 || resp.statusCode == 405)
+                && resp.json()["code"].toInt() != 10003) {   // 10003 = 그런 채널이 없다
+                oldWay = true;
+                continue;
             }
-            // Retry once
-            resp = http.get(pinsUrl, headers);
-        }
-
-        if (!resp.isOk()) {
-            log(QString("API error: %1").arg(resp.statusCode), "error", "discord");
-        } else {
-            QJsonArray pins = discordList(resp.data);
-            for (const auto &val : pins) {
-                if (!platformRunning("discord")) break;
-                QJsonObject msg = val.toObject();
-                allMessages.append(msg);
-
-                // Track unique user
-                {
-                    QJsonObject author = msg["author"].toObject();
-                    QString authorId = author["id"].toString();
-                    if (!authorId.isEmpty() && !uniqueUsers.contains(authorId))
-                        uniqueUsers[authorId] = author;
-                }
-
-                if (downloadMedia) {
-                    QJsonArray attachments = msg["attachments"].toArray();
-                    QSet<QString> usedNames;   // ★ 같은 이름 첨부 — 아래 일반 메시지 쪽 설명
-                    for (int ai = 0; ai < attachments.size(); ++ai) {
-                        QJsonObject att = attachments.at(ai).toObject();
-                        QString attUrl = JsonShape::pickString(att, {"url", "proxy_url", "attachment_url"});
-                        if (attUrl.isEmpty()) continue;
-                        QString origName = att["filename"].toString("file");
-                        QString filename = dcFilename(msg, origName);
-                        if (usedNames.contains(filename)) filename = dcFilename(msg, origName, ai);
-                        usedNames.insert(filename);
-                        QString filepath = mediaDir + "/" + filename;
-                        if (http.downloadFile(attUrl, filepath)) {
-                            QString author = msg["author"].toObject()["username"].toString();
-                            QString content = msg["content"].toString().left(200);
-                            Common::addExifMetadata(filepath, "@" + author, content,
-                                "Discord @" + author, attUrl, msg["timestamp"].toString());
-                            FileHelper::setFinderComment(filepath, attUrl);
-                            FileHelper::setDownloadMeta(filepath, attUrl);
-                            Common::setFileTimes(filepath, msg["timestamp"].toString());
-                            // _complete 미러
-                            QString dcCompleteDir = FileHelper::typeFolder(channelDir, "complete");
-                            QString cp = dcCompleteDir + "/" + filename;
-                            if (!QFile::exists(cp)) { QFile::copy(filepath, cp); Common::setFileTimes(cp, msg["timestamp"].toString()); }
-                            mediaCount++;
-                        }
-                    }
-
-                    // Download embeds (images/thumbnails)
-                    QJsonArray embeds = msg["embeds"].toArray();
-                    for (int ei = 0; ei < embeds.size(); ++ei) {
-                        QJsonObject embed = embeds[ei].toObject();
-                        QString imgUrl = embed["image"].toObject()["url"].toString();
-                        if (imgUrl.isEmpty()) imgUrl = embed["thumbnail"].toObject()["url"].toString();
-                        if (!imgUrl.isEmpty()) {
-                            QString ext = imgUrl.contains(".gif") ? ".gif" : ".jpg";
-                            QString filename = dcFilename(msg, "embed" + ext, ei);
-                            QString filepath = mediaDir + "/" + filename;
-                            if (http.downloadFile(imgUrl, filepath)) {
-                                QString author = msg["author"].toObject()["username"].toString();
-                                Common::addExifMetadata(filepath, "@" + author, "",
-                                    "Discord @" + author, imgUrl, msg["timestamp"].toString());
-                                FileHelper::setFinderComment(filepath, imgUrl);
-                                FileHelper::setDownloadMeta(filepath, imgUrl);
-                                Common::setFileTimes(filepath, msg["timestamp"].toString());
-                                QString dcCompleteDir = FileHelper::typeFolder(channelDir, "complete");
-                                QString cp = dcCompleteDir + "/" + filename;
-                                if (!QFile::exists(cp)) { QFile::copy(filepath, cp); Common::setFileTimes(cp, msg["timestamp"].toString()); }
-                                mediaCount++;
-                            }
-                        }
-                    }
-                }
+            if (!readable(resp)) {
+                if (brokenOff(QStringLiteral("고정 메시지"), resp)) return;
+                break;
+            }
+            const QJsonArray items = discordList(resp.data);
+            int fresh = 0;
+            for (const auto &val : items) {
+                const QJsonObject item = val.toObject();
+                const QJsonObject msg = item["message"].isObject() ? item["message"].toObject() : item;
+                const QString id = msg["id"].toString();
+                if (id.isEmpty() || seen.contains(id)) continue;
+                seen.insert(id);
+                ++fresh;
+                takeMessage(msg);
                 updateStats(allMessages.count(), mediaCount, "수집 중", "discord");
             }
-            log(QString("고정 메시지: %1개, 미디어: %2개").arg(allMessages.count()).arg(mediaCount), "success", "discord");
+            const QString last = items.isEmpty() ? QString() : items.last().toObject()["pinned_at"].toString();
+            if (oldWay || fresh == 0 || last.isEmpty() || !resp.json()["has_more"].toBool(false)) break;
+            before = last;
+            QThread::msleep(static_cast<unsigned long>(dcDelay * 1000));
         }
+        log(QString("고정 메시지: %1개, 미디어: %2개").arg(allMessages.count()).arg(mediaCount), "success", "discord");
     } else {
         // ── Regular Messages ──
         QString before;
@@ -11239,172 +11576,20 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
             QString url = QString("https://discord.com/api/v10/channels/%1/messages?limit=100").arg(channelId);
             if (!before.isEmpty()) url += "&before=" + before;
 
-            QMap<QString, QString> headers;
-            headers["Authorization"] = token;
-            headers["Content-Type"] = "application/json";
-
-            HttpResponse resp = http.get(url, headers);
-
-            if (resp.statusCode == 429) {
-                dcRateLimitHits++;
-                dcConsecutiveOk = 0;
-                dcDelay = qMin(dcDelay * 2.0, 15.0);
-                QJsonObject rateLimitBody = QJsonDocument::fromJson(resp.data).object();
-                int retryAfter = qMax(static_cast<int>(rateLimitBody["retry_after"].toDouble(30.0)), 5);
-                log(QString("⚠️ Rate Limit (%1回) - %2秒 대기 (適応ﾃﾞｨﾚｲ: %3秒)")
-                    .arg(dcRateLimitHits).arg(retryAfter).arg(dcDelay, 0, 'f', 1), "warning", "discord");
-                for (int r = retryAfter; r > 0 && platformRunning("discord"); --r) {
-                    updateStats(allMessages.count(), mediaCount, QString("대기 %1s").arg(r), "discord");
-                    QThread::sleep(1);
-                }
-                continue;
-            }
-
-            if (!resp.isOk()) {
-                log(QString("API error: %1").arg(resp.statusCode), "error", "discord");
+            const HttpResponse resp = askDiscord(url);
+            if (!platformRunning("discord")) break;
+            if (!readable(resp)) {
+                if (brokenOff(QStringLiteral("메시지"), resp)) return;
                 break;
             }
 
             QJsonArray batch = discordList(resp.data);
             if (batch.isEmpty()) break;
 
-            int batchAttach = 0, batchEmbed = 0, batchSticker = 0, batchImg = 0, batchVid = 0;
-            QString batchFirstDate, batchLastDate;
-
-            for (const auto &val : batch) {
-                QJsonObject msg = val.toObject();
-                allMessages.append(msg);
-
-                // Track date range
-                QString ts = msg["timestamp"].toString();
-                if (batchFirstDate.isEmpty()) batchFirstDate = ts;
-                batchLastDate = ts;
-
-                // Track unique user
-                QJsonObject author = msg["author"].toObject();
-                QString authorName = author["username"].toString();
-                {
-                    QString authorId = author["id"].toString();
-                    if (!authorId.isEmpty() && !uniqueUsers.contains(authorId))
-                        uniqueUsers[authorId] = author;
-                }
-
-                // Per-message detailed log
-                {
-                    QString content = msg["content"].toString().left(80);
-                    content.replace('\n', ' ');
-                    int attCount = msg["attachments"].toArray().size();
-                    int embedCount = msg["embeds"].toArray().size();
-                    QDateTime dt = Common::parseISODate(ts);
-                    QString dateStr;
-                    if (dt.isValid()) {
-                        dt = dt.toUTC().addSecs(9 * 3600);
-                        dateStr = dt.toString("MM/dd HH:mm");
-                    }
-                    QString mediaTags;
-                    if (attCount > 0) mediaTags += QString(" 📎%1").arg(attCount);
-                    if (embedCount > 0) mediaTags += QString(" 🔗%1").arg(embedCount);
-                    log(QString("[%1] %2 @%3%4 %5")
-                        .arg(allMessages.count()).arg(dateStr, authorName, mediaTags, content), "info", "discord");
-                }
-
-                if (downloadMedia) {
-                    // Download attachments
-                    QJsonArray attachments = msg["attachments"].toArray();
-                    // ★ 한 메시지에 같은 이름의 첨부(붙여 넣은 image.png 여러 장)가 오면 저장 이름이 같아져
-                    //   둘째부터 downloadFile 의 '이미 받음' 검사에 걸려 사라졌다. 첫째는 예전 이름 그대로
-                    //   (이미 받아 둔 것과 맞게), 겹치는 둘째부터만 순번을 붙인다.
-                    QSet<QString> usedNames;
-                    for (int ai = 0; ai < attachments.size(); ++ai) {
-                        QJsonObject att = attachments.at(ai).toObject();
-                        QString attUrl = att["url"].toString();
-                        if (attUrl.isEmpty()) continue;
-
-                        QString origName = att["filename"].toString("file");
-                        QString filename = dcFilename(msg, origName);
-                        if (usedNames.contains(filename)) filename = dcFilename(msg, origName, ai);
-                        usedNames.insert(filename);
-                        QString filepath = mediaDir + "/" + filename;
-
-                        // Classify attachment type
-                        QString ct = att["content_type"].toString().toLower();
-                        bool isVideo = ct.startsWith("video") || filepath.endsWith(".mp4") || filepath.endsWith(".webm") || filepath.endsWith(".mov");
-
-                        if (http.downloadFile(attUrl, filepath)) {
-                            QString author = msg["author"].toObject()["username"].toString();
-                            QString content = msg["content"].toString().left(200);
-                            Common::addExifMetadata(filepath, "@" + author, content,
-                                "Discord @" + author, attUrl, msg["timestamp"].toString());
-                            FileHelper::setFinderComment(filepath, attUrl);
-                            FileHelper::setDownloadMeta(filepath, attUrl);
-                            Common::setFileTimes(filepath, msg["timestamp"].toString());
-                            // _complete 미러
-                            QString dcCompleteDir = FileHelper::typeFolder(channelDir, "complete");
-                            QString cp = dcCompleteDir + "/" + filename;
-                            if (!QFile::exists(cp)) { QFile::copy(filepath, cp); Common::setFileTimes(cp, msg["timestamp"].toString()); }
-                            mediaCount++;
-                            batchAttach++;
-                            if (isVideo) batchVid++; else batchImg++;
-                        }
-                    }
-
-                    // Download embeds (images/thumbnails/videos)
-                    QJsonArray embeds = msg["embeds"].toArray();
-                    for (int ei = 0; ei < embeds.size(); ++ei) {
-                        QJsonObject embed = embeds[ei].toObject();
-                        QString imgUrl = embed["image"].toObject()["url"].toString();
-                        if (imgUrl.isEmpty()) imgUrl = embed["thumbnail"].toObject()["url"].toString();
-                        if (imgUrl.isEmpty()) imgUrl = embed["video"].toObject()["url"].toString();
-                        if (!imgUrl.isEmpty()) {
-                            bool isVid = imgUrl.contains(".mp4") || imgUrl.contains(".webm") || embed.contains("video");
-                            QString ext = imgUrl.contains(".gif") ? ".gif"
-                                        : imgUrl.contains(".mp4") ? ".mp4"
-                                        : imgUrl.contains(".webm") ? ".webm" : ".jpg";
-                            QString filename = dcFilename(msg, "embed" + ext, ei);
-                            QString filepath = mediaDir + "/" + filename;
-                            if (http.downloadFile(imgUrl, filepath)) {
-                                QString author = msg["author"].toObject()["username"].toString();
-                                Common::addExifMetadata(filepath, "@" + author, "",
-                                    "Discord @" + author, imgUrl, msg["timestamp"].toString());
-                                FileHelper::setFinderComment(filepath, imgUrl);
-                                FileHelper::setDownloadMeta(filepath, imgUrl);
-                                Common::setFileTimes(filepath, msg["timestamp"].toString());
-                                QString dcCompleteDir = FileHelper::typeFolder(channelDir, "complete");
-                                QString cp = dcCompleteDir + "/" + filename;
-                                if (!QFile::exists(cp)) { QFile::copy(filepath, cp); Common::setFileTimes(cp, msg["timestamp"].toString()); }
-                                mediaCount++;
-                                batchEmbed++;
-                                if (isVid) batchVid++; else batchImg++;
-                            }
-                        }
-                    }
-
-                    // Download stickers
-                    QJsonArray stickers = msg["sticker_items"].toArray();
-                    for (int si = 0; si < stickers.size(); ++si) {
-                        QJsonObject sticker = stickers[si].toObject();
-                        QString stickerId = sticker["id"].toString();
-                        if (stickerId.isEmpty()) continue;
-                        QString stickerUrl = QString("https://media.discordapp.net/stickers/%1.png?size=1024").arg(stickerId);
-                        QString filename = dcFilename(msg, "sticker.png", si);
-                        QString filepath = mediaDir + "/" + filename;
-                        if (http.downloadFile(stickerUrl, filepath)) {
-                            QString author = msg["author"].toObject()["username"].toString();
-                            Common::addExifMetadata(filepath, "@" + author, "",
-                                "Discord @" + author, stickerUrl, msg["timestamp"].toString());
-                            FileHelper::setFinderComment(filepath, stickerUrl);
-                            FileHelper::setDownloadMeta(filepath, stickerUrl);
-                            Common::setFileTimes(filepath, msg["timestamp"].toString());
-                            QString dcCompleteDir = FileHelper::typeFolder(channelDir, "complete");
-                            QString cp = dcCompleteDir + "/" + filename;
-                            if (!QFile::exists(cp)) { QFile::copy(filepath, cp); Common::setFileTimes(cp, msg["timestamp"].toString()); }
-                            mediaCount++;
-                            batchSticker++;
-                            batchImg++;
-                        }
-                    }
-                }
-            }
+            batchMedia = Batch();
+            for (const auto &val : batch) takeMessage(val.toObject());
+            const QString batchFirstDate = batch.first().toObject()["timestamp"].toString();
+            const QString batchLastDate = batch.last().toObject()["timestamp"].toString();
 
             before = JsonShape::pickString(batch.last().toObject(), {"id", "message_id"});
             updateStats(allMessages.count(), mediaCount, "수집 중", "discord");
@@ -11421,9 +11606,9 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 
             // Detailed batch log
             QStringList mediaDetails;
-            if (batchImg > 0) mediaDetails << QString("画像%1").arg(batchImg);
-            if (batchVid > 0) mediaDetails << QString("動画%1").arg(batchVid);
-            if (batchSticker > 0) mediaDetails << QString("ｽﾀﾝﾌﾟ%1").arg(batchSticker);
+            if (batchMedia.img > 0) mediaDetails << QString("画像%1").arg(batchMedia.img);
+            if (batchMedia.vid > 0) mediaDetails << QString("動画%1").arg(batchMedia.vid);
+            if (batchMedia.sticker > 0) mediaDetails << QString("ｽﾀﾝﾌﾟ%1").arg(batchMedia.sticker);
             QString mediaSummary = mediaDetails.isEmpty() ? "" : " [" + mediaDetails.join("/") + "]";
 
             log(QString("メッセージ %1件 | ﾒﾃﾞｨｱ %2件%3 | ﾕｰｻﾞｰ %4人")
@@ -11468,15 +11653,17 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
                         Common::jstText(tmpMsg["timestamp"].toString(), "yyyy-MM-dd HH:mm:ss"), ts,
                         tmpMsg["author"].toObject()["username"].toString(),
                         tmpMsg["author"].toObject()["id"].toString(),
-                        tmpMsg["content"].toString().left(500),
+                        tmpMsg["content"].toString(),
                         tmpAtts.join(", "), "", tmpReactions.join(", "),
                         "", tmpMsg["edited_timestamp"].isNull() ? "" : Common::jstText(tmpMsg["edited_timestamp"].toString(), "yyyy-MM-dd HH:mm:ss"),
                         "", ""
                     });
                 }
                 tmpWriter.autoFitColumns(tmpHdrs);
-                QString tmpSuffix = discordType == "pins" ? "pins_complete" : "messages_complete";
-                tmpWriter.save(channelDir + "/" + channelName + "_" + tmpSuffix + ".xlsx");
+                // ★ 예전 이름은 '<채널>_messages_complete.xlsx' 였다 — 도중까지의 표가 '완성본' 이라는 이름으로 남았고, 채널 이름을 그대로 써서
+                //   '/' 가 든 이름이면 저장하지 못했다(검토 18회차). 판이 끝나 장부를 저장하면 지운다
+                QDir().mkpath(channelDir + "/excel");
+                tmpWriter.save(FileHelper::typeExcelPath(channelDir + "/excel", channelName, discordType + "_inprogress"));
             }
 
             // Adaptive delay: success → decay
@@ -11493,9 +11680,14 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
     log(QString("収集完了: メッセージ %1件, メディア %2件, ユーザー %3人")
             .arg(allMessages.count()).arg(mediaCount).arg(uniqueUsers.size()), "success", "discord");
     // ★ 버퍼가 조용히 실패했으면(디스크 참·권한) 결과가 말없이 짧아진다. 반드시 알린다.
-    if (!allMessages.ok())
+    if (!allMessages.ok()) {
+        cutShort = true;
         log("⚠ 수집 버퍼 쓰기에 실패한 항목이 있습니다 — 결과가 일부 빠졌을 수 있습니다."
             " 저장 디스크의 남은 공간을 확인하십시오.", "error", "discord");
+    }
+    if (dcPreviewLost > 0)
+        log(QString("링크 미리보기 그림 %1개는 받지 못했습니다 — 그림이 있던 사이트가 주지 않거나 사라졌습니다").arg(dcPreviewLost), "warning", "discord");
+    if (tellMissed(this, dcMedia, "discord")) cutShort = true;
     log(QString("  保存先: %1").arg(channelDir), "info", "discord");
 
     if (saveExcel && allMessages.count() > 0) {
@@ -11545,7 +11737,7 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
                 msg["id"].toString(), msgUrl,
                 Common::jstText(msg["timestamp"].toString(), "yyyy-MM-dd HH:mm:ss"), typeStr,
                 msg["author"].toObject()["username"].toString(), msg["author"].toObject()["id"].toString(),
-                msg["content"].toString().left(500), atts.join(", "), embedDescs.join(", "),
+                msg["content"].toString(), atts.join(", "), embedDescs.join(", "),
                 reactions.join(", "), replyTo,
                 msg["edited_timestamp"].isNull() ? "" : Common::jstText(msg["edited_timestamp"].toString(), "yyyy-MM-dd HH:mm:ss"),
                 stickerNames.join(", "), msg["thread"].toObject()["name"].toString()
@@ -11560,28 +11752,29 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 
         // 기존 파일 읽기
         QSet<QString> existingIds;
-        QList<QStringList> oldRows;
-        if (QFile::exists(discordExcelPath)) {
-            QXlsx::Document existDoc(discordExcelPath);
-            int lastRow = existDoc.dimension().lastRow();
-            for (int r = 2; r <= lastRow; ++r) {
-                QString mid = existDoc.read(r, 1).toString().trimmed();
-                if (mid.isEmpty() || mid.startsWith("─") || mid.startsWith("═")) continue;
-                existingIds.insert(mid);
-                QStringList cols;
-                for (int c = 1; c <= 14; ++c) cols << existDoc.read(r, c).toString();
-                oldRows.append(cols);
-            }
+        QList<QStringList> oldRows, before;
+        const bool dcMayWrite = takeOldRows(this, "discord", discordExcelPath, 14, &before);
+        for (const QStringList &cols : std::as_const(before)) {
+            const QString mid = cols[0].trimmed();
+            if (mid.startsWith("─") || mid.startsWith("═")) continue;   // 지난 판들의 구분 줄
+            existingIds.insert(mid);
+            oldRows.append(cols);
         }
 
-        // 새 데이터 변환 + 중복 제거
+        // 새 데이터 변환 + 중복 제거. 있던 줄은 그대로 두되, 옛 판이 망가뜨린 칸(주소로 바뀌어 빈 본문 · 500자에서 자른 본문)은 다시 받은 것으로 고친다
         QList<QStringList> newRows;
+        QHash<QString, qsizetype> oldAt;
+        for (qsizetype i = 0; i < oldRows.size(); ++i) oldAt.insert(oldRows[i][0].trimmed(), i);
         allMessages.resetReader();
         QJsonObject msg;
         while (allMessages.readNext(msg)) {
             QString mid = msg["id"].toString();
             if (!existingIds.contains(mid)) {
                 newRows.append(msgToRow(msg));
+            } else if (const qsizetype at = oldAt.value(mid, -1); at >= 0) {
+                const QStringList fresh = msgToRow(msg);
+                ExcelWriter::mendRow(oldRows[at], fresh);
+                ExcelWriter::mendCut(oldRows[at][6], fresh[6], 500);
             }
         }
 
@@ -11598,9 +11791,13 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
         }
         for (const auto &r : oldRows) writer.writeRow(row++, r);
         writer.autoFitColumns(hdrs);
-        writer.save(discordExcelPath);
-        FileHelper::setDownloadMeta(discordExcelPath, "https://discord.com");
-        log(QString("Excel 저장: +%1개 (총 %2개)").arg(newRows.size()).arg(newRows.size() + oldRows.size()), "success", "discord");
+        if (dcMayWrite && writer.save(discordExcelPath)) {
+            FileHelper::setDownloadMeta(discordExcelPath, "https://discord.com");
+            QFile::remove(FileHelper::typeExcelPath(dcExcelDir, channelName, discordType + "_inprogress"));   // 도중의 표는 이제 쓸 데가 없다
+            log(QString("Excel 저장: +%1개 (총 %2개)").arg(newRows.size()).arg(newRows.size() + oldRows.size()), "success", "discord");
+        } else {
+            cutShort = true;   // 까닭은 이미 적었다
+        }
     }
 
     // ── Download user profiles (avatars + banners) — 유저별 → 날짜별 정리 ──
@@ -11611,6 +11808,7 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 
         int profileDone = 0;
         int profileNew = 0, profileUpdated = 0, profileSkipped = 0;
+        int noAnswer = 0;   // 잇따라 닿지 못한 수
         for (auto it = uniqueUsers.begin(); it != uniqueUsers.end() && platformRunning("discord"); ++it) {
             QString dcUserId = it.key();
             QJsonObject author = it.value();
@@ -11643,18 +11841,12 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
 
             // Fetch full user profile for banner
             {
-                QMap<QString, QString> headers;
-                headers["Authorization"] = token;
-                HttpResponse profileResp = http.get(
-                    QString("https://discord.com/api/v10/users/%1").arg(dcUserId), headers);
-
-                if (profileResp.statusCode == 429) {
-                    QJsonObject rl = QJsonDocument::fromJson(profileResp.data).object();
-                    int wait = qMax(static_cast<int>(rl["retry_after"].toDouble(5.0)), 2);
-                    log(QString("  Rate limit - %1초 대기 (%2)").arg(wait).arg(username), "warning", "discord");
-                    QThread::sleep(wait);
-                    profileResp = http.get(
-                        QString("https://discord.com/api/v10/users/%1").arg(dcUserId), headers);
+                const HttpResponse profileResp = askDiscord(QString("https://discord.com/api/v10/users/%1").arg(dcUserId), 2);
+                if (!platformRunning("discord")) break;
+                noAnswer = profileResp.statusCode > 0 ? 0 : noAnswer + 1;
+                if (noAnswer >= 3) {
+                    log("디스코드에 닿지 못해 남은 프로필은 건너뜁니다 — 다음 판에 다시 받습니다", "warning", "discord");
+                    break;
                 }
 
                 if (profileResp.isOk()) {
@@ -11698,8 +11890,8 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
             "success", "discord");
     }
 
-    // ── Save channel index ──
-    {
+    // ── Save channel index ── (받기도 전에 멈춘 판은 있던 색인을 0건으로 덮지 않는다)
+    if (allMessages.count() > 0 || platformRunning("discord")) {
         QJsonObject index;
         index["channel_id"] = channelId;
         index["channel_name"] = channelName;
@@ -11741,34 +11933,42 @@ void HanishikiBackend::runDiscordCollection(const QJsonObject &config)
             index["channel_info"] = channelInfo;
 
         // 채널 색인 — 잘림 없이 통째로 갈아 끼운다(수집 도중 끊겨도 옛것이 남는다).
-        Common::writeFileAtomic(channelDir + "/index.json",
-                                QJsonDocument(index).toJson(QJsonDocument::Indented));
+        //   '전체' 는 같은 폴더에 메시지 · 고정 메시지를 차례로 받는다 — 고정 메시지의 셈이 메시지의 색인을 덮지 않게 따로 둔다(검토 18회차).
+        //   메시지의 색인이 없으면 그대로 index.json 에 쓴다 — '정리하기' 가 서버 번호와 채널 이름을 거기서 읽는다
+        QString indexFile = channelDir + "/index.json";
+        if (discordType == QLatin1String("pins")) {
+            QFile have(indexFile);
+            if (have.open(QIODevice::ReadOnly)) {
+                const QJsonDocument old = QJsonDocument::fromJson(have.readAll());
+                have.close();
+                if (old.isObject() && old.object().value("collection_type").toString() != QLatin1String("pins"))
+                    indexFile = channelDir + "/index_pins.json";
+            }
+        }
+        Common::writeFileAtomic(indexFile, QJsonDocument(index).toJson(QJsonDocument::Indented));
         log("인덱스 저장 완료.", "success", "discord");
     }
+    updateStats(allMessages.count(), mediaCount, cutShort ? "오류" : "완료", "discord");
 }
 
 void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("instagram"), this, "instagram");
+    CollectionGuard _cg(platformSem("instagram"), this, "instagram", config);
+    if (!_cg.ok) return;
     setIntegrityActiveForPlatform("instagram", config["integrityCheck"].toBool(false));
     // ★ 화면이 target 을 안 채우고 username 만 보내는 길이 있다. 그대로 넘기면 주소가
     //   /instagram// 이 되어 아무것도 못 받는다. 여기서 한 번 메워 둔다(모든 부르는 쪽에 적용된다).
     QJsonObject cfgFixed = config;
     if (cfgFixed["target"].toString().trimmed().isEmpty())
         cfgFixed["target"] = cfgFixed["username"].toString();
-    if (config["method"].toString() == "chrome") {
-        runRealChromeCollection(cfgFixed);
-        return;
-    }
-    if (config["method"].toString() == "web") {
-        // ★ 내부 QWebEngine 대신 실제 Chrome (CDP)로 라우팅 — 사용자 로그인 세션 사용 + 봇 탐지 우회
+    if (viaRealChrome(config)) {
         runRealChromeCollection(cfgFixed);
         return;
     }
     QString sessionId = config["sessionId"].toString();
-    QString username = config["username"].toString().replace("@", "");
+    const QString username = targetName(QStringLiteral("instagram"), config["username"].toString());
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     int maxCount = config["count"].toInt(0); // 0 = all
     // ★ 화면의 '기간 지정' — 일본 시간의 하루 단위(시작 날 00:00 ~ 끝 날 23:59:59). 예전엔 화면이 보내기만 하고
     //   아무도 읽지 않아 기간을 골라도 전부 받았다(검토). 트위터와 같은 규칙이다.
@@ -11913,8 +12113,10 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         if (force) { igLsd.clear(); igDtsg.clear(); }
         QMap<QString, QString> h = baseHeaders;
         h["Accept"] = "text/html,application/xhtml+xml";
+#ifndef Q_OS_LINUX   // 브라우저만 붙이는 머리다 — 우분투판은 지어 붙이지 않는다(Common::browserClientHints 와 같은 결정)
         h["Sec-Fetch-Dest"] = "document";
         h["Sec-Fetch-Mode"] = "navigate";
+#endif
         h.remove("X-IG-App-ID"); h.remove("X-ASBD-ID"); h.remove("X-CSRFToken");
         HttpResponse pg = http.get("https://www.instagram.com/" + user + "/", h);
         const QString body = QString::fromUtf8(pg.data);
@@ -11922,6 +12124,11 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         static const QRegularExpression reDtsg("\"DTSGInitialData\",\\[\\],\\{\"token\":\"([^\"]+)\"");
         const auto mL = reLsd.match(body); if (mL.hasMatch()) igLsd = mL.captured(1);
         const auto mD = reDtsg.match(body); if (mD.hasMatch()) igDtsg = mD.captured(1);
+        if (pg.statusCode <= 0) {   // 닿지도 못했다(끊김 · 시간 초과 · 중지) — 로그인 탓이 아니다
+            if (platformRunning("instagram"))
+                log(QString("인스타에 연결하지 못했습니다 — %1").arg(pg.error), "error", "instagram");
+            return false;
+        }
         // ★ 둘 다 있어야 한다. 예전엔 lsd 만 있어도 참을 돌려줘, 그 다음 질의가 엉뚱한 까닭으로 실패했다.
         if (!pg.isOk() || pg.data.size() < 50000) {
             log(QString("인스타 로그인이 필요합니다 — Chrome 에서 instagram.com 에 로그인해 주세요 "
@@ -11963,6 +12170,13 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         //     제공자 깃발이 낡음  → HTTP 200 + 194바이트 "execution error"
         //     로그인이 풀림       → 302, 또는 JSON 이 아닌 HTML
         //   예전 코드는 !isOk() 에서 먼저 돌아서서, 정작 가장 흔할 'doc_id 가 바뀜' 을 영영 못 알아봤다.
+        // ★ 닿지도 못한 것(끊김 · 시간 초과 · 중지)은 따로 — 예전엔 몸이 비었다고 '로그인이 풀렸습니다' 로 알려, 중지할 때마다 그 줄이 떴다
+        if (r.statusCode <= 0) {
+            igFail = IgFail::Transient;
+            if (platformRunning("instagram"))
+                log(QString("인스타에 연결하지 못했습니다 — %1").arg(r.error), "warning", "instagram");
+            return QJsonObject();
+        }
         const QString bodyTxt = QString::fromUtf8(r.data.left(4000));
         const QJsonObject j = r.json();
         const bool looksJson = !r.data.isEmpty() && (r.data.trimmed().startsWith('{') || r.data.trimmed().startsWith('['));
@@ -12031,8 +12245,10 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
             // 이 세션으로 문서를 받을 때와 같은 머리(igEnsureTokens 와 같게) — 같은 세션이 다른 브라우저처럼 보이지 않게(검토)
             QMap<QString, QString> dh = baseHeaders;
             dh["Accept"] = "text/html,application/xhtml+xml";
+#ifndef Q_OS_LINUX   // 위와 같다
             dh["Sec-Fetch-Dest"] = "document";
             dh["Sec-Fetch-Mode"] = "navigate";
+#endif
             dh.remove("X-IG-App-ID"); dh.remove("X-ASBD-ID"); dh.remove("X-CSRFToken");
             QJsonObject hj;
             for (auto it = dh.constBegin(); it != dh.constEnd(); ++it) hj[it.key()] = it.value();
@@ -12123,7 +12339,10 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         return igTry("게시물 질의", [&] { return igPostsPageOnce(after); });
     };
 
-    if (!igEnsureTokens(username)) { updateStats(0, 0, "오류", "instagram"); return; }
+    if (!igEnsureTokens(username)) {
+        if (platformRunning("instagram")) updateStats(0, 0, "오류", "instagram");
+        return;
+    }
 
     const QJsonObject igFirstConn = igPostsPage(QString());
     const QJsonArray igFirstEdges = igFirstConn["edges"].toArray();
@@ -12141,6 +12360,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         if (m.hasMatch())
             igUserId = m.captured(1).isEmpty() ? (m.captured(2).isEmpty() ? m.captured(3) : m.captured(2)) : m.captured(1);
     }
+    if (!platformRunning("instagram")) return;
     if (igUserId.isEmpty()) {
         log("사용자 번호를 찾지 못했습니다 — 계정 이름이 맞는지, Chrome 에서 instagram.com 에 "
             "로그인되어 있는지 확인하세요.", "error", "instagram");
@@ -12199,7 +12419,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
 
     QString instagramDir = savePath + "/instagram";
     QDir().mkpath(instagramDir);
-    QString userDir = instagramDir + "/" + username;
+    QString userDir = accountDir(instagramDir, username);
     QDir().mkpath(userDir);
     // ── 타입별 폴더 분리 (posts/reels/stories/highlights) ──
     QString mediaDir      = FileHelper::typeFolder(userDir, "posts");       // 포스트 (기존 "media" → "posts")
@@ -12294,6 +12514,23 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
     DiskJsonBuffer allMedia(igBufTempDir, "instagram");
     int mediaDownloaded = 0;
     int imgCount = 0, vidCount = 0, carouselCount = 0;
+    // 실패로 끊긴 부분의 이름 — 끝에 모아 알리고 판을 '오류' 로 끝낸다. ★ 예전엔 끝 상태를 아예 알리지 않아, 스토리 · 릴스가 통째로 거절돼도
+    //   게시물이 도중에 끊겨도 '저장 중' 뒤에 '완료' 로 보였다(2026-12-24)
+    QStringList igWholeWalks;   // 끊김 없이 끝까지 본 목록들 — 엑셀까지 저장한 뒤에 표시를 적는다(먼저 적으면, 저장하지 못한 판의 줄을 다음 판이 일찍 멈춰 영영 못 적었다)
+    QStringList igCut;
+    MediaTally igMedia;
+    const auto igHave = [&](const QString &fp) { const bool had = QFile::exists(fp); if (had) igMedia.had(); return had; };
+    const auto igFetch = [&](const QString &url, const QString &fp, const QString &where) {
+        const bool ok = http.downloadFile(url, fp);
+        if (ok) igMedia.got();
+        else if (platformRunning("instagram")) igMedia.miss(http.lastDownloadStatus(), where);   // 중지로 끊긴 것은 실패가 아니다
+        return ok;
+    };
+    // 쉬는 동안에도 [중지] 를 본다 — 막힌 뒤에는 쪽 사이를 30초까지 쉰다
+    const auto igRest = [&]() {
+        for (int left = int(igDelay * 1000); left > 0 && platformRunning("instagram"); left -= 200) QThread::msleep(static_cast<unsigned long>(qMin(left, 200)));
+    };
+    auto igAnswered = [](const HttpResponse &r) { return r.isOk() && QJsonDocument::fromJson(r.data).isObject(); };   // 200 이어도 로그인 쪽 HTML 일 수 있다
     QString nextMaxId;
     bool hasMore = true;
 
@@ -12316,11 +12553,14 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
     if (!igWantPosts) hasMore = false;   // 게시물을 고르지 않았으면 한 쪽도 훑지 않는다
     while (hasMore && platformRunning("instagram")) {
         QJsonObject conn;
-        if (!igUsedFirstPage) { conn = igFirstConn; igUsedFirstPage = true; }
-        else                  { conn = igPostsPage(nextMaxId); }
+        // 첫 쪽을 못 받았으면 다시 묻는다 — igFail 은 그 뒤에 물은 프로필의 것이라, 잠깐 막힌 것도 '질의를 받지 않습니다' 로 끝났다
+        if (!igUsedFirstPage && !igFirstConn.isEmpty()) conn = igFirstConn;
+        else conn = igPostsPage(nextMaxId);
+        igUsedFirstPage = true;
         if (conn.isEmpty()) {
+            if (!platformRunning("instagram")) break;   // 중지로 끊긴 것은 실패가 아니다
             // 실패의 까닭은 igGraphql 이 이미 한글로 적었다. 여기서는 어떻게 할지만 정한다.
-            if (igFail == IgFail::SessionDead || igFail == IgFail::UserUnavailable) break;
+            if (igFail == IgFail::SessionDead || igFail == IgFail::UserUnavailable) { igCut << QStringLiteral("게시물"); break; }
             if (igFail == IgFail::Transient) {
                 igRateLimitHits++;
                 igDelay = qMin(igDelay * 2.0, 30.0);
@@ -12331,13 +12571,18 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                     updateStats(allMedia.count(), mediaDownloaded, QString("대기 %1s").arg(r), "instagram");
                     QThread::sleep(1);
                 }
-                if (igRateLimitHits > 5) { log("계속 막힙니다 — 여기서 멈춥니다(받은 것은 저장됩니다).", "error", "instagram"); break; }
+                if (igRateLimitHits > 5) {
+                    log("계속 막힙니다 — 여기서 멈춥니다(받은 것은 저장됩니다).", "error", "instagram");
+                    igCut << QStringLiteral("게시물");
+                    break;
+                }
                 continue;
             }
             // QueryStale — igPostsPage 가 사다리를 다 올라 보고도 안 된 것이다. 조용히 0개로 끝내지 않는다.
             log("인스타가 게시물 질의를 받지 않습니다 — 토큰도 새로 받아 보고 질의 번호도 떠 봤습니다. "
                 "잠시 뒤에 다시 해 보십시오. 계속 같으면 docs_instagram_2026-09.md 에 손으로 고치는 법이 적혀 있습니다.",
                 "error", "instagram");
+            igCut << QStringLiteral("게시물");
             break;
         }
         igRateLimitHits = 0;
@@ -12508,9 +12753,9 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                     }
                     if (cExt.isEmpty()) cExt = cUrl.contains("mp4") ? "mp4" : "jpg";
                     QString fp = mediaDir + "/" + igFilename(cExt, ci);
-                    if (QFile::exists(fp)) {
+                    if (igHave(fp)) {
                         nodeDownloaded = true; // 이미 존재하는 파일도 성공으로 간주
-                    } else if (http.downloadFile(cUrl, fp)) {
+                    } else if (igFetch(cUrl, fp, postUrl)) {
                         setIgMeta(fp);
                         mirrorToComplete(fp);
                         mediaDownloaded++;
@@ -12534,9 +12779,9 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                         log(QString("⚠️ 비디오 video_versions 없음, 썸네일 저장 (code=%1)").arg(code), "warning", "instagram");
                         nodeFailed = true;   // 영상은 아직 못 받았다 — 다음 판이 다시 본다(두 판 잇따르면 넘어간다)
                         QString fp = mediaDir + "/" + igFilename("jpg");
-                        if (QFile::exists(fp)) {
+                        if (igHave(fp)) {
                             nodeDownloaded = true;
-                        } else if (!vUrl.isEmpty() && http.downloadFile(vUrl, fp)) {
+                        } else if (!vUrl.isEmpty() && igFetch(vUrl, fp, postUrl)) {
                             setIgMeta(fp);
                             mirrorToComplete(fp);
                             mediaDownloaded++;
@@ -12552,9 +12797,9 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 }
                 if (!vUrl.isEmpty()) {
                     QString fp = mediaDir + "/" + igFilename("mp4");
-                    if (QFile::exists(fp)) {
+                    if (igHave(fp)) {
                         nodeDownloaded = true;
-                    } else if (http.downloadFile(vUrl, fp)) {
+                    } else if (igFetch(vUrl, fp, postUrl)) {
                         setIgMeta(fp);
                         mirrorToComplete(fp);
                         mediaDownloaded++;
@@ -12573,9 +12818,9 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 if (!ic.isEmpty()) {
                     QString iUrl = ic[0].toObject()["url"].toString();
                     QString fp = mediaDir + "/" + igFilename("jpg");
-                    if (QFile::exists(fp)) {
+                    if (igHave(fp)) {
                         nodeDownloaded = true;
-                    } else if (!iUrl.isEmpty() && http.downloadFile(iUrl, fp)) {
+                    } else if (!iUrl.isEmpty() && igFetch(iUrl, fp, postUrl)) {
                         setIgMeta(fp);
                         mirrorToComplete(fp);
                         mediaDownloaded++;
@@ -12632,7 +12877,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 allMedia.append(node);
             }
 
-            updateStats(allMedia.count(), mediaDownloaded, "수집 中", "instagram");
+            updateStats(allMedia.count(), mediaDownloaded, "수집 중", "instagram");
             if (postDt.isValid()) igNewestMs = qMax(igNewestMs, postDt.toMSecsSinceEpoch());
             // 다 받은 곳에서 일찍 멈추기 — 첫 쪽 맨 위 셋은 고정 글(옛 글)일 수 있어 세지도 끊지도 않는다.
             //   다운로드가 안 된 게시물(실패 · 미디어 끔)도 중립이다.
@@ -12692,8 +12937,8 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 QJsonObject nd = val.toObject();
                 QString cap;
                 QJsonArray capEdges = nd["edge_media_to_caption"].toObject()["edges"].toArray();
-                if (!capEdges.isEmpty()) cap = capEdges[0].toObject()["node"].toObject()["text"].toString().left(200);
-                if (cap.isEmpty()) cap = nd["caption"].toObject()["text"].toString().left(200);
+                if (!capEdges.isEmpty()) cap = capEdges[0].toObject()["node"].toObject()["text"].toString();
+                if (cap.isEmpty()) cap = nd["caption"].toObject()["text"].toString();
                 QString sc = nd["shortcode"].toString();
                 if (sc.isEmpty()) sc = nd["code"].toString();
                 qint64 ts = nd["taken_at_timestamp"].toVariant().toLongLong();
@@ -12718,7 +12963,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
             tmpWriter.save(tmpExcelPath);
         }
 
-        igConsecutiveOk++; if (igConsecutiveOk > 5) { igDelay = qMax(igDelay * 0.9, igBaseDelay); igRateLimitHits = 0; } QThread::msleep(static_cast<unsigned long>(igDelay * 1000));
+        igConsecutiveOk++; if (igConsecutiveOk > 5) { igDelay = qMax(igDelay * 0.9, igBaseDelay); igRateLimitHits = 0; } igRest();
     }
 
     if (igWantPosts) {
@@ -12747,7 +12992,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
             log(QString("두 판 잇따라 받지 못한 게시물 %1개는 일찍 멈춤을 더는 막지 않습니다(지워졌거나 막힌 듯 — 4~5주마다 끝까지 볼 때 다시 받아 봅니다)").arg(gaveUp), "info", "instagram");
         Common::putWalkFailures(userDir, igPostKind, igPostFailed + (igPrevPostFailed - igPostSeen));
     }
-    if (igPostsClean && !igPostsBroken) Common::putCleanWalkMark(userDir, igPostKind);
+    if (igPostsClean && !igPostsBroken) igWholeWalks << igPostKind;
     QHash<QString, qint64> igKnownReels;   // 받아 둔 릴스의 코드 → 파일 이름의 찍은 시각(초, 이름에 없으면 0)
     int igReelStreak = 0;
     // 릴스 단계가 정말 돌 때만 그 표시 · 실패 기록을 건드린다 — 게시물 단계에서 중지하면 릴스는 보지 않았다(지우면 지난 기록을 잃었다 — 검토)
@@ -12804,7 +13049,13 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 return c;
             };
             QJsonObject reelsConn = igTry("릴스 질의", reelsOnce);
-            if (reelsConn.isEmpty()) break;
+            if (reelsConn.isEmpty()) {
+                if (igFail != IgFail::None && platformRunning("instagram")) {   // 물음은 받아졌는데 비었으면 릴스가 없는 계정이다
+                    log(QString("릴스 목록을 끝까지 받지 못했습니다(%1쪽에서 끊김)").arg(reelsPages), "error", "instagram");
+                    igCut << QStringLiteral("릴스");
+                }
+                break;
+            }
             QJsonArray items;
             for (const auto &e : JsonShape::pickArray(reelsConn, {"edges", "items", "nodes"}))
                 items.append(e.toObject().contains("node") ? e.toObject()["node"] : e);
@@ -12876,7 +13127,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                             log(QString("릴스 낱장 정보를 받지 못했습니다 (HTTP %1) — 이 하나는 건너뜁니다.")
                                     .arg(mi.statusCode), "warning", "instagram");
                         }
-                        QThread::msleep(static_cast<unsigned long>(igDelay * 1000));
+                        igRest();
                     }
                 }
                 // 낱장 정보로 찍은 날짜를 알게 된 뒤에 기간을 가린다
@@ -12904,8 +13155,8 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                     QString reelName = sanitizeFilename(username + " (" + code + (reelDate.isEmpty() ? "" : "_" + reelDate) + "_reel).mp4", 200);
                     QString reelPostUrl = code.isEmpty() ? "" : QString("https://www.instagram.com/reel/%1/").arg(code);
                     QString filepath = reelsDir + "/" + reelName;
-                    const bool reelHad = QFile::exists(filepath);
-                    if (!reelHad && !http.downloadFile(videoUrl, filepath)) {
+                    const bool reelHad = igHave(filepath);
+                    if (!reelHad && !igFetch(videoUrl, filepath, reelPostUrl)) {
                         if (platformRunning("instagram")) {   // 중지로 끊긴 받기는 실패가 아니다
                             reelsDlFail++;
                             if (code.isEmpty()) ++reelsAnonFail; else igReelFailed.insert(code);
@@ -12941,7 +13192,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
             if (!reelsMore && !reelsEnough && platformRunning("instagram") && !igPeriodOn) igReelsClean = true;
             if (reelsEnough || !reelsMore) break;
             updateStats(allMedia.count(), mediaDownloaded, "수집 중", "instagram");
-            igConsecutiveOk++; if (igConsecutiveOk > 5) { igDelay = qMax(igDelay * 0.9, igBaseDelay); igRateLimitHits = 0; } QThread::msleep(static_cast<unsigned long>(igDelay * 1000));
+            igConsecutiveOk++; if (igConsecutiveOk > 5) { igDelay = qMax(igDelay * 0.9, igBaseDelay); igRateLimitHits = 0; } igRest();
         }
         if (reelsPastStart)
             log("기간의 시작 날보다 옛 릴스에 닿아 릴스는 여기서 멈춥니다.", "info", "instagram");
@@ -12949,7 +13200,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         Common::putWalkFailures(userDir, "ig_reels", igReelFailed + (igPrevReelFailed - igReelSeen));
         // 영상 주소 · 영상을 처음 못 받은 릴스가 있으면 다음 판이 끝까지 보며 다시 받는다(두 판 잇따른 것은 넘어간다).
         //   코드가 없는 릴스의 실패는 가릴 수 없어 늘 막는다
-        if (igReelsClean && igNewReelFails.isEmpty() && reelsAnonFail == 0) Common::putCleanWalkMark(userDir, "ig_reels");
+        if (igReelsClean && igNewReelFails.isEmpty() && reelsAnonFail == 0) igWholeWalks << QStringLiteral("ig_reels");
         log(QString("릴스: %1개").arg(reelsCount), "success", "instagram");
         if (reelsNoUrl > 0)
             log(QString("릴스 %1개는 영상 주소를 받지 못해 빠졌습니다 — 잠시 뒤에 다시 해 보십시오.")
@@ -12974,9 +13225,11 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
             QString tagUrl = QString("https://www.instagram.com/api/v1/usertags/%1/feed/?count=12").arg(userId);
             if (!tagMaxId.isEmpty()) tagUrl += "&max_id=" + tagMaxId;
             HttpResponse tr = http.get(tagUrl, baseHeaders);
-            if (!tr.isOk()) {
-                log(QString("태그된 글을 받지 못했습니다 (HTTP %1) — 태그됨은 건너뜁니다.").arg(tr.statusCode),
-                    "warning", "instagram");
+            if (!igAnswered(tr)) {
+                if (platformRunning("instagram")) {
+                    log(QString("태그된 글을 끝까지 받지 못했습니다 (HTTP %1, %2쪽에서 끊김)").arg(tr.statusCode).arg(tagPages), "error", "instagram");
+                    igCut << QStringLiteral("태그된 글");
+                }
                 break;
             }
             const QJsonObject tj = tr.json();
@@ -13015,7 +13268,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                         .arg(stamp.isEmpty() ? QString() : stamp + "_", code,
                              QString("tagged"), media.size() > 1 ? QString("_%1").arg(++idx) : QString(), ext));
                     const QString fp = taggedDir + "/" + name;
-                    if (!QFile::exists(fp) && http.downloadFile(url, fp)) {
+                    if (!igHave(fp) && igFetch(url, fp, "https://www.instagram.com/p/" + code)) {
                         const QString postUrl = "https://www.instagram.com/p/" + code;
                         Common::addExifMetadata(fp, "@" + username, "", "Instagram @" + username, postUrl,
                                                 dt.isValid() ? dt.toString(Qt::ISODate) : "");
@@ -13032,7 +13285,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                                                 {"taken_at", ta}, {"media_type", it["media_type"].toInt()},
                                                 {"caption", it["caption"].toObject()},
                                                 {"like_count", it["like_count"].toInt()}, {"comment_count", it["comment_count"].toInt()}});
-                QThread::msleep(static_cast<unsigned long>(igDelay * 1000));
+                igRest();
             }
             if (tagEnough) break;
             tagMaxId = JsonShape::pickString(tj, {"next_max_id", "max_id", "next_cursor", "end_cursor"});
@@ -13052,7 +13305,12 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         log("스토리 수집 중...", "info", "instagram");
         QString storiesUrl = QString("https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=%1").arg(userId);
         HttpResponse storiesResp = http.get(storiesUrl, baseHeaders);
-        if (storiesResp.isOk()) {
+        if (!igAnswered(storiesResp)) {
+            if (platformRunning("instagram")) {
+                log(QString("스토리를 받지 못했습니다 (HTTP %1)").arg(storiesResp.statusCode), "error", "instagram");
+                igCut << QStringLiteral("스토리");
+            }
+        } else {
             QJsonArray reels = JsonShape::pickArray(storiesResp.json(), {"reels_media", "reels", "items"});
             int storiesCount = 0;
             for (const auto &reel : reels) {
@@ -13078,7 +13336,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                         QString storyName = sanitizeFilename(username + " (" + story["pk"].toVariant().toString() + (storyDate.isEmpty() ? "" : "_" + storyDate) + "_story)." + ext, 200);
                         QString storyPostUrl = QString("https://www.instagram.com/stories/%1/").arg(username);
                         QString filepath = storiesDir + "/" + storyName;
-                        if (!QFile::exists(filepath) && http.downloadFile(storyUrl, filepath)) {
+                        if (!igHave(filepath) && igFetch(storyUrl, filepath, storyPostUrl)) {
                             qint64 ta = story["taken_at"].toVariant().toLongLong();
                             QDateTime sDt = ta > 0 ? QDateTime::fromSecsSinceEpoch(ta, QTimeZone::utc()) : QDateTime();
                             // EXIF → Finder comment → xattr+mtime
@@ -13120,8 +13378,9 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         QString highlightsTrayUrl = QString("https://www.instagram.com/api/v1/highlights/%1/highlights_tray/").arg(userId);
         HttpResponse hlResp = http.get(highlightsTrayUrl, baseHeaders);
         int highlightsMediaCount = 0;
+        int hlMissed = 0;   // 안을 받지 못한 하이라이트
 
-        if (hlResp.isOk()) {
+        if (igAnswered(hlResp)) {
             const QJsonObject hlBody = hlResp.json();
             QJsonArray tray = JsonShape::pickArray(hlBody, {"tray", "highlights", "items"});
             log(QString("하이라이트: %1개 발견").arg(tray.size()), "info", "instagram");
@@ -13142,7 +13401,12 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 QString hlItemsUrl = QString("https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=highlight:%1").arg(highlightId.contains(":") ? highlightId.split(":").last() : highlightId);
                 HttpResponse hlItemsResp = http.get(hlItemsUrl, baseHeaders);
 
-                if (hlItemsResp.isOk()) {
+                if (!igAnswered(hlItemsResp)) {
+                    if (platformRunning("instagram")) {
+                        ++hlMissed;
+                        log(QString("  「%1」 을 받지 못했습니다 (HTTP %2)").arg(highlightTitle).arg(hlItemsResp.statusCode), "warning", "instagram");
+                    }
+                } else {
                     QJsonObject reelsMedia = hlItemsResp.json()["reels_media"].toArray().isEmpty()
                         ? QJsonObject()
                         : hlItemsResp.json()["reels_media"].toArray()[0].toObject();
@@ -13183,7 +13447,7 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                             QString hlPostUrl = QString("https://www.instagram.com/stories/highlights/%1/")
                                 .arg(highlightId.contains(":") ? highlightId.split(":").last() : highlightId);
                             QString filepath = hlSubDir + "/" + hlName;
-                            if (!QFile::exists(filepath) && http.downloadFile(storyUrl, filepath)) {
+                            if (!igHave(filepath) && igFetch(storyUrl, filepath, hlPostUrl)) {
                                 qint64 ta = story["taken_at"].toVariant().toLongLong();
                                 QDateTime hDt = ta > 0 ? QDateTime::fromSecsSinceEpoch(ta, QTimeZone::utc()) : QDateTime();
                                 // EXIF → Finder comment → xattr+mtime
@@ -13211,11 +13475,13 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
                 }
 
                 updateStats(allMedia.count(), mediaDownloaded, "수집 중", "instagram");
-                igConsecutiveOk++; if (igConsecutiveOk > 5) { igDelay = qMax(igDelay * 0.9, igBaseDelay); igRateLimitHits = 0; } QThread::msleep(static_cast<unsigned long>(igDelay * 1000));
+                igConsecutiveOk++; if (igConsecutiveOk > 5) { igDelay = qMax(igDelay * 0.9, igBaseDelay); igRateLimitHits = 0; } igRest();
             }
             log(QString("하이라이트: %1개 다운로드").arg(highlightsMediaCount), "success", "instagram");
-        } else {
+            if (hlMissed > 0) igCut << QString("하이라이트 %1개").arg(hlMissed);
+        } else if (platformRunning("instagram")) {
             log(QString("하이라이트 목록 가져오기 실패 (HTTP %1)").arg(hlResp.statusCode), "error", "instagram");
+            igCut << QStringLiteral("하이라이트");
         }
     }
 
@@ -13224,6 +13490,11 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
     if (igNewestMs > 0) noteTrackNewest(igNewestMs);
     if (igKnownStop > 0) noteTrackEarlyStop(igKnownStop);
     updateStats(allMedia.count(), mediaDownloaded, "저장 중", "instagram");
+    // ★ 버퍼가 조용히 실패했으면(디스크 참·권한) 결과가 말없이 짧아진다. 반드시 알린다.
+    const bool igBufferOk = allMedia.ok();
+    if (!igBufferOk)
+        log("⚠ 수집 버퍼 쓰기에 실패한 항목이 있습니다 — 결과가 일부 빠졌을 수 있습니다."
+            " 저장 디스크의 남은 공간을 확인하십시오.", "error", "instagram");
 
     if (saveExcel && allMedia.count() > 0) {
         log("Excel 저장...", "info", "instagram");
@@ -13235,16 +13506,12 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         QString igExcelPath = FileHelper::typeExcelPath(excelDir, username, igType);
 
         // 새 데이터 준비
-    // ★ 버퍼가 조용히 실패했으면(디스크 참·권한) 결과가 말없이 짧아진다. 반드시 알린다.
-    if (!allMedia.ok())
-        log("⚠ 수집 버퍼 쓰기에 실패한 항목이 있습니다 — 결과가 일부 빠졌을 수 있습니다."
-            " 저장 디스크의 남은 공간을 확인하십시오.", "error", "instagram");
         QJsonArray allMediaArray = allMedia.readAll();
         auto extractIgRow = [](const QJsonObject &node) -> QStringList {
             QString caption;
             QJsonArray capEdges = node["edge_media_to_caption"].toObject()["edges"].toArray();
-            if (!capEdges.isEmpty()) caption = capEdges[0].toObject()["node"].toObject()["text"].toString().left(200);
-            if (caption.isEmpty()) caption = node["caption"].toObject()["text"].toString().left(200);
+            if (!capEdges.isEmpty()) caption = capEdges[0].toObject()["node"].toObject()["text"].toString();   // 온전한 글(예전엔 200자만 적었다)
+            if (caption.isEmpty()) caption = node["caption"].toObject()["text"].toString();
             if (caption.isEmpty()) caption = node["_title"].toString();   // 하이라이트 제목
             QString sc = node["_key"].toString();                        // 태그됨 · 스토리 · 하이라이트
             if (sc.isEmpty()) sc = node["shortcode"].toString();
@@ -13267,22 +13534,19 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
 
         // 기존 파일 읽기
         QSet<QString> existingCodes;
-        QList<QStringList> oldRows;
-        if (QFile::exists(igExcelPath)) {
-            QXlsx::Document existDoc(igExcelPath);
-            int lastRow = existDoc.dimension().lastRow();
-            for (int r = 2; r <= lastRow; ++r) {
-                QString scode = existDoc.read(r, 1).toString().trimmed();
-                if (scode.isEmpty() || scode.startsWith("─") || scode.startsWith("═")) continue;
-                existingCodes.insert(scode);
-                QStringList cols;
-                for (int c = 1; c <= 7; ++c) cols << existDoc.read(r, c).toString();
-                oldRows.append(cols);
-            }
+        QList<QStringList> oldRows, before;
+        const bool igMayWrite = takeOldRows(this, "instagram", igExcelPath, 7, &before);
+        for (const QStringList &cols : std::as_const(before)) {
+            const QString scode = cols[0].trimmed();
+            if (scode.startsWith("─") || scode.startsWith("═")) continue;   // 지난 판들의 구분 줄
+            existingCodes.insert(scode);
+            oldRows.append(cols);
         }
 
         // 새 데이터 중복 제거 + 날짜 정렬
         QList<QStringList> newRows;
+        QHash<QString, qsizetype> oldAt;
+        for (qsizetype i = 0; i < oldRows.size(); ++i) oldAt.insert(oldRows[i][0].trimmed(), i);
         for (const auto &val : allMediaArray) {
             QJsonObject node = val.toObject();
             QString sc = node["_key"].toString();
@@ -13291,6 +13555,11 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
             if (!sc.isEmpty() && !existingCodes.contains(sc)) {
                 existingCodes.insert(sc);   // 같은 판에서 두 번 오면(쪽 겹침) 한 줄만
                 newRows.append(extractIgRow(node));
+            } else if (const qsizetype at = oldAt.value(sc, -1); at >= 0) {
+                // 옛 판이 망가뜨린 칸(주소로 바뀌어 빈 설명 · 200자에서 자른 설명)을 다시 받은 것으로 고친다
+                const QStringList fresh = extractIgRow(node);
+                ExcelWriter::mendRow(oldRows[at], fresh);
+                ExcelWriter::mendCut(oldRows[at][5], fresh[5], 200);
             }
         }
         // 날짜 내림차순 정렬
@@ -13306,11 +13575,21 @@ void HanishikiBackend::runInstagramCollection(const QJsonObject &config)
         }
         for (const auto &r : oldRows) writer.writeRow(row++, r);
         writer.autoFitColumns(hdrs);
-        if (writer.save(igExcelPath))
+        if (igMayWrite && writer.save(igExcelPath)) {
             QFile::remove(FileHelper::typeExcelPath(excelDir, username, igType + "_inprogress"));   // 중간 저장본 — 위 체크포인트 설명
-        FileHelper::setDownloadMeta(igExcelPath, "https://instagram.com");
-        log(QString("Excel 저장: +%1개 (총 %2개)").arg(newRows.size()).arg(newRows.size() + oldRows.size()), "success", "instagram");
+            FileHelper::setDownloadMeta(igExcelPath, "https://instagram.com");
+            log(QString("Excel 저장: +%1개 (총 %2개)").arg(newRows.size()).arg(newRows.size() + oldRows.size()), "success", "instagram");
+        } else {
+            igCut << QStringLiteral("엑셀");
+            igWholeWalks.clear();   // 적지 못한 줄이 있다 — 다음 판이 끝까지 보며 다시 적는다
+        }
     }
+    if (igBufferOk)
+        for (const QString &kind : std::as_const(igWholeWalks)) Common::putCleanWalkMark(userDir, kind);
+    if (platformRunning("instagram") && tellMissed(this, igMedia, "instagram")) igCut << QStringLiteral("그림 · 영상");
+    if (!igCut.isEmpty() && platformRunning("instagram"))
+        log(QString("끝까지 받지 못한 것: %1 — 까닭은 위에 적었습니다. 받은 것은 저장했습니다").arg(igCut.join(", ")), "error", "instagram");
+    updateStats(allMedia.count(), mediaDownloaded, igCut.isEmpty() && igBufferOk ? "완료" : "오류", "instagram");
 }
 
 void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
@@ -13335,7 +13614,7 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
 
     QString url = config["url"].toString();
     QString path = config["path"].toString();
-    if (path.startsWith(QLatin1Char('~'))) path.replace(0, 1, QDir::homePath());
+    expandTilde(path);
 
     QString quality = config["quality"].toString("1080p");
     QString type = config["type"].toString("video");
@@ -13367,7 +13646,12 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
     const bool ytCompleteOnly = config.value("completeOnly").toBool(false);
     const QString ytOutTemplate = flatLayout
         ? ytTypeDir + "/%(timestamp+32400>%Y%m%d,upload_date)s_%(channel,uploader).50B_%(title).140B [%(id)s].%(ext)s"
+#ifdef Q_OS_LINUX
+        // 우분투의 디스크(ext4)는 이름 한 칸이 255 '바이트' 까지다 — 자르지 않으면 긴 한글 · 일본어 제목이 'File name too long' 으로 실패한다
+        : ytTypeDir + "/%(channel,uploader).180B/%(timestamp+32400>%Y%m%d,upload_date)s_%(title).190B.%(ext)s";
+#else
         : ytTypeDir + "/%(channel,uploader)s/%(timestamp+32400>%Y%m%d,upload_date)s_%(title)s.%(ext)s";
+#endif
 
     QStringList urls;
     for (const auto &line : url.split('\n')) {
@@ -13389,8 +13673,12 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
     if (!QFileInfo(ytdlpPath).isFile() && QStandardPaths::findExecutable(ytdlpPath).isEmpty()
         && QStandardPaths::findExecutable(ytdlpPath, {QStringLiteral("/opt/homebrew/bin"), QStringLiteral("/usr/local/bin")}).isEmpty()) {
         log(QString("yt-dlp 를 찾지 못했습니다.\n"
+#ifdef Q_OS_LINUX
+                    "   앱의 설치가 온전하지 않습니다 — 앱의 .deb 파일을 다시 설치해 주십시오."),
+#else
                     "   찾아본 곳: 앱 번들(Contents/MacOS · Resources/tools) · PATH\n"
                     "   설정 → 자가진단에서 도구를 다시 받아 주세요."),
+#endif
             "error", platform);
         return;
     }
@@ -13704,10 +13992,19 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
 
     QString script;
     script += "#!/bin/bash\n";
+#ifdef Q_OS_LINUX
+    script += "export PATH=" + esc(appDir) + ":" + esc(Common::bundledToolsDir()) + ":\"$PATH\"\n";
+#else
     script += "export PATH=" + esc(appDir) + ":/opt/homebrew/bin:/usr/local/bin:\"$PATH\"\n";
+#endif
     // ★ 한글/유니코드 채널·제목 파일명 — Python(yt-dlp) UTF-8 강제 (로케일 미설정 시 ASCII 폴백 → UnicodeError 방지)
     script += "export PYTHONUTF8=1\nexport PYTHONIOENCODING=UTF-8\n";
+#ifdef Q_OS_LINUX
+    // 한국어로 깐 우분투에는 en_US.UTF-8 이 없을 수 있다(C.UTF-8 은 늘 있다)
+    script += "export LANG=\"${LANG:-C.UTF-8}\"\nexport LC_ALL=\"${LC_ALL:-$LANG}\"\n";
+#else
     script += "export LANG=\"${LANG:-en_US.UTF-8}\"\nexport LC_ALL=\"${LC_ALL:-en_US.UTF-8}\"\n";
+#endif
     // ★ 터미널은 앱의 환경을 물려받지 않는다 — 껍데기(tools/yt-dlp)가 앱과 같은 파이썬을 쓰도록 알려 준다.
     //   없으면 껍데기가 Application Support 를 훑다 옛 앱(Predormition 등)의 낡은 python_env 를 잡을 수 있다.
     {
@@ -13799,18 +14096,30 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
         log("스크립트 생성 실패", "error", platform);
         return;
     }
-    scriptFile.write(script.toUtf8());
+    const QByteArray scriptBytes = script.toUtf8();
+    const bool scriptWhole = scriptFile.write(scriptBytes) == scriptBytes.size() && scriptFile.flush();
     scriptFile.close();
+    if (!scriptWhole) {   // 잘린 스크립트는 끝 표시를 남기지 못한다
+        log("다운로드 스크립트를 다 쓰지 못했습니다 — 임시 디스크가 찼습니다", "error", platform);
+        return;
+    }
 #ifndef Q_OS_WIN
     scriptFile.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
                               QFileDevice::ReadGroup | QFileDevice::ExeGroup);
     // ★ Qt setPermissions 가 NAS 등에서 실패할 수 있음 → chmod 직접 + quarantine 제거
     QProcess::execute("/bin/chmod", {"+x", scriptPath});
+#ifdef Q_OS_MACOS
     QProcess::execute("/usr/bin/xattr", {"-d", "com.apple.quarantine", scriptPath});
+#endif
 #endif
 
     // Launch terminal with script
     log(QString("터미널에서 %1개 URL 다운로드 시작...").arg(urls.size()), "info", platform);
+    auto ytGone = std::make_shared<std::atomic<bool>>(false);   // 스크립트가 끝났다(끝 표시를 남겼든 아니든)
+    // ★ 새로 받았는가는 yt-dlp 의 장부로 본다 — 내려받기와 합치기까지 끝난 영상만 적힌다. 예전엔 '[download] 100%' 줄로 보아, 자막이나 소리만 받고
+    //   영상은 거절된 판도 '완료' 였다(검토 19회차)
+    const qint64 ytArchiveWas = QFileInfo(ytArchive).size();
+    auto ytAny = std::make_shared<std::atomic<bool>>(false);    // 이미 받은 것이 있었다(썸네일만 받는 판은 장부에 적히지 않으므로 받은 줄도)
 #ifdef Q_OS_WIN
     QProcess::startDetached("cmd.exe", {"/c", "start", "Hanishiki-YouTube", QDir::toNativeSeparators(scriptPath)});
 #else
@@ -13827,13 +14136,12 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
     {
         const QString scriptPathCopy = scriptPath;
         const QString platformCopy = platform;
-        auto launch = [this, scriptPathCopy, platformCopy]() {
+        auto launch = [this, scriptPathCopy, platformCopy, ytGone, ytAny, thumbsOnly = type == QLatin1String("thumbnail")]() {
             // ★ 이 판을 띄우기 전에 중지를 눌렀으면 띄우지 않는다. 중지(stopYoutube · stopNiconico)도 이 메인 스레드에서 돌므로 엇갈리지
             //   않는다. 예전엔 프록시 확인 · 장부 채우기 동안 누른 중지를 놓치고 그대로 띄워, 중지 단추가 닿지 않는 판이 몇 시간 돌았다(검토).
             if (!platformRunning(platformCopy)) return;
-            const QString key = m_terminalLogPaths.contains(platformCopy) ? platformCopy
-                              : (m_terminalLogPaths.contains("naikakukai") ? QStringLiteral("naikakukai")
-                                                                           : platformCopy);
+            const QString key = terminalLogPath(platformCopy).isEmpty() && !terminalLogPath(QStringLiteral("naikakukai")).isEmpty()
+                              ? QStringLiteral("naikakukai") : platformCopy;
             QProcess *p = new QProcess(this);
             p->setProgram(QStringLiteral("/bin/bash"));
             p->setArguments({scriptPathCopy});
@@ -13850,7 +14158,8 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
             //   상태를 가진 디코더로 푼다.
             auto pending = std::make_shared<QString>();
             auto dec = std::make_shared<QStringDecoder>(QStringDecoder::Utf8);
-            connect(p, &QProcess::readyRead, this, [this, raw, key, pending, dec]() {
+            connect(p, &QProcess::errorOccurred, this, [ytGone](QProcess::ProcessError e) { if (e == QProcess::FailedToStart) ytGone->store(true); });
+            connect(p, &QProcess::readyRead, this, [this, raw, key, pending, dec, ytAny, thumbsOnly]() {
                 *pending += QString(dec->decode(raw->readAll()));
                 int at;
                 while ((at = pending->indexOf(QLatin1Char('\n'))) >= 0) {
@@ -13858,6 +14167,10 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
                     pending->remove(0, at + 1);
                     const int cr = line.lastIndexOf(QLatin1Char('\r'));
                     if (cr >= 0) line = line.mid(cr + 1);
+                    // 썸네일 줄은 영상을 받기 전에도 나오므로 썸네일만 받는 판에서만 센다
+                    if (line.contains(QLatin1String("has already been recorded in the archive"))
+                        || (thumbsOnly && line.contains(QLatin1String("humbnail")) && !line.startsWith(QLatin1String("ERROR")) && !line.startsWith(QLatin1String("WARNING"))))
+                        ytAny->store(true);
                     if (!line.trimmed().isEmpty()) writeTerminalLog(line.trimmed(), key);
                 }
                 const int cr = pending->lastIndexOf(QLatin1Char('\r'));
@@ -13868,12 +14181,13 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
                 }
             });
             connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished), this,
-                    [this, raw, key, platformCopy, pending](int, QProcess::ExitStatus) {
+                    [this, raw, key, platformCopy, pending, ytGone](int, QProcess::ExitStatus) {
                 const QString rest = pending->trimmed();
                 pending->clear();
                 if (!rest.isEmpty()) writeTerminalLog(rest, key);   // 줄바꿈 없이 끝난 마지막 줄
                 if (m_batchProcs.value(platformCopy) == raw) m_batchProcs.remove(platformCopy);
                 raw->deleteLater();
+                ytGone->store(true);
             });
             m_batchProcs.insert(platformCopy, p);
             p->start();
@@ -13885,13 +14199,20 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
 #endif
 
     // Monitor progress from status file
+    bool ytNoEnd = false;   // 스크립트가 도중에 죽었다 — 어디까지 받았는지 모른다
     while (platformRunning(platform)) {
         QThread::sleep(1);
 
-        QFile sf(statusFile);
-        if (!sf.open(QIODevice::ReadOnly)) continue;
-        QString status = QString::fromUtf8(sf.readAll()).trimmed();
-        sf.close();
+        const bool gone = ytGone->load();   // 파일보다 먼저 본다 — 마지막에 쓴 끝 표시를 놓치지 않게
+        QString status;
+        if (QFile sf(statusFile); sf.open(QIODevice::ReadOnly)) status = QString::fromUtf8(sf.readAll()).trimmed();
+        if (gone && !status.startsWith(QLatin1String("DONE:")) && platformRunning(platform)) {
+            // ★ 예전엔 끝 표시만 기다려, 스크립트가 그것을 쓰지 못하고 끝나면(임시 디스크가 차거나 빠짐) '다운로드 중' 에 멈춰 있었다(검토 18회차)
+            log("다운로드 스크립트가 끝 표시를 남기지 못하고 끝났습니다 — 임시 디스크가 찼거나 빠졌는지 보십시오", "error", platform);
+            status = QStringLiteral("DONE:0:%1").arg(urls.size());
+            ytNoEnd = true;
+        }
+        if (status.isEmpty()) continue;
 
         if (status.startsWith("DONE:")) {
             QStringList parts = status.split(":");
@@ -13906,9 +14227,21 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
             if (ytStoppedRun) {
                 log("중지됨 — 이미 받은 것까지 정리합니다", "warning", platform);
             } else {
-                log(QString("Complete! Success: %1, Failed: %2").arg(success).arg(fail), "success", platform);
+                for (int i = 0; i < 30 && !ytGone->load(); ++i) QThread::msleep(100);   // 마지막 출력 줄까지 온 뒤에 본다
+                // ★ 예전엔 주소가 모두 실패해도 '완료' 였고, 실패한 수가 '미디어' 칸에 떴다(검토 18회차). 비공개 영상 하나를 건너뛴 채널도 yt-dlp 는 실패로 끝나므로
+                //   실패한 주소의 수만으로는 모른다 — 받은 것도 이미 있던 것도 하나 없을 때만 '오류' 다
+                if (ytNoEnd) {
+                    updateStats(0, 0, "오류", platform);   // 까닭은 위에 적었다
+                } else if (success == 0 && fail > 0 && !ytAny->load() && QFileInfo(ytArchive).size() <= ytArchiveWas) {
+                    log(QString("하나도 받지 못했습니다(주소 %1개) — 까닭은 터미널 창에 있습니다").arg(fail), "error", platform);
+                    updateStats(0, 0, "오류", platform);
+                } else if (fail > 0) {
+                    log(QString("끝났습니다 — 주소 %1개는 다 받았고, %2개는 받지 못한 것이 있습니다(까닭은 터미널 창에)").arg(success).arg(fail), "warning", platform);
+                } else {
+                    log(QString("Complete! Success: %1, Failed: %2").arg(success).arg(fail), "success", platform);
+                }
                 log("Path: " + path, "info", platform);
-                updateStats(success, fail, "Done", platform);
+                updateStats(success, 0, "Done", platform);
             }
 
             // ── 진짜 페이지 캡쳐(SingleFile) ────────────────────────────────
@@ -14030,6 +14363,14 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
                 const bool ytAlreadyDone = !mediaPath.isEmpty() && ytStored == ytSig(mediaPath);
                 const bool ytRetrying = !mediaPath.isEmpty() && ytStored == ytSig(mediaPath) + QStringLiteral("|retry");   // 지난번 EXIF 실패
                 if (ytAlreadyDone) ytDoneNow.insert(ytDoneKey, ytDone.value(ytDoneKey));
+                // 원본은 없어지고 info.json 만 남은 것(끊긴 정리 — 정리 장부에 있다)의 크기 기록은 이어 둔다 — 확장 속성이 없는 디스크(exFAT)에서는
+                //   아래에서 그 크기로 _complete 의 사본을 알아본다. 그 사이에 옵션을 끈 판 · 중지한 판이 돌아도 잊지 않게
+                if (ytLedgerSet.contains(info["extractor_key"].toString().toLower() + " " + info["id"].toString())) {
+                    for (const QString &ext : ytFinalExts) {
+                        const QString k = QDir(ytTypeDir).relativeFilePath(base + "." + ext);
+                        if (k != ytDoneKey && ytDone.contains(k)) ytDoneNow.insert(k, ytDone.value(k));
+                    }
+                }
                 if (!mediaPath.isEmpty() && !ytAlreadyDone) {
                     // ★ EXIF 를 적으면 파일 시각이 지금으로 바뀐다 — 예전 판의 시각인지는 그 전에 본다
                     const QDateTime ytMediaTime = ytFileTime(mediaPath);
@@ -14109,7 +14450,12 @@ void HanishikiBackend::runYoutubeDownload(const QJsonObject &config)
                         for (const QString &ext : ytFinalExts) {
                             if (!leftMirror.isEmpty()) break;
                             const QString m = ytMirrorPathOf(info, infoPath, bn + "." + ext);
-                            if (QFileInfo::exists(m) && ytFileIsFromUrl(m, info["webpage_url"].toString())) leftMirror = m;
+                            // ★ 확장 속성이 없는 디스크(exFAT · 일부 서버)의 사본에는 받은 곳이 없다 — 그것만 보면 끊긴 정리를 영영 마치지 못한다.
+                            //   정리 전에 적어 둔 원본의 크기(.yt_postprocessed.txt)와 같으면 그 원본의 사본이다. 여기서는 영상을 지우거나 덮지 않는다
+                            const qint64 lostSize = ytDone.value(QDir(ytTypeDir).relativeFilePath(base + "." + ext)).section(QLatin1Char(':'), 0, 0).toLongLong();
+                            if (QFileInfo::exists(m) && (ytFileIsFromUrl(m, info["webpage_url"].toString())
+                                                         || (lostSize > 0 && QFileInfo(m).size() == lostSize)))
+                                leftMirror = m;
                         }
                     }
                     if (finished && (ie.isEmpty() || vid.isEmpty())) {
@@ -14414,21 +14760,19 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
     // ★ '전체' 는 자기 자신을 user · bookmarks 로 다시 부른다. 안쪽 부름까지 동시성 자리를 잡으면 바깥이 쥔 자리를
     //   기다리며 영영 멈췄다(전체 대상 둘이 함께 돌거나 동시 1개일 때 — 검토). 안쪽은 자리를 잡지 않는다.
     std::optional<CollectionGuard> _cg;
-    if (!config["_nested"].toBool(false)) _cg.emplace(platformSem("pixiv"), this, "pixiv");
-    setIntegrityActiveForPlatform("pixiv", config["integrityCheck"].toBool(false));
-    if (config["method"].toString() == "chrome") {
-        runRealChromeCollection(config);
-        return;
+    if (!config["_nested"].toBool(false)) {
+        _cg.emplace(platformSem("pixiv"), this, "pixiv", config);
+        if (!_cg->ok) return;
     }
-    if (config["method"].toString() == "web") {
-        // ★ 내부 QWebEngine 대신 실제 Chrome (CDP)로 라우팅 — PHPSESSID 자동 주입 + 봇 탐지 우회
+    setIntegrityActiveForPlatform("pixiv", config["integrityCheck"].toBool(false));
+    if (viaRealChrome(config)) {
         runRealChromeCollection(config);
         return;
     }
     QString sessionId = config["sessionId"].toString();
     QString target = config["target"].toString().trimmed();
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     int maxCount = config["count"].toInt(0);
     // ★ 다 받은 곳에서 일찍 멈추기(사용자 2026-10-24) — 이번 판 전에 받아 둔 작품이 이만큼 이어지면 끝낸다(0 = 끝까지)
     const int pxStopAfterKnown = qMax(0, config["stopAfterKnown"].toInt(0));
@@ -14458,37 +14802,26 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
     // ── ALL: 전체 수집 (유저 작품 + 북마크) ──
     if (type == "all") {
         log("═══ 전체 수집 모드 ═══", "success", "pixiv");
-        QStringList subTypes = {"user", "bookmarks"};
-        // ★ 디스코드와 같은 구조라 같은 고장이 있었다 — runPixivCollection() 이 void 라
-        //   하위 수집이 전부 실패해도 결과를 보지 않고 "전체 수집 완료!" 를 success 로
-        //   찍었다. 아카이버에서 이건 가장 나쁘다(받았다고 믿고 넘어간다).
-        // ★ 통째로 실패한 하위 판을 이 트랙에서만 센다 — 함께 도는 다른 트랙이 공용 m_collectionErrorCount 를 올려
-        //   멀쩡한 대상이 '전체 수집 실패' 로 적혔다(검토). 쪽 하나 실패 같은 오류 줄은 세지 않는다(단일 판과 같게 — 검토).
-        //   트랙이 없는 판(단일)은 예전 공용 값을 쓴다.
-        const QString tkAll = currentThreadTrackKey();
-        auto errNow = [&]() -> int {
-            if (tkAll.isEmpty()) return m_collectionErrorCount;
-            QMutexLocker lk(&m_trackMetaMutex);
-            return m_trackMeta.value(tkAll).fatal;
-        };
-        if (tkAll.isEmpty()) m_collectionErrorCount = 0;
-        const int errStart = errNow();
-        for (int i = 0; i < subTypes.size(); ++i) {
-            if (!platformRunning("pixiv")) break;
-            log(QString("▶ [%1/%2] %3 수집...").arg(i+1).arg(subTypes.size()).arg(subTypes[i]), "info", "pixiv");
+        // ★ 디스코드와 같은 구조라 같은 고장이 있었다 — 하위 수집이 전부 실패해도 "전체 수집 완료!" 를 success 로 찍었다.
+        //   아카이버에서 이건 가장 나쁘다(받았다고 믿고 넘어간다). 통째로 실패한 하위 판만 센다 — 쪽 하나 실패 같은 오류 줄은 세지 않는다
+        //   (단일 판과 같게 — 검토). 묶음이 다르다 — 북마크는 다른 장부에 쌓는 남의 작품이다.
+        static const QList<QPair<QString, QString>> kParts = {
+            {QStringLiteral("user"), QStringLiteral("작품")}, {QStringLiteral("bookmarks"), QStringLiteral("북마크")}};
+        QStringList failedParts;
+        for (int i = 0; i < kParts.size(); ++i) {
+            if (!platformRunning("pixiv")) return;
+            log(QString("▶ [%1/%2] %3 수집...").arg(i + 1).arg(kParts.size()).arg(kParts[i].second), "info", "pixiv");
             QJsonObject subConfig = config;
-            subConfig["type"] = subTypes[i];
+            subConfig["type"] = kParts[i].first;
             subConfig["_nested"] = true;
+            NestedRun part(kParts[i].first);
             runPixivCollection(subConfig);
+            if (part.failed()) failedParts << kParts[i].second;
         }
-        const int errAll = errNow() - errStart;
-        if (errAll > 0) {
-            log(QString("═══ 전체 수집 실패 — %1건이 오류로 끝났습니다 ═══")
-                    .arg(errAll), "error", "pixiv");
-            updateStats(0, 0, "오류", "pixiv");
-        } else {
-            log("═══ 전체 수집 완료! ═══", "success", "pixiv");
-        }
+        if (!platformRunning("pixiv")) return;
+        if (failedParts.isEmpty()) log("═══ 전체 수집 완료! ═══", "success", "pixiv");
+        else log(QString("═══ 받지 못한 것이 있습니다: %1 — 까닭은 위에 적었습니다 ═══").arg(failedParts.join(", ")), "error", "pixiv");
+        updateStats(0, 0, "완료", "pixiv");   // 통째로 실패한 하위 판이 있으면 판은 '오류' 로 끝난다(RunTally)
         return;
     }
 
@@ -14552,7 +14885,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
         userId = target;
     } else {
         log("올바른 유저 ID, 일러스트/소설 URL, 또는 유저 URL을 입력하세요.", "error", "pixiv");
-        noteCollectionFatal();   // 상위 all 루프가 완료를 거짓말하지 않게
+        updateStats(0, 0, "오류", "pixiv");
         return;
     }
 
@@ -14730,8 +15063,21 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
     bool pxIllustWasOnDisk = false;  // 받기 전에 그 작품의 파일이 이미 작가 폴더에 있었나(작품 하나 받기가 작가 목록 표시를 지울지)
     QString pxLastAuthorId;   // 마지막으로 받은 작품의 작가
 
+    // 작품 · 소설 하나씩의 셈. ★ 예전엔 하나라도 손에 있으면 '완료' 였다 — 200개 가운데 50개를 받고 네트워크가 끊기거나, 소설 백 개를 디스크가 차서
+    //   쓰지 못한 판도(검토 19회차)
+    MediaTally pxTally;
+    int pxWhy = 200;          // 받지 못한 까닭(MediaTally::miss 의 status) — 200 은 답이 왔지만 받을 것이 없었다는 뜻이다
+    bool pxGotNew = false;    // 이번에 새로 받은 것이 있나(없으면 전에 받아 둔 작품이다)
+    const auto pxCount = [&](bool ok, const QString &id) {
+        if (!ok) { if (platformRunning("pixiv")) pxTally.miss(pxWhy, id); return; }   // 중지로 끊긴 것은 실패가 아니다
+        if (pxGotNew) pxTally.got(); else pxTally.had();
+        if (pxWhy < 0) pxTally.miss(-1, id);   // 일부를 이 컴퓨터에 쓰지 못했다
+    };
+
     // Download a single illustration (single, manga, ugoira)
     auto downloadIllust = [&](const QString &iid) -> bool {
+        pxWhy = 200;
+        pxGotNew = false;
         if (!platformRunning("pixiv")) return false;
 
         // Get illust metadata
@@ -14742,6 +15088,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             if (metaResp.statusCode == 403 || metaResp.statusCode == 401) {
                 log("PHPSESSID가 만료되었을 수 있습니다. 다시 로그인 후 쿠키를 갱신하세요.", "error", "pixiv");
             }
+            pxWhy = qMax(0, metaResp.statusCode);
             return false;
         }
 
@@ -14772,7 +15119,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
         int bookmarkCount = body["bookmarkCount"].toInt();
         int viewCount = body["viewCount"].toInt();
         int commentCount = body["commentCount"].toInt();
-        QString description = body["description"].toString().left(200);
+        QString description = body["description"].toString();   // 예전엔 200자에서 잘라 장부에 반쪽만, 그것도 잘린 태그째 남았다(검토 18회차)
         description.remove(QRegularExpression("<[^>]*>"));  // HTML 태그 제거
 
         // 태그 추출
@@ -14841,6 +15188,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             HttpResponse uResp = http.get(ugoiraUrl, apiHeaders);
             if (!uResp.isOk()) {
                 log(QString("우고이라 메타데이터 실패: %1").arg(iid), "error", "pixiv");
+                pxWhy = qMax(0, uResp.statusCode);
                 return false;
             }
             QJsonObject uBody = uResp.json()["body"].toObject();
@@ -14857,8 +15205,10 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             QString zipPath = userSaveDir + "/.tmp_ugoira_" + iid + ".zip";
             if (!http.downloadFile(zipUrl, zipPath, dlHeaders)) {
                 log("우고이라 ZIP 다운로드 실패", "error", "pixiv");
+                pxWhy = http.lastDownloadStatus();
                 return false;
             }
+            pxGotNew = true;
 
             if (ugoiraGif) {
                 // Convert to GIF using ffmpeg
@@ -14950,6 +15300,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     else {
                         log(QString("❌ ZIP 저장 실패(원본은 유지됨): %1 — %2").arg(zipName, mvErr), "error", "pixiv");
                         pxIllustPartial = true;
+                        pxWhy = -1;
                     }
                 }
 
@@ -14965,6 +15316,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 if (!FileHelper::moveFileSafe(zipPath, finalZipPath, &mvErr)) {
                     log(QString("❌ ZIP 저장 실패(원본은 유지됨): %1 — %2").arg(zipName, mvErr), "error", "pixiv");
                     pxIllustPartial = true;
+                    pxWhy = -1;
                 }
                 QString pxUrl = QString("https://www.pixiv.net/artworks/%1").arg(iid);
                 FileHelper::setFinderComment(finalZipPath, pxUrl);
@@ -15002,6 +15354,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             HttpResponse pResp = http.get(pagesUrl, apiHeaders);
             if (!pResp.isOk()) {
                 log(QString("페이지 정보 실패: %1").arg(iid), "error", "pixiv");
+                pxWhy = qMax(0, pResp.statusCode);
                 return false;
             }
 
@@ -15011,6 +15364,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 pages = JsonShape::pickArray(JsonShape::pickObject(pResp.json(), {"body", "data"}),
                                              {"pages", "items", "illust_pages"});
             int total = pages.size();
+            int here = 0;                             // 손에 있는 쪽 — 하나도 없으면 받은 작품이 아니다
             if (total == 0) pxIllustPartial = true;   // 쪽 목록이 비었다 — 받은 것이 없다
 
             for (int i = 0; i < total; i++) {
@@ -15039,12 +15393,14 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 QString filePath = userSaveDir + "/" + filename;
 
                 if (QFileInfo::exists(filePath)) {
+                    ++here;
                     log(QString("스킵 (존재): %1").arg(filename), "info", "pixiv");
                     continue;
                 }
 
-                HttpClient::DownloadResult _dr = http.downloadFileEx(imgUrl, filePath, dlHeaders);
-                if (_dr.success) {
+                if (http.downloadFile(imgUrl, filePath, dlHeaders)) {
+                    ++here;
+                    pxGotNew = true;
                     QString pxUrl = QString("https://www.pixiv.net/artworks/%1").arg(iid);
                     Common::addExifMetadata(filePath, pixivUserName, title,
                         "Pixiv @" + pixivUserName, pxUrl, createDate);
@@ -15060,11 +15416,14 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     }
                     log(QString("저장: %1").arg(filename), "success", "pixiv");
                 } else {
-                    // ★ 원인 진단: HTTP 상태코드 표시 (403=Referer/차단, 404=URL, 0=네트워크/파일열기 실패)
-                    QString why = _dr.statusCode == 0 ? "네트워크/파일쓰기 실패"
-                                : _dr.statusCode == 403 ? "403 차단(Referer/쿠키)"
-                                : _dr.statusCode == 404 ? "404 없음(URL)"
-                                : QString("HTTP %1").arg(_dr.statusCode);
+                    // ★ 원인 진단: HTTP 상태코드 표시 (403=Referer/차단, 404=URL). 디스크가 찬 것도 예전엔 'HTTP 200' 이라 적었다
+                    const int st = http.lastDownloadStatus();
+                    if (pxWhy >= 0) pxWhy = st;
+                    QString why = st < 0 ? "이 컴퓨터에 쓰지 못함"
+                                : st == 0 ? "네트워크 끊김"
+                                : st == 403 ? "403 차단(Referer/쿠키)"
+                                : st == 404 ? "404 없음(URL)"
+                                : QString("HTTP %1").arg(st);
                     log(QString("다운로드 실패 [%1]: %2").arg(why, imgUrl), "error", "pixiv");
                     pxIllustPartial = true;
                 }
@@ -15095,13 +15454,21 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     }
                 }
             }
-            return true;
+            return here > 0;   // ★ 예전엔 그림을 하나도 못 받은 작품까지 '저장' 으로 세어, 모두 막힌 판이 '완료 — 200개 저장' 이었다(검토 18회차)
         }
     };
 
     // ── 소설 다운로드 람다 (표지 + 개별 폴더 + 삽입 이미지) ──
     auto downloadNovel = [&](const QString &nid) -> bool {
+        pxWhy = 200;
+        pxGotNew = false;
         if (!platformRunning("pixiv")) return false;
+        int nPicMissed = 0;        // 받지 못한 그림 · 표지
+        bool nListCut = false;     // 삽입 이미지의 목록을 지금 받지 못했다 — 그림 자리를 모르는 글이다
+        const auto picMissed = [&]() {
+            ++nPicMissed;
+            if (http.lastDownloadStatus() < 0) pxWhy = -1;
+        };
 
         QString novelUrl = QString("https://www.pixiv.net/ajax/novel/%1").arg(nid);
         HttpResponse nResp = http.get(novelUrl, apiHeaders);
@@ -15111,9 +15478,11 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             if (nResp.statusCode == 401 || nResp.statusCode == 404) {
                 QString unlistedUrl = QString("https://www.pixiv.net/ajax/novel/unlisted/%1").arg(nid);
                 nResp = http.get(unlistedUrl, apiHeaders);
+                pxWhy = qMax(0, nResp.statusCode);
                 if (!nResp.isOk()) return false;
                 log("  (unlisted 경로로 복구)", "info", "pixiv");
             } else {
+                pxWhy = qMax(0, nResp.statusCode);
                 return false;
             }
         }
@@ -15193,7 +15562,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                         Common::addExifMetadata(imgPath, nUserName, nTitle,
                             "Pixiv Novel @" + nUserName,
                             "https://www.pixiv.net/novel/show.php?id=" + nid, nCreateDate);
-                    }
+                    } else picMissed();
                 }
                 // 본문 내 placeholder → 상대 경로로 치환
                 nContent.replace(QString("[uploadedimage:%1]").arg(imgId),
@@ -15240,13 +15609,16 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                             Common::addExifMetadata(imgPath, nUserName, nTitle,
                                 "Pixiv Novel @" + nUserName,
                                 "https://www.pixiv.net/artworks/" + illustId, nCreateDate);
-                        }
+                        } else picMissed();
                     }
                     nContent.replace(QRegularExpression(QString(R"(\[pixivimage:%1(?:-\d+)?\])").arg(illustId)),
                                      QString("\n[외부 이미지: images/%1 (artworks/%2)]\n").arg(imgFile, illustId));
                 }
             } else {
                 log(QString("insert_illusts 실패 (HTTP %1)").arg(insertResp.statusCode), "warning", "pixiv");
+                const int st = insertResp.statusCode;
+                nListCut = st <= 0 || st == 408 || st == 429 || st >= 500;
+                if (nListCut) pxWhy = qMax(0, st);
             }
         }
 
@@ -15262,10 +15634,11 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
         nContent.replace(QRegularExpression(R"(\[\[rb:(.*?)>(.*?)\]\])"), "\\1(\\2)");
 
         // 표지 다운로드
+        QString coverPath;
         if (!coverUrl.isEmpty()) {
             QString coverExt = QFileInfo(QUrl(coverUrl).path()).suffix();
             if (coverExt.isEmpty()) coverExt = "jpg";
-            QString coverPath = novelDir + "/cover." + coverExt;
+            coverPath = novelDir + "/cover." + coverExt;
             if (!QFile::exists(coverPath)) {
                 if (http.downloadFile(coverUrl, coverPath, dlHeaders)) {
                     if (nDt.isValid()) Common::setFileTimes(coverPath, nDt);
@@ -15274,23 +15647,21 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     FileHelper::applyPostMetadata(coverPath, nDt,
                         QString("https://www.pixiv.net/novel/show.php?id=%1").arg(nid));
                     log(QString("📖 표지 저장: %1").arg(nTitle.left(30)), "success", "pixiv");
-                }
+                } else picMissed();
             }
         }
+        if (!platformRunning("pixiv")) return false;   // 그림을 받다 멈췄다 — 그림 없는 쪽을 온전한 것으로 남기지 않는다(검토 19회차)
+        if (nPicMissed > 0)
+            log(QString("소설 「%1」 의 그림 %2개를 받지 못했습니다 — 다음 판에 다시 받아 봅니다").arg(nTitle.left(30)).arg(nPicMissed), "warning", "pixiv");
 
-        // 소설 본문 저장 (TXT + HTML)
+        // 소설 본문 (TXT + HTML)
         QString nFileName = pxFilename(nUserName, nTitle, nid, nDateStr, -1, "txt");
         QString nFilePath = novelDir + "/" + nFileName;
-
-        if (QFile::exists(nFilePath)) {
-            log(QString("스킵 (존재): %1").arg(nTitle.left(30)), "info", "pixiv");
-            return true;
-        }
-
-        // TXT 저장
-        QFile nFile(nFilePath);
-        if (nFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-            QTextStream ts(&nFile);
+        QString htmlFileName = pxFilename(nUserName, nTitle, nid, nDateStr, -1, "html");
+        QString htmlFilePath = novelDir + "/" + htmlFileName;
+        QByteArray nBytes;
+        {
+            QTextStream ts(&nBytes, QIODevice::WriteOnly);
             ts.setEncoding(QStringConverter::Utf8);
             ts << "Title: " << nTitle << "\n";
             ts << "Author: " << nUserName << "\n";
@@ -15302,14 +15673,45 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             if (!tags.isEmpty()) ts << "Tags: " << tags.join(", ") << "\n";
             ts << "\n━━━━━━━━━━━━━━━━━━━━\n\n";
             ts << nContent;
-            nFile.close();
-            log(QString("📝 소설 저장: %1").arg(nTitle.left(30)), "success", "pixiv");
         }
+        // 이미 온전히 있으면 그대로 둔다. ★ 예전 판은 진짜 이름에 바로 써서, 디스크가 차거나 앱이 꺼지면 잘린 글이 남고 다음 판부터는 '있다' 며 건너뛰어
+        //   영영 잘린 채였다(검토 18회차). 지금 받은 글의 앞부분과 똑같고 짧기만 하면 잘린 것이다 — 글쓴이가 고쳐 달라진 글은 받아 둔 것을 지킨다
+        QByteArray nHave;
+        if (QFile f(nFilePath); f.open(QIODevice::ReadOnly)) nHave = f.readAll();
+        const bool txtWhole = !nHave.isEmpty() && !(nHave.size() < nBytes.size() && nBytes.startsWith(nHave));
+        bool htmlWhole = false;
+        if (QFile f(htmlFilePath); f.open(QIODevice::ReadOnly) && f.seek(qMax<qint64>(0, f.size() - 7))) htmlWhole = f.readAll() == "</html>";
+        // ★ 글은 그대로인데 지금 손에 있는 그림 · 표지가 쪽에는 없다 — 지난 판이 그것을 받지 못했다. 쪽을 다시 만든다(예전엔 영영 그림 없는 쪽이었고,
+        //   글쓴이가 올린 그림은 아예 넣지 않았다 — 검토 19회차). 글이 달라졌으면 받아 둔 쪽을 지킨다
+        if (htmlWhole && nHave == nBytes) {
+            if (QFile f(htmlFilePath); f.open(QIODevice::ReadOnly)) {
+                if (!coverPath.isEmpty() && QFileInfo(coverPath).size() > 0 && !f.peek(64 * 1024).contains("<div class=\"cover\">")) htmlWhole = false;
+                const QByteArray mark = QByteArrayLiteral("이미지: images/"), page = nContent.contains(QString::fromUtf8(mark)) ? f.readAll() : QByteArray();
+                for (qsizetype at = page.indexOf(mark); htmlWhole && at >= 0; at = page.indexOf(mark, at + 1)) {
+                    const qsizetype from = at + mark.size();
+                    qsizetype to = from;
+                    while (to < page.size() && !strchr("] <", page[to])) ++to;
+                    if (QFileInfo(imagesDir + "/" + QString::fromUtf8(page.mid(from, to - from))).size() > 0) htmlWhole = false;
+                }
+            }
+        }
+        if (nListCut && !(txtWhole && htmlWhole)) {
+            // 그림 자리를 모르는 글을 적으면 다음 판에는 '글쓴이가 고친 글' 로 보여 영영 그대로 남는다 — 다음 판에 통째로 받는다
+            log(QString("소설 「%1」 은 삽입 이미지의 목록을 받지 못해 적지 않았습니다 — 다음 판에 다시 받습니다").arg(nTitle.left(30)), "warning", "pixiv");
+            return false;
+        }
+        if (txtWhole && htmlWhole) {
+            log(QString("스킵 (존재): %1").arg(nTitle.left(30)), "info", "pixiv");
+            return true;
+        }
+        const auto notSaved = [&](const QString &why) {
+            log(QString("❌ 소설을 저장하지 못했습니다: %1 — %2").arg(nTitle.left(30), why), "error", "pixiv");
+            pxWhy = -1;
+            return false;
+        };
 
         // SingleFile 스타일 자체 완결 HTML 저장 (이미지 base64 인라인)
-        QString htmlFileName = pxFilename(nUserName, nTitle, nid, nDateStr, -1, "html");
-        QString htmlFilePath = novelDir + "/" + htmlFileName;
-        if (!QFile::exists(htmlFilePath)) {
+        if (!htmlWhole) {
             // 이미지 base64 변환 헬퍼
             auto imgToBase64 = [&](const QString &localPath) -> QString {
                 QFile f(localPath);
@@ -15331,7 +15733,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             htmlContent.replace(">", "&gt;");
             htmlContent.replace("\n", "<br>\n");
             // 삽입 이미지를 base64 인라인으로 변환
-            QRegularExpression embedRe(R"(\[외부 이미지: (images/[^\]]+) \(artworks/(\d+)\)\])");
+            QRegularExpression embedRe(R"(\[(?:외부|삽입) 이미지: (images/[^\] ]+)(?: \(artworks/(\d+)\))?\])");
             auto embedIt = embedRe.globalMatch(htmlContent);
             while (embedIt.hasNext()) {
                 auto em = embedIt.next();
@@ -15341,7 +15743,8 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 QString b64 = imgToBase64(absPath);
                 if (!b64.isEmpty()) {
                     htmlContent.replace(em.captured(0),
-                        QString("<div style=\"text-align:center;margin:16px 0\"><img src=\"%1\" style=\"max-width:100%;border-radius:4px\" alt=\"artworks/%2\"></div>").arg(b64, artId));
+                        QString("<div style=\"text-align:center;margin:16px 0\"><img src=\"%1\" style=\"max-width:100%;border-radius:4px\" alt=\"%2\"></div>")
+                            .arg(b64, artId.isEmpty() ? QFileInfo(relPath).fileName() : "artworks/" + artId));
                 }
             }
             // 페이지/챕터 태그 변환
@@ -15354,9 +15757,9 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             if (coverLocalPath.endsWith(".")) coverLocalPath += "jpg";
             coverB64 = imgToBase64(coverLocalPath);
 
-            QFile hFile(htmlFilePath);
-            if (hFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
-                QTextStream hs(&hFile);
+            QByteArray hBytes;
+            {
+                QTextStream hs(&hBytes, QIODevice::WriteOnly);
                 hs.setEncoding(QStringConverter::Utf8);
                 hs << "<!DOCTYPE html>\n<html lang=\"ja\">\n<head>\n";
                 hs << "<meta charset=\"UTF-8\">\n";
@@ -15391,21 +15794,35 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 }
                 hs << "<div class=\"content\">\n" << htmlContent << "\n</div>\n";
                 hs << "</body>\n</html>";
-                hFile.close();
-                log(QString("📄 SingleFile HTML: %1").arg(nTitle.left(30)), "success", "pixiv");
             }
+            QString why;
+            if (!Common::writeFileAtomic(htmlFilePath, hBytes, &why)) return notSaved(why);
+            log(QString("📄 SingleFile HTML: %1").arg(nTitle.left(30)), "success", "pixiv");
         }
-
+        if (!txtWhole) {
+            QString why;
+            if (!Common::writeFileAtomic(nFilePath, nBytes, &why)) return notSaved(why);
+            log(QString("📝 소설 저장: %1").arg(nTitle.left(30)), "success", "pixiv");
+        }
+        pxGotNew = true;
         return true;
     };
 
     int totalDownloaded = 0;
     int totalIllusts = 0;
+    // 받지 못했거나 도중에 끊긴 것의 이름 — 있으면 판이 '오류' 로 끝난다.
+    //   ★ 예전엔 작품 하나 받기가 실패해도, 북마크 목록이 거절돼도 '완료' 였다(2026-12-31)
+    QStringList pxCut;
+    int pxNovelMissed = 0;
+    QString pxWholeWalk;   // 끊김 없이 끝까지 본 목록의 이름 — 엑셀까지 저장한 뒤에 표시를 적는다(빈 글 = 끝까지 보지 못했다)
 
     if (type == "illust") {
         // Single illustration
         if (downloadIllust(illustId)) {
             totalDownloaded++;
+            if (pxIllustPartial) pxCut << QStringLiteral("작품의 일부");
+        } else {
+            pxCut << QStringLiteral("작품");
         }
         totalIllusts = 1;
         // ★ 작품 하나 받기도 그 작가 폴더(작가 목록 걸음의 '받아 둔 것')에 넣는다 — 그 작가 목록의 표시를 지운다. 새 글 위쪽 몇 개를
@@ -15419,6 +15836,8 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
         log(QString("📖 단일 소설 다운로드: %1").arg(singleNovelId), "info", "pixiv");
         if (downloadNovel(singleNovelId)) {
             totalDownloaded++;
+        } else {
+            pxCut << QStringLiteral("소설");
         }
         totalIllusts = 1;
     } else {
@@ -15461,6 +15880,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 QString bmUrl = QString("https://www.pixiv.net/ajax/user/%1/illusts/bookmarks?tag=&offset=%2&limit=%3&rest=show")
                     .arg(userId).arg(offset).arg(limit);
                 HttpResponse bmResp = http.get(bmUrl, apiHeaders);
+                if (!platformRunning("pixiv")) break;   // 중지로 끊긴 것은 실패가 아니다
                 if (!bmResp.isOk()) {
                     if (bmResp.statusCode == 403 || bmResp.statusCode == 401) {
                         log("북마크 접근 권한 없음. PHPSESSID를 확인하세요.", "error", "pixiv");
@@ -15468,9 +15888,16 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                         log(QString("북마크 가져오기 실패 (HTTP %1)").arg(bmResp.statusCode), "error", "pixiv");
                     }
                     pxListBroken = true;
+                    pxCut << QStringLiteral("북마크 목록");
                     break;
                 }
 
+                if (bmResp.json()["error"].toBool(false)) {   // 200 으로 거절하기도 한다
+                    log(QString("북마크를 주지 않습니다: %1").arg(bmResp.json()["message"].toString()), "error", "pixiv");
+                    pxListBroken = true;
+                    pxCut << QStringLiteral("북마크 목록");
+                    break;
+                }
                 QJsonObject bmBody = bmResp.json()["body"].toObject();
                 QJsonArray works = JsonShape::pickArray(bmBody, {"works", "items", "bookmarks"});
                 if (works.isEmpty()) {
@@ -15482,12 +15909,18 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 }
                 if (works.isEmpty()) {
                     if (offset > 0) pxListBroken = true;   // 앞 쪽은 '더 있다' 고 했는데 빈 쪽 — 끝인지 막힌 것인지 모른다
+                    if (!bmBody["works"].isArray()) {      // 빈 목록이면 [] 이다 — 목록 자체가 없으면 읽지 못한 것이다
+                        log("북마크 목록을 읽지 못했습니다 — 픽시브가 다른 꼴로 답했습니다", "error", "pixiv");
+                        pxListBroken = true;
+                        pxCut << QStringLiteral("북마크 목록");
+                    }
                     break;
                 }
 
+                // 목록을 받는 사이에 북마크가 늘면 앞 쪽의 마지막 작품이 다음 쪽의 처음으로 또 온다 — ★ 그 작품이 엑셀에 영영 두 줄로 남았다(검토 19회차)
                 for (const auto &w : works) {
                     QString wid = w.toObject()["id"].toString();
-                    if (!wid.isEmpty()) illustIds.append(wid);
+                    if (!wid.isEmpty() && !illustIds.contains(wid)) illustIds.append(wid);
                 }
                 int total = bmBody["total"].toInt(0);
                 offset += works.size();
@@ -15510,22 +15943,35 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     QString bnUrl = QString("https://www.pixiv.net/ajax/user/%1/novels/bookmarks?tag=&offset=%2&limit=%3&rest=show")
                         .arg(userId).arg(nOffset).arg(nLimit);
                     HttpResponse bnResp = http.get(bnUrl, apiHeaders);
+                    if (!platformRunning("pixiv")) break;
                     if (!bnResp.isOk()) {
                         if (bnResp.statusCode == 403 || bnResp.statusCode == 401) {
                             log("소설 북마크 접근 권한 없음.", "warning", "pixiv");
                         } else {
                             log(QString("소설 북마크 실패 (HTTP %1)").arg(bnResp.statusCode), "warning", "pixiv");
                         }
+                        pxCut << QStringLiteral("소설 북마크 목록");
                         break;
                     }
 
+                    if (bnResp.json()["error"].toBool(false)) {
+                        log(QString("소설 북마크를 주지 않습니다: %1").arg(bnResp.json()["message"].toString()), "warning", "pixiv");
+                        pxCut << QStringLiteral("소설 북마크 목록");
+                        break;
+                    }
                     QJsonObject bnBody = bnResp.json()["body"].toObject();
                     QJsonArray nWorks = bnBody["works"].toArray();
-                    if (nWorks.isEmpty()) break;
+                    if (nWorks.isEmpty()) {
+                        if (!bnBody["works"].isArray()) {
+                            log("소설 북마크 목록을 읽지 못했습니다 — 픽시브가 다른 꼴로 답했습니다", "error", "pixiv");
+                            pxCut << QStringLiteral("소설 북마크 목록");
+                        }
+                        break;
+                    }
 
                     for (const auto &nw : nWorks) {
                         QString nwid = nw.toObject()["id"].toString();
-                        if (!nwid.isEmpty()) bmNovelIds.append(nwid);
+                        if (!nwid.isEmpty() && !bmNovelIds.contains(nwid)) bmNovelIds.append(nwid);
                     }
                     int nTotal = bnBody["total"].toInt(0);
                     nOffset += nWorks.size();
@@ -15540,7 +15986,10 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     log(QString("북마크 소설 %1개 다운로드 시작...").arg(bmNovelIds.size()), "info", "pixiv");
                     for (int ni = 0; ni < bmNovelIds.size(); ni++) {
                         if (!platformRunning("pixiv")) break;
-                        if (downloadNovel(bmNovelIds[ni])) totalDownloaded++;
+                        const bool nOk = downloadNovel(bmNovelIds[ni]);
+                        pxCount(nOk, bmNovelIds[ni]);
+                        if (nOk) totalDownloaded++;
+                        else if (platformRunning("pixiv")) ++pxNovelMissed;
                         updateStats(totalDownloaded, illustIds.size() + ni + 1,
                             QString("북마크 소설 %1/%2").arg(ni + 1).arg(bmNovelIds.size()), "pixiv");
                         QThread::msleep(static_cast<unsigned long>(delay * 1000));
@@ -15571,7 +16020,11 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 for (const QString &k : mangaKeys)
                     if (!illustIds.contains(k)) illustIds.append(k);
             }
-            if (illustKeys.isEmpty() && mangaKeys.isEmpty() && novelKeys.isEmpty()) {
+            const bool pxListed = profBody.contains("illusts") && profBody.contains("manga") && profBody.contains("novels") && !profResp.json()["error"].toBool(false);
+            if (illustKeys.isEmpty() && mangaKeys.isEmpty() && novelKeys.isEmpty() && pxListed) {
+                // 세 목록이 모두 왔고 모두 비었다 — 올린 것이 없는 계정이다. 오류가 아니다(북마크만 모으는 제 계정의 '전체' 가 판마다 '오류' 였다 — 검토 18회차)
+                log("공개된 작품이 없는 계정입니다 — 작품이 있는 계정이라면 설정 → 토큰 자동 추출 → Pixiv 로 세션을 새로 받아 보십시오", "warning", "pixiv");
+            } else if (illustKeys.isEmpty() && mangaKeys.isEmpty() && novelKeys.isEmpty()) {
                 log(QString("Pixiv 가 200 을 주면서 작품을 하나도 주지 않았습니다. 받은 칸: %1")
                         .arg(JsonShape::describe(profBody)), "error", "pixiv");
                 log("작품이 정말 없는 계정이 아니라면 응답 모양이 바뀌었거나 로그인이 풀린 것입니다 — "
@@ -15598,7 +16051,10 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 log(QString("소설 %1개 다운로드 시작...").arg(novelIds.size()), "info", "pixiv");
                 for (int ni = 0; ni < novelIds.size(); ni++) {
                     if (!platformRunning("pixiv")) break;
-                    if (downloadNovel(novelIds[ni])) totalDownloaded++;
+                    const bool nOk = downloadNovel(novelIds[ni]);
+                    pxCount(nOk, novelIds[ni]);
+                    if (nOk) totalDownloaded++;
+                    else if (platformRunning("pixiv")) ++pxNovelMissed;
                     updateStats(totalDownloaded, illustIds.size() + ni + 1,
                         QString("소설 %1/%2").arg(ni + 1).arg(novelIds.size()), "pixiv");
                     QThread::msleep(static_cast<unsigned long>(delay * 1000));
@@ -15651,6 +16107,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 log(QString("최대 %1개까지 다운로드합니다.").arg(maxCount), "info", "pixiv");
             }
 
+            const int pxBefore = totalDownloaded;
             for (int i = 0; i < illustIds.size(); i++) {
                 if (!platformRunning("pixiv")) {
                     log("사용자에 의해 중지됨.", "warning", "pixiv");
@@ -15667,7 +16124,9 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 pxIllustPartial = false;
                 pxIllustCapFail = false;
                 pxSeen.insert(iid);
-                if (downloadIllust(iid)) {
+                const bool pxOk = downloadIllust(iid);
+                pxCount(pxOk, iid);
+                if (pxOk) {
                     totalDownloaded++;
                     if (pxIllustPartial && platformRunning("pixiv")) pxFailed.insert(iid);   // 쪽 일부를 못 받았다 — 다음 판이 끝까지 보며 다시 받는다
                     if (pxIllustCapFail) pxCapFailed.insert(iid);
@@ -15686,6 +16145,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                     QThread::msleep(static_cast<unsigned long>(delay * 1000));
                 }
             }
+            if (totalDownloaded == pxBefore && !pxFailed.isEmpty() && platformRunning("pixiv")) pxCut << QStringLiteral("작품(하나도 받지 못함)");
             // 끊김 없이 끝났다(끝까지 · 일찍 멈춤 — 중지 · 최대 수 · 받지 못한 작품 · 덜 받은 목록 없이) — 다음 판이 일찍 멈출 수 있게
             if (Common::captureFailuresCount(pxCapDone, int(pxCapFailed.size()))) pxFailed += pxCapFailed;
             else if (pxStopAfterKnown > 0) log(QString("캡처가 하나도 되지 않았습니다(%1개 실패) — 캡처 길이 막힌 듯해 이 판의 캡처 실패로는 일찍 멈춤을 막지 않습니다(4~5주마다 끝까지 볼 때 다시 해 봅니다). 캡처 브라우저의 로그인을 확인하십시오").arg(pxCapFailed.size()), "warning", "pixiv");
@@ -15696,7 +16156,7 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
                 log(QString("두 판 잇따라 받지 못한 작품 %1개는 일찍 멈춤을 더는 막지 않습니다(지워졌거나 막힌 듯 — 4~5주마다 끝까지 볼 때 다시 받아 봅니다)").arg(gaveUp), "info", "pixiv");
             Common::putWalkFailures(savePath + "/pixiv", pxWalkKind, pxFailed + (pxPrevFailed - pxSeen));
             if (!pxWalkBroken && !pxListBroken && pxNewFails.isEmpty() && !illustIds.isEmpty() && platformRunning("pixiv"))
-                Common::putCleanWalkMark(savePath + "/pixiv", pxWalkKind);
+                pxWholeWalk = pxWalkKind;
             // 이 작가의 가장 새 작품 — 목록은 새것부터다. 첫 작품 파일 이름 앞의 올린 시각(일본 시간)으로(북마크는 남의 작품이라 빼고)
             if (type != "bookmarks" && !illustIds.isEmpty() && !pxUserDirName.isEmpty()) {
                 static const QRegularExpression reD(R"(^(\d{8})_(\d{4}))");
@@ -15713,6 +16173,9 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             log(QString("📖 소설 전용 모드 — 일러스트 %1개 건너뜀").arg(illustIds.size()), "info", "pixiv");
         }
 
+        // 이 판에서 손에 쥔 것이 하나도 없을 때만 — 그림 200장을 받고 막힌 소설 하나 때문에 판마다 '오류' 가 되지 않게(검토 18회차)
+        if (pxNovelMissed > 0 && totalDownloaded == 0 && platformRunning("pixiv")) pxCut << QStringLiteral("소설(하나도 받지 못함)");
+
         // ── Complete Excel: 기존 파일 + 새 데이터 합치기 ──
         if (saveExcel && !pxExcelData.isEmpty()) {
             QStringList hdrs = {"ID", "Title", "Author", "Author ID", "Type", "Pages",
@@ -15728,40 +16191,44 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             // 기존 파일에서 ID 수집 + 기존 행 보존
             QSet<QString> existingIds;
             QJsonArray oldRows;
-            if (QFile::exists(excelPath)) {
-                QXlsx::Document existDoc(excelPath);
-                int lastRow = existDoc.dimension().lastRow();
-                for (int r = 2; r <= lastRow; ++r) {
-                    QString eid = existDoc.read(r, 1).toString().trimmed();
-                    if (eid.isEmpty() || eid.startsWith("─") || eid.startsWith("===")) continue;
-                    existingIds.insert(eid);
-                    QJsonObject eRow;
-                    eRow["id"] = eid;
-                    eRow["title"] = existDoc.read(r, 2).toString();
-                    eRow["author"] = existDoc.read(r, 3).toString();
-                    eRow["author_id"] = existDoc.read(r, 4).toString();
-                    eRow["type"] = existDoc.read(r, 5).toString();
-                    eRow["pages"] = existDoc.read(r, 6).toString().toInt();
-                    eRow["created_at"] = existDoc.read(r, 7).toString();
-                    eRow["likes"] = existDoc.read(r, 8).toString().toInt();
-                    eRow["bookmarks"] = existDoc.read(r, 9).toString().toInt();
-                    eRow["views"] = existDoc.read(r, 10).toString().toInt();
-                    eRow["comments"] = existDoc.read(r, 11).toString().toInt();
-                    eRow["tags"] = existDoc.read(r, 12).toString();
-                    eRow["description"] = existDoc.read(r, 13).toString();
-                    eRow["url"] = existDoc.read(r, 14).toString();
-                    oldRows.append(eRow);
-                }
-                log(QString("기존 Excel: %1개 (새 %2개)").arg(existingIds.size()).arg(pxExcelData.size()), "info", "pixiv");
+            QList<QStringList> before;
+            const bool pxMayWrite = takeOldRows(this, "pixiv", excelPath, 14, &before);
+            for (const QStringList &c : std::as_const(before)) {
+                const QString eid = c[0].trimmed();
+                if (eid.startsWith("─") || eid.startsWith("═")) continue;   // 지난 판들의 구분 줄(예전엔 '=' 로 견주어, 판마다 작품처럼 쌓였다)
+                existingIds.insert(eid);
+                oldRows.append(QJsonObject{{"id", eid}, {"title", c[1]}, {"author", c[2]}, {"author_id", c[3]}, {"type", c[4]}, {"pages", c[5].toInt()},
+                                           {"created_at", c[6]}, {"likes", c[7].toInt()}, {"bookmarks", c[8].toInt()}, {"views", c[9].toInt()},
+                                           {"comments", c[10].toInt()}, {"tags", c[11]}, {"description", c[12]}, {"url", c[13]}});
             }
+            if (!before.isEmpty()) log(QString("기존 Excel: %1개 (새 %2개)").arg(existingIds.size()).arg(pxExcelData.size()), "info", "pixiv");
 
             // 새 데이터에서 중복 제거
             QJsonArray newRows;
+            QHash<QString, qsizetype> oldAt;
+            for (qsizetype i = 0; i < oldRows.size(); ++i) oldAt.insert(oldRows[i].toObject()["id"].toString(), i);
             for (const auto &v : pxExcelData) {
                 QJsonObject r = v.toObject();
-                if (!existingIds.contains(r["id"].toString())) {
-                    newRows.append(r);
+                const qsizetype at = oldAt.value(r["id"].toString(), -1);
+                if (at < 0) {
+                    const QString rid = r["id"].toString();
+                    if (!existingIds.contains(rid)) { existingIds.insert(rid); newRows.append(r); }
+                    continue;
                 }
+                // 옛 판이 주소로 바꿔 비우거나 '%0A' 로 적은 글을 다시 받은 것으로 고친다
+                QJsonObject o = oldRows[at].toObject();
+                bool mended = false;
+                for (const char *k : {"title", "author", "tags", "description"}) {
+                    QString cell = o[QLatin1String(k)].toString();
+                    if (ExcelWriter::mendCell(cell, r[QLatin1String(k)].toString())) { o[QLatin1String(k)] = cell; mended = true; }
+                }
+                {   // 200자에서 잘라 적던 설명(끝에 잘린 태그가 남기도 했다)
+                    QString was = o["description"].toString();
+                    const QString now = r["description"].toString();
+                    if (const qsizetype lt = was.lastIndexOf(QLatin1Char('<')); lt >= 0 && was.indexOf(QLatin1Char('>'), lt) < 0) was.truncate(lt);
+                    if (now.size() > was.size() && now.startsWith(was)) { o["description"] = now; mended = true; }
+                }
+                if (mended) oldRows[at] = o;
             }
 
             // 날짜 정렬 함수
@@ -15810,20 +16277,28 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
             excel.setColumnWidth(5, 8);   excel.setColumnWidth(6, 6);
             excel.setColumnWidth(7, 18);  excel.setColumnWidth(14, 35);
 
-            if (excel.save(excelPath)) {
+            if (pxMayWrite && excel.save(excelPath)) {
                 int totalNew = newRows.size();
                 int totalAll = newRows.size() + oldRows.size();
                 log(QString("Excel 저장: +%1개 (총 %2개) → %3").arg(totalNew).arg(totalAll).arg(QFileInfo(excelPath).fileName()), "success", "pixiv");
+            } else {
+                pxCut << QStringLiteral("엑셀");
+                pxWholeWalk.clear();
             }
         }
+        if (!pxWholeWalk.isEmpty()) Common::putCleanWalkMark(savePath + "/pixiv", pxWholeWalk);
     }
 
     // 대상 목록에 남길 이번 판 결과 — 새로 받은 작품 · 가장 새 작품 · 일찍 멈춤
     if (pxFreshKnown) noteTrackFresh(pxFresh);
     if (pxNewestMs > 0) noteTrackNewest(pxNewestMs);
     if (pxKnownStop > 0) noteTrackEarlyStop(pxKnownStop);
-    updateStats(totalDownloaded, totalIllusts, "완료", "pixiv");
-    log(QString("Pixiv 다운로드 완료! %1개 저장").arg(totalDownloaded), "success", "pixiv");
+    if (platformRunning("pixiv")) {
+        if (tellMissed(this, pxTally, "pixiv", QStringLiteral("작품 · 소설")) && pxCut.isEmpty()) pxCut << QStringLiteral("작품 · 소설 여럿");
+        if (pxCut.isEmpty()) log(QString("Pixiv 다운로드 완료! %1개 저장").arg(totalDownloaded), "success", "pixiv");
+        else log(QString("끝까지 받지 못한 것: %1 — 까닭은 위에 적었습니다. 받은 것은 저장했습니다(%2개)").arg(pxCut.join(", ")).arg(totalDownloaded), "error", "pixiv");
+    }
+    updateStats(totalDownloaded, totalIllusts, pxCut.isEmpty() ? "완료" : "오류", "pixiv");
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -15832,7 +16307,11 @@ void HanishikiBackend::runPixivCollection(const QJsonObject &config)
 
 void HanishikiBackend::browseTempDir()
 {
+#ifdef Q_OS_LINUX
+    QString dir = QFileDialog::getExistingDirectory(m_window, "임시 저장 디스크 선택", pickStartDir());
+#else
     QString dir = QFileDialog::getExistingDirectory(m_window, "임시 저장 디스크 선택");
+#endif
     if (!dir.isEmpty()) {
         setTempDir(dir);
     }
@@ -15840,7 +16319,11 @@ void HanishikiBackend::browseTempDir()
 
 void HanishikiBackend::browseSecondaryPath()
 {
+#ifdef Q_OS_LINUX
+    QString dir = QFileDialog::getExistingDirectory(m_window, "보조 저장 경로 선택 (1번 가득 찼을 때 사용)", pickStartDir());
+#else
     QString dir = QFileDialog::getExistingDirectory(m_window, "보조 저장 경로 선택 (1번 가득 찼을 때 사용)");
+#endif
     if (!dir.isEmpty()) {
         m_config->setSecondaryPath(dir);
         m_config->save();
@@ -15851,7 +16334,7 @@ void HanishikiBackend::browseSecondaryPath()
 void HanishikiBackend::getFreeSpaceGB(const QString &path)
 {
     QString p = path;
-    if (p.startsWith(QLatin1Char('~'))) p.replace(0, 1, QDir::homePath());
+    expandTilde(p);
     qint64 bytes = Common::freeSpace(p);
     double gb = bytes / 1024.0 / 1024.0 / 1024.0;
     runJs(QString("onSecondaryFreeSpaceResult(%1)").arg(gb, 0, 'f', 2));
@@ -15884,6 +16367,12 @@ void HanishikiBackend::setTempDir(const QString &path)
 
 void HanishikiBackend::getTradCoverBase64()
 {
+    const QString js = tradCoverJs();
+    if (!js.isEmpty()) runJs(js);
+}
+
+QString HanishikiBackend::tradCoverJs() const
+{
     QString coverPath = m_config->tradCoverPath();
     QFile coverFile;
 
@@ -15896,9 +16385,9 @@ void HanishikiBackend::getTradCoverBase64()
     if (coverFile.open(QIODevice::ReadOnly)) {
         QByteArray data = coverFile.readAll();
         coverFile.close();
-        QString base64 = QString::fromLatin1(data.toBase64());
-        runJs(QString("setTradCover('%1')").arg(base64));
+        return QString("setTradCover('%1');").arg(QString::fromLatin1(data.toBase64()));
     }
+    return QString();
 }
 
 void HanishikiBackend::selectTradCover()
@@ -15974,7 +16463,13 @@ void HanishikiBackend::startTrad(const QString &configJson)
     m_tradCancelled.store(false);
     QJsonObject config = QJsonDocument::fromJson(configJson.toUtf8()).object();
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
+    if (!diskThere(savePath)) {
+        log(QString("저장할 디스크가 연결되어 있지 않습니다: %1 — 연결한 뒤 다시 시작하십시오").arg(savePath), "error", "trad");
+        runJs("setTradBusy(false)");
+        return;
+    }
+    namesForDisk(savePath, "trad");
     QDir().mkpath(savePath);
     QJsonArray files = config["files"].toArray();
     QString outputFilename = config["filename"].toString();
@@ -16183,7 +16678,11 @@ void HanishikiBackend::startTrad(const QString &configJson)
 
         // Disk space check: ensure save path has enough room
         QStorageInfo saveStorage(savePath);
+#ifdef Q_OS_LINUX
+        qint64 availableSpace = Common::freeSpace(savePath);      // 파일 앱의 공유(gvfs)는 QStorageInfo 로 재면 늘 0 이다
+#else
         qint64 availableSpace = saveStorage.bytesAvailable();
+#endif
         qint64 requiredSpace = totalInputSize + qint64(100)*1024*1024; // input size + 100MB margin
         log(QString("저장 디스크 여유: %1 / 필요: %2").arg(formatSize(availableSpace)).arg(formatSize(requiredSpace)), "info", "trad");
         if (availableSpace < requiredSpace) {
@@ -16708,10 +17207,12 @@ void HanishikiBackend::startTrad(const QString &configJson)
             {
                 QFile zipLfhFile(zipPath);
                 if (!zipLfhFile.open(QIODevice::ReadOnly)) {
-                    log("ZIP LFH 재오픈 실패", "error", "pixiv");
+                    // ★ 예전엔 픽시브 터미널에 적고 단추를 풀지 않은 채 돌아가, 앱을 다시 켤 때까지 '진행 중' 으로 남았다
+                    log("ZIP 파일을 다시 열지 못했습니다", "error", "trad");
                     outputFile.close();
                     QFile::remove(outputPath);
-                    ++m_collectionErrorCount;   // 상위 all 루프가 완료를 거짓말하지 않게
+                    QFile::remove(zipPath);
+                    progress(-1, ""); runJs("setTradBusy(false)");
                     return;
                 }
                 const int WCHUNK = 8 * 1024 * 1024; // 8MB
@@ -16798,7 +17299,11 @@ void HanishikiBackend::startTrad(const QString &configJson)
         }
 
         // Step 5: Set custom file icon (platform-specific)
+#ifdef Q_OS_LINUX
+        progress(92, "마무리 중...");      // 파일마다 아이콘을 다는 일은 맥의 것 — 여기서는 파일 앱이 PNG 의 그림을 그대로 보인다
+#else
         progress(92, "아이콘 설정 중...");
+#endif
 #ifdef Q_OS_MACOS
         {
             // macOS: osascript로 Finder 아이콘 설정
@@ -16938,7 +17443,7 @@ void HanishikiBackend::extractTrad(const QString &configJson)
 
     // 추출 경로 선택 다이얼로그
     QString defaultDir = config["path"].toString();
-    if (defaultDir.startsWith(QLatin1Char('~'))) defaultDir.replace(0, 1, QDir::homePath());
+    expandTilde(defaultDir);
     QString outputDir = QFileDialog::getExistingDirectory(m_window, "추출할 폴더 선택", defaultDir);
     if (outputDir.isEmpty()) {
         runJs("setTradProgress(-1, '')");
@@ -17767,8 +18272,13 @@ void HanishikiBackend::downloadPageMedia(const QString &configJson)
     QJsonObject config = QJsonDocument::fromJson(configJson.toUtf8()).object();
     QString savePath = config["path"].toString();
     if (savePath.startsWith("~")) {
-        savePath = QDir::homePath() + savePath.mid(1);
+        expandTilde(savePath);
     }
+    if (!diskThere(savePath)) {
+        log(QString("저장할 디스크가 연결되어 있지 않습니다: %1").arg(savePath), "error", "crawl");
+        return;
+    }
+    namesForDisk(savePath, "crawl");
     QDir().mkpath(savePath);
 
     bool wantImages = config["images"].toBool(true);
@@ -17907,7 +18417,7 @@ void HanishikiBackend::getSystemInfo()
 #elif defined(Q_OS_WIN)
         info << "OS: Windows";
 #else
-        info << "OS: Linux";
+        info << QString("OS: %1").arg(QSysInfo::prettyProductName());      // /etc/os-release 의 PRETTY_NAME
 #endif
         info << QString("Qt: %1").arg(QT_VERSION_STR);
 
@@ -18047,6 +18557,11 @@ void HanishikiBackend::updateModules()
             chk.start(python, {"-m", "pip", "--version"});
             chk.waitForFinished(20000);
             if (chk.exitStatus() != QProcess::NormalExit || chk.exitCode() != 0) {
+#ifdef Q_OS_LINUX
+                log("모듈을 갱신하지 못합니다 — 앱에 든 파이썬의 pip 가 돌지 않습니다. 앱의 .deb 파일을 다시 설치해 주십시오.", "error", "settings");
+                runJs("setModuleUpdating(false)");
+                return;
+#endif
                 QProcess proc;
                 proc.setProcessEnvironment(env);
                 proc.start(python, {"-m", "ensurepip", "--default-pip"});
@@ -18408,6 +18923,18 @@ void HanishikiBackend::startLocalLlm(const QString &modelHint)
       } }
     const QString dir = llmDir();
     const QString server = dir + "/llama-server";
+#ifdef Q_OS_LINUX
+    // 우분투판에는 'AI 설치' 도구가 없다(로컬 AI 는 메모리 8GB 로도 빠듯하다). 손수 넣은 엔진이 있으면 그것을 쓴다
+    if (!QFile::exists(server) || !Common::machoRunsOnThisBuild(server)) {
+        log(QString("❌ %1\n"
+                    "   이 판에는 로컬 AI 를 까는 도구가 없습니다 — 설정의 AI 를 '온라인' 으로 바꾸면 자가진단과 대화를 그대로 쓸 수 있습니다.\n"
+                    "   직접 쓰려면 llama.cpp 의 리눅스(x64) 판 파일들과 모델(*.gguf)을 이 폴더에 넣으십시오: %2")
+                .arg(QFile::exists(server) ? QStringLiteral("AI 엔진이 이 컴퓨터용이 아니라서 띄울 수 없습니다.") : QStringLiteral("AI 엔진이 없습니다."),
+                     llmInstallDir()), "error", "settings");
+        getLlmStatus();
+        return;
+    }
+#endif
     if (QFile::exists(server) && !Common::machoRunsOnThisBuild(server)) {
         // ★ 인텔판에서 애플 실리콘용 엔진(데이터 백업·복원으로 따라온 것) — 띄우면 'Bad CPU type' 뿐이다. 할 일을 바로 적는다(검토 r58).
         log(QString("❌ AI 엔진이 애플 실리콘 맥용이라 이 맥(인텔)에서 띄울 수 없습니다.\n"
@@ -18472,7 +18999,11 @@ void HanishikiBackend::startLocalLlm(const QString &modelHint)
         QProcess *proc = m_llmProc;
         connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError e) {
             if (e != QProcess::FailedToStart) return;
+#ifdef Q_OS_LINUX
+            log(QString("❌ 로컬 AI 엔진을 띄우지 못했습니다(%1) — llm 폴더의 llama-server 가 리눅스(x64) 판인지 확인하십시오")
+#else
             log(QString("❌ 로컬 AI 엔진을 띄우지 못했습니다(%1) — 'AI 설치' 를 다시 실행하면 이 맥에 맞는 엔진으로 바꿉니다")
+#endif
                     .arg(proc->errorString()), "error", "settings");
         });
     }
@@ -18551,7 +19082,11 @@ bool HanishikiBackend::killLlmOnPort()
 #ifdef Q_OS_WIN
     find.start("cmd", {"/c", "netstat -ano -p tcp | findstr :8737 | findstr LISTENING"});
 #else
+#ifdef Q_OS_LINUX
+    find.start("/usr/bin/lsof", {"-nP", "-t", "-iTCP:8737", "-sTCP:LISTEN"});      // 듣고 있는 쪽만 — 물어보러 붙은 이 앱은 빼고
+#else
     find.start("/usr/sbin/lsof", {"-ti", "tcp:8737"});
+#endif
 #endif
     if (!find.waitForFinished(4000)) { find.kill(); return false; }
     const QString out = QString::fromUtf8(find.readAllStandardOutput());
@@ -19150,7 +19685,11 @@ if __name__ == "__main__":
     // 이미 대화 중이면 그 창을 앞으로만 가져온다 — 대화를 새로 시작하지 않는다.
     if (m_haniwaProc && m_haniwaProc->state() != QProcess::NotRunning) {
         if (TerminalWindow *w = m_terminalWindows.value("haniwa")) {
+#ifdef Q_OS_LINUX
+            LinuxWindow::instance()->bring(w);
+#else
             w->show(); w->raise(); w->activateWindow();
+#endif
         }
         return;
     }
@@ -19926,6 +20465,14 @@ void HanishikiBackend::upgradePython()
         log("Python 작업이 이미 진행 중입니다.", "warning", "settings");
         return;
     }
+#ifdef Q_OS_LINUX
+    // 앱의 파이썬은 설치 폴더(/opt/hanishiki) 안에 있고 앱은 거기에 쓸 수 없다 — 파이썬은 앱의 새 판과 함께 온다
+    log("이 판의 Python 은 앱과 함께 갱신됩니다 — 앱의 새 판(.deb)을 설치하면 함께 올라갑니다. 수집에 쓰는 모듈만 올리려면 '모듈 업데이트' 를 누르십시오.",
+        "info", "settings");
+    m_pythonBusy = false;
+    runJs("setPythonEnvBusy(false, '앱과 함께 갱신')");
+    return;
+#endif
     log("Python 업그레이드 시작...", "info", "settings");
     runJs("setPythonEnvBusy(true, '업그레이드 중...')");
 
@@ -20301,6 +20848,15 @@ void HanishikiBackend::repairPython()
         //    쓰지 않으므로(activePythonEnvDir 이 번들 고정) 그 재시드는 아무 일도
         //    하지 않는 죽은 동작이었다. 앱 내부가 깨진 것은 여기서 고칠 수 없으므로
         //    무엇을 해야 하는지 분명히 알린다.
+#ifdef Q_OS_LINUX
+        // 앱의 파이썬 자체는 여기서 고칠 수 없다(설치 폴더는 관리자의 것이다)
+        if (problems.contains("python_missing") || problems.contains("pip_broken")) {
+            log("  앱에 든 Python 이 온전하지 않습니다 — 앱의 .deb 파일을 다시 설치해 주십시오(모은 자료와 설정은 그대로입니다).", "error", "settings");
+            m_pythonBusy = false;
+            runJs("setPythonEnvBusy(false, '앱 재설치 필요')");
+            return;
+        }
+#endif
         if (problems.contains("python_missing")) {
             // ★ 앱이 직접 다시 받는다(윈도우와 같다) — upgradePython 의 다운로드 · 설치 · 서명 복구 길을 쓴다.
             //   파이썬이 통째로 없는 사람에게 다른 단추를 찾아 누르라고 하지 않는다. 그 함수가 깃발을 다시 쥐므로 먼저 놓는다.
@@ -20356,7 +20912,13 @@ void HanishikiBackend::repairPython()
                 log(QString("    설치: %1").arg(pkg), "info", "settings");
                 QProcess inst;
                 inst.setProcessEnvironment(Common::bundledProcessEnv());
+#ifdef Q_OS_LINUX
+                // 설치 폴더에는 쓸 수 없다 — 모듈 업데이트와 같은 사용자 폴더(덧씌우기)에 넣는다
+                QDir().mkpath(Common::userPyOverlayDir());
+                inst.start(python, {"-m", "pip", "install", "--no-cache-dir", "--no-input", "--upgrade", "--target", Common::userPyOverlayDir(), pkg});
+#else
                 inst.start(python, {"-m", "pip", "install", "--no-cache-dir", "--no-input", pkg});
+#endif
                 const bool instDone = inst.waitForFinished(600000);   // 시간이 다 된 것도 실패다(업그레이드와 같다)
                 if (!instDone) inst.kill();
                 if (instDone && inst.exitStatus() == QProcess::NormalExit && inst.exitCode() == 0) {
@@ -20850,18 +21412,12 @@ void HanishikiBackend::refreshFanboxSession()
 
 void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("fanbox"), this, "fanbox");
+    CollectionGuard _cg(platformSem("fanbox"), this, "fanbox", config);
+    if (!_cg.ok) return;
     setIntegrityActiveForPlatform("fanbox", config["integrityCheck"].toBool(false));
 
-    QString target = config["target"].toString().trimmed();
-    if (target.startsWith("@")) target = target.mid(1);
-    // URL 도 처리: https://www.fanbox.cc/@user 또는 https://user.fanbox.cc
-    if (target.contains("fanbox.cc/")) {
-        target = target.section("fanbox.cc/", 1).section('/', 0, 0).section('?', 0, 0);
-        if (target.startsWith("@")) target = target.mid(1);
-    } else if (target.contains(".fanbox.cc")) {
-        target = target.section(".fanbox.cc", 0, 0).section("//", 1).section('.', -1);
-    }
+    // 이름 · https://www.fanbox.cc/@이름 · https://이름.fanbox.cc/(브라우저가 주는 꼴 — 예전엔 끝의 '/' 때문에 'creator ID 필요' 라며 거절했다, 검토 19회차)
+    const QString target = targetName(QStringLiteral("fanbox"), config["target"].toString());
     if (target.isEmpty()) {
         log("Fanbox: creator ID 필요 (예: \"username\" 또는 https://www.fanbox.cc/@user)", "error", "fanbox");
         return;
@@ -20885,8 +21441,8 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
     }
 
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
-    QString creatorDir = savePath + "/fanbox/" + target;
+    expandTilde(savePath);
+    QString creatorDir = accountDir(savePath + "/fanbox", target);
     QDir().mkpath(creatorDir);
     QString mediaDir = creatorDir + "/media";
     QString postsDir = creatorDir + "/posts";
@@ -20929,9 +21485,63 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
     const QMap<QString, QString> hints = Common::browserClientHints();
     for (auto it = hints.constBegin(); it != hints.constEnd(); ++it)
         headers[it.key()] = it.value();
+#ifndef Q_OS_LINUX   // 브라우저만 붙이는 머리다 — 우분투판은 지어 붙이지 않는다
     headers["Sec-Fetch-Site"] = "same-site";   // www.fanbox.cc → api.fanbox.cc
+#endif
+
+    // 그림 · 첨부 하나를 받는다. 다 받은 뒤에만 진짜 이름이 된다.
+    // ★ 받는 동안은 조각 파일에. -f: 4xx/5xx 오류 페이지를 파일로 남기지 않는다. 예전엔 시간 초과(--max-time)·오류로 끊겨도
+    //   잘린 파일/오류 HTML 이 진짜 이름으로 남았고, 다음 판은 exists() 검사로 그것을 '받아 둔 것' 으로 세어 영영 다시 받지 않았다.
+    // 조각은 짧은 숨은 이름으로 — 첨부 원래 이름은 길 수 있고(255바이트 한계), 거기에 .part 를 붙이면
+    //   바이트로 세는 저장소(NAS·SMB)에서 열리지 않는다(HttpClient::downloadFile 과 같은 규칙).
+    // ★ 중지하면 곧바로 그만둔다 — 예전엔 받던 것이 끝나거나 시간이 다 될 때까지(첨부는 2분) 중지가 먹지 않았다(2026-12-31)
+    //   시간은 전체가 아니라 '멎은 시간' 으로 잰다 — ★ 예전엔 첨부를 2분에서 잘라, 큰 zip 은 판마다 처음부터 다시 받다 영영 끝나지 않았다(검토 18회차)
+    MediaTally fbMedia;
+    auto fbFetch = [&](const QString &url, const QString &out, int stillSecs, const QString &where) -> bool {
+        const QFileInfo to(out);
+        const QString part = to.absolutePath() + QStringLiteral("/.dl_")
+            + QString::fromLatin1(QCryptographicHash::hash(to.fileName().toUtf8(), QCryptographicHash::Sha1).toHex().left(20))
+            + QStringLiteral(".part");
+        QFile::remove(part);
+        QProcess curl;
+        // ★ 프록시를 켰으면 curl 도 같은 출구로 내보낸다(ALL_PROXY 등 — bundledProcessEnv).
+        //   예전엔 앱 환경 그대로 띄워, 목록·상세(HttpClient)는 프록시로, 이미지는 로그인 쿠키를
+        //   단 채 이 컴퓨터 회선으로 나갔다 — 한 세션 두 IP. 출구를 못 띄웠으면 닫힌 길이라 실패한다.
+        curl.setProcessEnvironment(Common::bundledProcessEnv());
+        // ★ 쿠키는 명령줄에 두지 않는다 — 명령줄은 같은 컴퓨터의 아무 프로세스나 ps 로 읽는다.
+        //   '-H @-' 로 표준 입력에서 머리글을 읽게 하고 거기로 넘긴다.
+        curl.start("curl", {"-fsSL", "-H", "Origin: https://www.fanbox.cc",
+                            "-H", "Referer: https://www.fanbox.cc/", "-H", "@-",
+                            "-o", part, url, "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", QString::number(stillSecs)});
+        curl.write(("Cookie: " + cookie + "\n").toUtf8());
+        curl.closeWriteChannel();
+        QElapsedTimer still;      // 조각 파일이 마지막으로 자란 뒤
+        still.start();
+        qint64 grown = 0;
+        bool ended = false;
+        while (!(ended = curl.waitForFinished(200)) && curl.state() != QProcess::NotRunning
+               && platformRunning("fanbox") && still.elapsed() < (stillSecs + 35) * 1000) {
+            if (const qint64 now = QFileInfo(part).size(); now > grown) { grown = now; still.restart(); }
+        }
+        if (!ended && curl.state() != QProcess::NotRunning) { curl.kill(); curl.waitForFinished(3000); }
+        const int code = ended && curl.exitStatus() == QProcess::NormalExit ? curl.exitCode() : -1;
+        // 비밀번호만 적은 몇 글자짜리 .txt 도 첨부다 — 예전엔 100바이트가 안 되면 버렸다
+        const bool whole = code == 0 && QFileInfo(part).size() > 0;
+        if (whole && QFile::rename(part, out)) { fbMedia.got(); return true; }
+        QFile::remove(part);
+        if (platformRunning("fanbox")) {   // 중지로 끊긴 것은 실패가 아니다. 22 = 서버가 거절(-f — 번호는 오류 글에 있다) · 23 = 쓰지 못함
+            static const QRegularExpression said(QStringLiteral("error: (\\d{3})"));
+            const auto m = said.match(QString::fromUtf8(curl.readAllStandardError()));
+            fbMedia.miss(whole || code == 23 ? -1 : code == 22 ? (m.hasMatch() ? m.captured(1).toInt() : 403) : 0, where);
+        }
+        return false;
+    };
 
     log(QString("━━ Fanbox 수집 시작: @%1 ━━").arg(target), "info", "fanbox");
+    // 끝까지 받지 못한 것의 이름 — 있으면 판이 '오류' 로 끝난다. ★ 예전엔 세션이 끊겨 목록이 거절돼도 '완료' 였다(2026-12-31)
+    QStringList fbCut;
+    int fbUnsaved = 0;         // 글의 원본(posts/<번호>.json)을 쓰지 못한 글
+    bool fbSizes = true;       // 팬박스가 알려 준 첨부의 크기를 믿어도 되나 — 받아 보니 다르면 이 판에서는 이름만 본다
 
     //   표시는 받는 범위(그림 · 첨부)마다 따로 — 그림을 끈 판도 posts/<ID>.json 을 모두 남겨, 그 판의 표시로 그림을 켠 판이
     //   일찍 멈추면 그림을 영영 안 받았다(검토). 어느 범위의 판이든 시작할 때 모든 범위의 표시를 지운다(같은 글 목록을 쓴다).
@@ -20970,7 +21580,9 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
                 if (!u.toString().isEmpty()) pageUrls << u.toString();
         }
     }
-    if (pageUrls.isEmpty()) {   // 쪽 나누기를 못 받으면 첫 쪽만이라도 받는다
+    if (!platformRunning("fanbox")) return;
+    const bool fbFirstOnly = pageUrls.isEmpty();
+    if (fbFirstOnly) {   // 쪽 나누기를 못 받으면 첫 쪽만이라도 받는다
         pageUrls << QString("https://api.fanbox.cc/post.listCreator?creatorId=%1&limit=10").arg(target);
         fbWalkBroken = true;   // 첫 쪽(새 글 10개)만 — 목록을 다 본 것이 아니다(검토)
     }
@@ -20984,7 +21596,9 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
     for (const QString &nextUrl : pageUrls) {
         if (!platformRunning("fanbox")) break;
         HttpResponse resp = http.get(nextUrl, headers);
+        if (!platformRunning("fanbox")) break;   // 중지로 끊긴 것은 실패가 아니다
         if (!resp.isOk()) {
+            fbCut << (page == 0 ? QStringLiteral("글 목록") : QString("글 목록(%1쪽부터)").arg(page + 1));
             if (resp.statusCode == 401 || resp.statusCode == 403) {
                 log(QString("인증 실패 (HTTP %1) — FANBOXSESSID 만료. 토큰 재추출 필요").arg(resp.statusCode), "error", "fanbox");
             } else {
@@ -20994,7 +21608,8 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
         }
         QJsonObject body = resp.json()["body"].toObject();
         QJsonArray items = JsonShape::pickArray(body, {"posts", "items", "list"});
-        if (items.isEmpty()) {
+        const bool fbListed = body["posts"].isArray() || body["items"].isArray();
+        if (items.isEmpty() && !fbListed) {   // 아는 이름이 있는데 비었으면 정말 빈 것이다 — 다른 배열을 글로 읽지 않는다
             QString foundAt;
             items = JsonShape::findArrayOfObjects(body, &foundAt);
             if (!items.isEmpty() && !shapeWarned) {
@@ -21003,18 +21618,28 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
                             "받기는 계속합니다.").arg(foundAt).arg(items.size()), "warning", "fanbox");
             }
         }
+        if (items.isEmpty() && page == 0 && fbListed && pageUrls.size() == 1) {   // 쪽이 더 있다는데 첫 쪽이 비었으면 글이 없는 것이 아니다
+            log("글이 없는 작가입니다 — 글이 있는 작가라면 설정 → 토큰 자동 추출 → Fanbox 로 세션을 새로 받아 보십시오", "warning", "fanbox");
+            fbWalkBroken = true;
+            break;
+        }
         if (items.isEmpty() && page == 0) {
             // 200 인데 한 개도 없다 — 조용한 0개로 끝내지 않는다
             log(QString("Fanbox 가 200 을 주면서 글을 하나도 주지 않았습니다. 받은 칸: %1")
                     .arg(JsonShape::describe(body)), "error", "fanbox");
             log("모양이 또 바뀌었거나(이름 변경), 후원 중이 아니거나, 세션이 반쪽입니다. "
                 "설정 → 토큰 자동 추출 → Fanbox 로 세션을 새로 받아 보십시오.", "error", "fanbox");
-            ++m_collectionErrorCount;
+            fbCut << QStringLiteral("글 목록");
             break;
         }
         if (items.isEmpty()) {   // 가운데 쪽이 비어 왔다(오류 몸 · 잘린 응답) — 그 쪽의 글을 보지 못했다
             fbWalkBroken = true;
+            fbCut << QString("글 목록 %1쪽").arg(page + 1);
             log(QString("Fanbox %1쪽이 비어 왔습니다 — 다음 판은 끝까지 다시 봅니다").arg(page + 1), "warning", "fanbox");
+        }
+        if (fbFirstOnly && items.size() >= 10) {   // 열 개를 꽉 채워 왔으면 뒤에 더 있을 수 있다
+            fbCut << QStringLiteral("11번째부터의 글");
+            log("Fanbox 의 쪽 목록을 받지 못해 가장 새 글 10개만 봅니다 — 잠시 뒤에 다시 해 보십시오.", "warning", "fanbox");
         }
         page++;
         log(QString("페이지 %1/%2 — 포스트 %3개").arg(page).arg(pageUrls.size()).arg(items.size()), "info", "fanbox");
@@ -21085,7 +21710,7 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
                     const QString id = JsonShape::pickString(fo, {"id", "fileId", "name"});
                     if (!id.isEmpty() && !fileMapAll.contains(id)) fileMapAll[id] = fo;
                 }
-                for (auto it = imgMap.constBegin(); it != imgMap.constEnd(); ++it) {
+                for (auto it = imgMap.constBegin(); it != imgMap.constEnd() && platformRunning("fanbox"); ++it) {
                     QJsonObject img = it.value().toObject();
                     QString origUrl = JsonShape::pickString(img, {"originalUrl", "url", "largeUrl", "thumbnailUrl"});
                     QString ext = JsonShape::pickString(img, {"extension", "ext"});
@@ -21093,37 +21718,12 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
                     if (origUrl.isEmpty()) continue;
                     QString fname = QString("%1.%2").arg(it.key()).arg(ext);
                     QString out = postDir + "/" + fname;
-                    if (QFile::exists(out)) { mediaCount++; continue; }
-                    // ★ 받는 동안은 조각 파일에, 다 받은 뒤에만 진짜 이름으로. -f: 4xx/5xx 오류 페이지를 파일로 남기지 않는다.
-                    //   예전엔 시간 초과(--max-time)·오류로 끊겨도 잘린 파일/오류 HTML 이 진짜 이름으로 남았고,
-                    //   다음 판은 위 exists() 검사로 그것을 '받아 둔 것' 으로 세어 영영 다시 받지 않았다.
-                    // 조각은 짧은 숨은 이름으로 — 첨부 원래 이름은 길 수 있고(255바이트 한계), 거기에 .part 를 붙이면
-                    //   바이트로 세는 저장소(NAS·SMB)에서 열리지 않는다(HttpClient::downloadFile 과 같은 규칙).
-                    const QString part = postDir + QStringLiteral("/.dl_")
-                        + QString::fromLatin1(QCryptographicHash::hash(fname.toUtf8(), QCryptographicHash::Sha1).toHex().left(20))
-                        + QStringLiteral(".part");
-                    QFile::remove(part);
-                    QProcess curl;
-                    // ★ 프록시를 켰으면 curl 도 같은 출구로 내보낸다(ALL_PROXY 등 — bundledProcessEnv).
-                    //   예전엔 앱 환경 그대로 띄워, 목록·상세(HttpClient)는 프록시로, 이미지는 로그인 쿠키를
-                    //   단 채 이 컴퓨터 회선으로 나갔다 — 한 세션 두 IP. 출구를 못 띄웠으면 닫힌 길이라 실패한다.
-                    curl.setProcessEnvironment(Common::bundledProcessEnv());
-                    // ★ 쿠키는 명령줄에 두지 않는다 — 명령줄은 같은 컴퓨터의 아무 프로세스나 ps 로 읽는다.
-                    //   '-H @-' 로 표준 입력에서 머리글을 읽게 하고 거기로 넘긴다.
-                    curl.start("curl", {"-fsSL", "-H", "Origin: https://www.fanbox.cc",
-                                        "-H", "Referer: https://www.fanbox.cc/", "-H", "@-",
-                                        "-o", part, origUrl, "--max-time", "60"});
-                    curl.write(("Cookie: " + cookie + "\n").toUtf8());
-                    curl.closeWriteChannel();
-                    const bool curlDone = curl.waitForFinished(65000);
-                    if (!curlDone) { curl.kill(); curl.waitForFinished(3000); }
-                    if (curlDone && curl.exitStatus() == QProcess::NormalExit && curl.exitCode() == 0
-                        && QFileInfo(part).size() > 100 && QFile::rename(part, out)) {
+                    if (QFile::exists(out)) { mediaCount++; fbMedia.had(); continue; }
+                    if (fbFetch(origUrl, out, 60, "글 " + postId)) {
                         mediaCount++;
                         FileHelper::setDownloadMeta(out, detailUrl);
                         enqueueWebDavUpload(out);
-                    } else {
-                        QFile::remove(part);
+                    } else if (platformRunning("fanbox")) {   // 중지로 끊긴 것은 실패가 아니다
                         log(QString("이미지 받기 실패(다음 판에 다시 받음): %1").arg(fname), "warning", "fanbox");
                         fbFailed.insert(postId);
                     }
@@ -21132,39 +21732,46 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
                 // ★ 화면의 '첨부 파일 다운' 을 끄면 여기서 비운다 — 예전엔 보내기만 하고
                 //   아무도 안 읽어서 체크를 풀어도 zip/pdf 가 그대로 받아졌다.
                 if (!downloadFiles) fileMapAll = QJsonObject();
-                for (auto it = fileMapAll.constBegin(); it != fileMapAll.constEnd(); ++it) {
+                QSet<QString> fbNames;   // 이 글에서 쓴 첨부 이름(디스크는 대소문자를 가리지 않는다)
+                for (auto it = fileMapAll.constBegin(); it != fileMapAll.constEnd() && platformRunning("fanbox"); ++it) {
                     QJsonObject f = it.value().toObject();
                     QString url = JsonShape::pickString(f, {"url", "originalUrl", "downloadUrl"});
                     QString name = JsonShape::pickString(f, {"name", "fileName"});
                     QString ext = JsonShape::pickString(f, {"extension", "ext"});
                     if (url.isEmpty()) continue;
-                    QString fname = name.isEmpty() ? QString("%1.%2").arg(it.key()).arg(ext) : (name + "." + ext);
-                    QString out = postDir + "/" + fname;
-                    if (QFile::exists(out)) { mediaCount++; continue; }
-                    // ★ 위 이미지와 같은 까닭 — 조각 파일에 받고 -f 로 오류 페이지를 거른다. 첨부(zip·pdf)는 커서
-                    //   120초 안에 못 받는 일이 잦았고, 그 잘린 zip 이 '받은 것' 으로 영원히 남았다.
-                    // 조각은 짧은 숨은 이름으로 — 첨부 원래 이름은 길 수 있고(255바이트 한계), 거기에 .part 를 붙이면
-                    //   바이트로 세는 저장소(NAS·SMB)에서 열리지 않는다(HttpClient::downloadFile 과 같은 규칙).
-                    const QString part = postDir + QStringLiteral("/.dl_")
-                        + QString::fromLatin1(QCryptographicHash::hash(fname.toUtf8(), QCryptographicHash::Sha1).toHex().left(20))
-                        + QStringLiteral(".part");
-                    QFile::remove(part);
-                    QProcess curl;
-                    curl.setProcessEnvironment(Common::bundledProcessEnv());   // 프록시 출구 — 위 이미지 설명
-                    curl.start("curl", {"-fsSL", "-H", "Origin: https://www.fanbox.cc",
-                                        "-H", "Referer: https://www.fanbox.cc/", "-H", "@-",   // 쿠키는 표준 입력으로 — 위 설명
-                                        "-o", part, url, "--max-time", "120"});
-                    curl.write(("Cookie: " + cookie + "\n").toUtf8());
-                    curl.closeWriteChannel();
-                    const bool curlDone = curl.waitForFinished(125000);
-                    if (!curlDone) { curl.kill(); curl.waitForFinished(3000); }
-                    if (curlDone && curl.exitStatus() == QProcess::NormalExit && curl.exitCode() == 0
-                        && QFileInfo(part).size() > 100 && QFile::rename(part, out)) {
+                    const qint64 size = fbSizes ? f["size"].toVariant().toLongLong() : 0;   // 팬박스가 알려 주는 크기(모르면 0)
+                    const QString tail = ext.isEmpty() ? QString() : QLatin1Char('.') + ext, stem = name.isEmpty() ? it.key() : name;
+                    // ★ 이름이 같아도 크기가 다르면 다른 파일이다 — 글쓴이가 같은 이름으로 바꿔 올리거나 하나 더 올린 첨부를 '받아 둔 것' 으로 세고 영영
+                    //   받지 않았다(검토 19회차). 받아 둔 것은 그대로 두고 새것에 번호를 붙인다
+                    const auto here = [&](const QString &fn) { const QFileInfo fi(postDir + "/" + fn); return fi.exists() && (size <= 0 || fi.size() == size); };
+                    // 이름은 셋 — 예전 판이 지은 그대로('/' 만 바꾼 것) · 어느 디스크나 받는 꼴(길면 앞쪽을 줄여 확장자를 지킨다) · 번호를 붙인 것
+                    const QString plain = QString(stem).replace(QLatin1Char('/'), QLatin1Char('_')) + tail;
+                    const QString safe = FileHelper::fitFilename(stem, tail);
+                    const QString numbered = FileHelper::fitFilename(stem, QStringLiteral(" (%1)").arg(it.key()) + tail);
+                    // ★ 한 글에 같은 이름의 첨부가 둘이면 둘째는 '이미 있음' 으로 세고 받지 않았다(검토 18회차) — 둘째부터 번호를 붙인다. 차례는 번호순이라 판마다 같다
+                    const auto free = [&](const QString &fn) { return !fbNames.contains(fn.toLower()); };
+                    const bool taken = !free(safe) || QFile::exists(postDir + "/" + plain) || QFile::exists(postDir + "/" + safe);
+                    const QString fname = QFile::exists(postDir + "/" + numbered) ? numbered
+                                        : free(plain) && here(plain)              ? plain
+                                        : free(safe) && here(safe)                ? safe
+                                        : taken                                   ? numbered : safe;
+                    fbNames.insert(fname.toLower());
+                    const QString out = postDir + "/" + fname;
+                    if (QFile::exists(out)) { mediaCount++; fbMedia.had(); continue; }
+                    if (fbFetch(url, out, 120, "글 " + postId)) {
+                        // 알려 준 크기와 받은 크기가 다르다 — 그 크기로는 아무것도 가릴 수 없다. 이미 있던 것과 똑같으면 두 벌로 두지 않는다
+                        if (size > 0 && QFileInfo(out).size() != size) {
+                            fbSizes = false;
+                            for (const QString &was : {plain, safe})
+                                if (was != fname && QFile::exists(postDir + "/" + was) && ytSameBytes(postDir + "/" + was, out)) { QFile::remove(out); break; }
+                            if (!QFile::exists(out)) { mediaCount++; continue; }
+                        } else if (fname == numbered && size > 0) {
+                            log(QString("같은 이름의 다른 첨부가 있어 번호를 붙였습니다: %1").arg(fname), "info", "fanbox");
+                        }
                         mediaCount++;
                         FileHelper::setDownloadMeta(out, detailUrl);
                         enqueueWebDavUpload(out);
-                    } else {
-                        QFile::remove(part);
+                    } else if (platformRunning("fanbox")) {
                         log(QString("첨부 받기 실패(다음 판에 다시 받음): %1").arg(fname), "warning", "fanbox");
                         fbFailed.insert(postId);
                     }
@@ -21186,11 +21793,8 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
             if (!fbKnown) { ++fbFresh; fbStreak = 0; }
 
             // 포스트 JSON 저장 (post 자체 백업)
-            QFile pj(postsDir + "/" + postId + ".json");
-            if (pj.open(QIODevice::WriteOnly)) {
-                pj.write(QJsonDocument(detBody).toJson(QJsonDocument::Indented));
-                pj.close();
-            }
+            //   ★ 글의 본문은 여기에만 있다 — 엑셀과 그림을 끈 판은 디스크가 차도 모르고 '완료' 였다(검토 19회차)
+            if (!Common::writeFileAtomic(postsDir + "/" + postId + ".json", QJsonDocument(detBody).toJson(QJsonDocument::Indented))) ++fbUnsaved;
 
             // 다 받은 곳에서 일찍 멈추기 — 받아 둔 글이 이어지는 것만 센다(잠긴 글은 위에서 넘어가 세지 않는다)
             if (fbKnown && fbStopAfterKnown > 0 && ++fbStreak >= fbStopAfterKnown) {
@@ -21205,6 +21809,13 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
         }
         if (reachedMax) break;
     }
+    // 볼 수 있는 글이 있는데 내용을 하나도 받지 못했다(세션이 반쪽일 때 목록만 오고 글은 거절된다)
+    if (allPosts.count() == 0 && !fbFailed.isEmpty() && platformRunning("fanbox")) fbCut << QStringLiteral("글 내용");
+    if (platformRunning("fanbox") && tellMissed(this, fbMedia, "fanbox")) fbCut << QStringLiteral("그림 · 첨부");
+    if (fbUnsaved > 0) {
+        log(QString("글 %1개의 원본(posts/*.json)을 저장하지 못했습니다 — 저장 디스크의 남은 공간과 권한을 확인하십시오").arg(fbUnsaved), "error", "fanbox");
+        fbCut << QStringLiteral("글의 원본");
+    }
     // 받지 못한 것 — 처음 실패한 글만 표시를 막는다(다음 판이 끝까지 보며 다시 받는다). 이번 판에 보지 못한 글의 기록은 그대로 둔다
     const QSet<QString> fbNewFails = fbFailed - fbPrevFailed;
     const bool fbAnnounce = config["stopAfterKnown"].toInt(0) > 0;   // 일찍 멈춤을 쓸 때만 안내한다
@@ -21214,20 +21825,21 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
         log(QString("두 판 잇따라 받지 못한 글 %1개는 일찍 멈춤을 더는 막지 않습니다(지워졌거나 막힌 듯 — 4~5주마다 끝까지 볼 때 다시 받아 봅니다)").arg(gaveUp), "info", "fanbox");
     Common::putWalkFailures(creatorDir, fbWalkKind, fbFailed + (fbPrevFailed - fbSeen));
     // 끊김 없이 끝났다(마지막 쪽까지 · 일찍 멈춤 — 중지 · 인증 실패 · 최대 수 · 처음 받지 못한 것 없이)
-    if (platformRunning("fanbox") && !fbWalkBroken && fbNewFails.isEmpty() && (fbKnownStop > 0 || page == pageUrls.size()))
-        Common::putCleanWalkMark(creatorDir, fbWalkKind);
+    bool fbWholeWalk = platformRunning("fanbox") && !fbWalkBroken && fbNewFails.isEmpty() && (fbKnownStop > 0 || page == pageUrls.size()) && allPosts.ok();
 
+    // ★ 버퍼가 조용히 실패했으면(디스크 참·권한) 결과가 말없이 짧아진다. 반드시 알린다.
+    if (!allPosts.ok())
+        log("⚠ 수집 버퍼 쓰기에 실패한 항목이 있습니다 — 결과가 일부 빠졌을 수 있습니다."
+            " 저장 디스크의 남은 공간을 확인하십시오.", "error", "fanbox");
+    if (!allPosts.ok()) fbCut << QStringLiteral("엑셀의 일부");
     // Excel 저장
     if (saveExcel && allPosts.count() > 0) {
         QString xlsxPath = creatorDir + "/" + target + "_fanbox.xlsx";
         QXlsx::Document doc;
         QStringList headers2 = {"id","title","fee","url","published","type","like_count","comment_count","cover_image"};
-        for (int c = 0; c < headers2.size(); ++c) doc.write(1, c+1, headers2[c]);
+        int fbLinks = 0;   // 글은 ExcelWriter 로 적는다 — doc.write 는 글을 주소 · 수식으로 바꿔 칸을 비웠다
+        for (int c = 0; c < headers2.size(); ++c) ExcelWriter::writeText(doc, 1, c+1, headers2[c]);
         int row = 2;
-    // ★ 버퍼가 조용히 실패했으면(디스크 참·권한) 결과가 말없이 짧아진다. 반드시 알린다.
-    if (!allPosts.ok())
-        log("⚠ 수집 버퍼 쓰기에 실패한 항목이 있습니다 — 결과가 일부 빠졌을 수 있습니다."
-            " 저장 디스크의 남은 공간을 확인하십시오.", "error", "fanbox");
         QJsonArray all = allPosts.readAll();
         QSet<QString> newIds;
         for (const auto &v : all) {
@@ -21236,38 +21848,43 @@ void HanishikiBackend::runFanboxCollection(const QJsonObject &config)
             int c = 1;
             for (const QString &h : headers2) {
                 QJsonValue val = o[h];
-                doc.write(row, c++, val.isString() ? val.toString() : QString::number(val.toDouble()));
+                ExcelWriter::writeText(doc, row, c++, val.isString() ? val.toString() : QString::number(val.toDouble()), nullptr, &fbLinks);
             }
             row++;
         }
         // ★ 예전엔 이번 판의 글만으로 통째 덮었다 — 일찍 멈춘 판(새 글 몇 개)이면 엑셀이 그만큼으로 줄었다.
         //   전에 있던 줄 가운데 이번에 다시 적지 않은 것을 뒤에 그대로 잇는다(1열 = id).
-        if (QFile::exists(xlsxPath)) {
-            QXlsx::Document old(xlsxPath);
-            const int lr = old.dimension().lastRow();
-            for (int r = 2; r <= lr; ++r) {
-                const QString oid = old.read(r, 1).toString().trimmed();
-                if (oid.isEmpty() || newIds.contains(oid)) continue;
-                for (int c = 1; c <= headers2.size(); ++c) doc.write(row, c, old.read(r, c));
-                row++;
-            }
+        QList<QStringList> before;
+        const bool fbMayWrite = takeOldRows(this, "fanbox", xlsxPath, headers2.size(), &before);
+        for (const QStringList &cols : std::as_const(before)) {
+            if (newIds.contains(cols[0].trimmed())) continue;
+            for (int c = 1; c <= cols.size(); ++c) ExcelWriter::writeText(doc, row, c, cols[c - 1], nullptr, &fbLinks);
+            row++;
         }
         // ★ 임시 이름에 다 쓴 뒤 바꿔 끼운다 — 이제 엑셀이 지난 줄을 이어 가는 유일한 곳이라, 쓰다 끊기면(디스크 참 · 강제 종료)
         //   다음 판이 읽지 못해 지난 줄을 영영 잃었다(검토). 다른 엑셀과 같은 길(ExcelWriter) — 덮어 바꾸지 못하는 네트워크 볼륨도 된다
-        if (ExcelWriter::saveDocument(doc, xlsxPath)) {
+        if (fbMayWrite && ExcelWriter::saveDocument(doc, xlsxPath)) {
             log(QString("✅ Excel 저장: %1").arg(QFileInfo(xlsxPath).fileName()), "success", "fanbox");
             enqueueWebDavUpload(xlsxPath);
-        } else {
-            log(QString("❌ Excel 저장 실패: %1 — 저장 위치를 확인하십시오").arg(QFileInfo(xlsxPath).fileName()), "error", "fanbox");
+        } else {   // 까닭은 이미 적었다
+            fbCut << QStringLiteral("엑셀");
+            fbWholeWalk = false;
         }
     }
+    // ★ 그림을 받지 못해 '오류' 로 끝나는 판은 표시를 적지 않는다 — 두 판 잇따라 그림 서버에 닿지 못하면 적혀서, 다음 판이 일찍 멈추고
+    //   '다음 판에 다시 받아 봅니다' 라던 그림을 받지 않았다(검토 19회차)
+    if (fbWholeWalk && fbUnsaved == 0 && !fbMedia.failed()) Common::putCleanWalkMark(creatorDir, fbWalkKind);   // 엑셀까지 저장한 뒤에 — 먼저 적으면 저장하지 못한 줄을 다음 판이 일찍 멈춰 못 적는다
 
     // 대상 목록에 남길 이번 판 결과 — 새 글 · 가장 새 글 · 일찍 멈춤
     noteTrackFresh(fbFresh);
     if (fbNewestMs > 0) noteTrackNewest(fbNewestMs);
     if (fbKnownStop > 0) noteTrackEarlyStop(fbKnownStop);
-    log(QString("━━ Fanbox 완료: 포스트 %1 / 미디어 %2 ━━").arg(postCount).arg(mediaCount), "success", "fanbox");
-    updateStats(postCount, mediaCount, "완료", "fanbox");
+    if (platformRunning("fanbox")) {
+        if (fbCut.isEmpty()) log(QString("━━ Fanbox 완료: 포스트 %1 / 미디어 %2 ━━").arg(postCount).arg(mediaCount), "success", "fanbox");
+        else log(QString("끝까지 받지 못한 것: %1 — 까닭은 위에 적었습니다. 받은 것은 저장했습니다(포스트 %2 / 미디어 %3)")
+                     .arg(fbCut.join(", ")).arg(postCount).arg(mediaCount), "error", "fanbox");
+    }
+    updateStats(postCount, mediaCount, fbCut.isEmpty() ? "완료" : "오류", "fanbox");
 }
 
 void HanishikiBackend::refreshDiscordToken()
@@ -21315,6 +21932,13 @@ void HanishikiBackend::refreshDiscordToken()
             "                search_dirs.append(os.path.join(profile, 'Local Storage', 'leveldb'))\n"
             "        for app in ['discord', 'discordcanary', 'discordptb']:\n"
             "            search_dirs += glob.glob(f'{rm}\\\\{app}\\\\Local Storage\\\\leveldb')\n"
+            "    elif sys.platform.startswith('linux'):\n"
+            "        cfg = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')\n"
+            "        for b in ['google-chrome', 'google-chrome-beta', 'microsoft-edge', 'BraveSoftware/Brave-Browser', 'vivaldi', 'chromium']:\n"
+            "            for profile in glob.glob(f'{cfg}/{b}/Default') + glob.glob(f'{cfg}/{b}/Profile *'):\n"
+            "                search_dirs.append(os.path.join(profile, 'Local Storage', 'leveldb'))\n"
+            "        for app in ['discord', 'discordcanary', 'discordptb']:\n"
+            "            search_dirs += glob.glob(f'{cfg}/{app}/Local Storage/leveldb')\n"
             "    else:\n"
             "        print(json.dumps({'error': 'Unsupported OS'}))\n"
             "        sys.exit(0)\n"
@@ -21550,7 +22174,7 @@ void HanishikiBackend::writeStartupLog()
 #elif defined(Q_OS_WIN)
     ts << "OS: Windows\n";
 #else
-    ts << "OS: Linux\n";
+    ts << "OS: " << QSysInfo::prettyProductName() << " · " << QSysInfo::kernelType() << " " << QSysInfo::kernelVersion() << "\n";
 #endif
     ts << "Qt: " << QT_VERSION_STR << "\n";
 
@@ -21606,20 +22230,18 @@ void HanishikiBackend::writeStartupLog()
 
 void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("tumblr"), this, "tumblr");
+    CollectionGuard _cg(platformSem("tumblr"), this, "tumblr", config);
+    if (!_cg.ok) return;
     setIntegrityActiveForPlatform("tumblr", config["integrityCheck"].toBool(false));
-    if (config["method"].toString() == "chrome") {
+    if (viaRealChrome(config)) {
         runRealChromeCollection(config);
         return;
     }
-    if (config["method"].toString() == "web") {
-        runWebCrawlCollection(config);
-        return;
-    }
     QString apiKey = config["apiKey"].toString();
-    QString blogName = config["target"].toString().trimmed();
+    // 이름 · https://이름.tumblr.com/ · https://www.tumblr.com/이름(요즘 꼴 — 예전엔 'www' 라는 블로그로 읽고 없는 블로그라 했다, 검토 19회차)
+    const QString blogName = targetName(QStringLiteral("tumblr"), config["target"].toString());
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     bool saveExcel = config["excel"].toBool(true);
     bool downloadMediaFlag = config["downloadMedia"].toBool(true);
     int maxCount = config["count"].toInt(0);
@@ -21634,14 +22256,6 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
     if (apiKeys.isEmpty() && !apiKey.isEmpty()) apiKeys << apiKey;
     int currentKeyIdx = 0;
     if (!apiKeys.isEmpty()) apiKey = apiKeys[0];
-
-    // Parse blog name from URL
-    QRegularExpression blogUrlRe(R"((?:https?://)?([^./]+)\.tumblr\.com)");
-    auto match = blogUrlRe.match(blogName);
-    if (match.hasMatch()) blogName = match.captured(1);
-    QRegularExpression blogUrlRe2(R"(tumblr\.com/([^/?]+))");
-    auto match2 = blogUrlRe2.match(blogName);
-    if (match2.hasMatch()) blogName = match2.captured(1);
 
     if (apiKey.isEmpty()) {
         log("API Key를 입력하세요.", "error", "tumblr");
@@ -21664,6 +22278,7 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
     // Get blog info
     QString infoUrl = QString("https://api.tumblr.com/v2/blog/%1/info?api_key=%2").arg(blogId, apiKey);
     HttpResponse infoResp = http.get(infoUrl);
+    if (!platformRunning("tumblr")) return;   // 중지로 끊긴 것은 실패가 아니다
     if (infoResp.statusCode == 404) {
         // ★ 없는 블로그(r58) — 오류가 아니라 '없음'. 대상 목록이 표시하고 다음 판부터 한동안 건너뛴다.
         //   ★ 텀블러는 '대시보드에서만 보기' 블로그(로그인해야 보임 · 코드 4012)에도 404 를 준다 — 그것은 '없음' 이 아니다(검토 r58).
@@ -21696,7 +22311,7 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
 
     // ── 프로필 저장 (아바타/배너 + profile.json) ── 날짜별 아카이브
     {
-        QString tumblrProfileDir = savePath + "/tumblr/" + sanitizeFilename(blogName, 100);
+        QString tumblrProfileDir = accountDir(savePath + "/tumblr", sanitizeFilename(blogName, 100));
         QDir().mkpath(tumblrProfileDir);
         QString dateTag = Common::jstToday().toString("yyyyMMdd");
         // 아바타
@@ -21733,7 +22348,7 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
     //   type ∈ {photo, video, audio, _complete}
     //   excel: savePath/tumblr/{blogname}/excel/{blog}_{type}.xlsx
     QString tumblrDir = savePath + "/tumblr";
-    QString blogDir = tumblrDir + "/" + sanitizeFilename(blogName, 100);
+    QString blogDir = accountDir(tumblrDir, sanitizeFilename(blogName, 100));
     QDir().mkpath(blogDir);
     QString photoDir = FileHelper::typeFolder(blogDir, "photo");
     QString videoDir = FileHelper::typeFolder(blogDir, "video");
@@ -21803,16 +22418,21 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
     int tbStreak = 0, tbFresh = 0, tbKnownStop = 0;
     qint64 tbNewestMs = 0;
     int limit = 20;
+    MediaTally tbMedia;
+    QStringList tbCut;       // 끝까지 받지 못한 것 — ★ 예전엔 목록이 도중에 거절돼도 '완료' 로 끝났다(2026-12-31)
+    int tbKeysTried = 1;     // 막혀서 이어서 바꿔 본 API Key 수 — 모두 막혔으면 쉰다(예전엔 3초마다 끝없이 돌려 가며 물었다)
 
     while (platformRunning("tumblr")) {
         QString postsUrl = QString("https://api.tumblr.com/v2/blog/%1/posts%2?api_key=%3&offset=%4&limit=%5&npf=true")
             .arg(blogId, tbTypeSeg, apiKey).arg(offset).arg(limit);
 
         HttpResponse postsResp = http.get(postsUrl);
+        if (!platformRunning("tumblr")) break;
         if (!postsResp.isOk()) {
             if (postsResp.statusCode == 429) {
                 // 계정 로테이션: 다른 API key가 있으면 전환
-                if (apiKeys.size() > 1) {
+                if (tbKeysTried < apiKeys.size()) {
+                    ++tbKeysTried;
                     currentKeyIdx = (currentKeyIdx + 1) % apiKeys.size();
                     apiKey = apiKeys[currentKeyIdx];
                     log(QString("Rate Limit → API Key 전환 (%1/%2)").arg(currentKeyIdx + 1).arg(apiKeys.size()), "warning", "tumblr");
@@ -21824,9 +22444,18 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
                     updateStats(allPosts.count(), mediaDownloaded, QString("대기 %1s").arg(w), "tumblr");
                     QThread::sleep(1);
                 }
+                tbKeysTried = 1;
                 continue;
             }
-            log(QString("포스트 가져오기 실패 (HTTP %1)").arg(postsResp.statusCode), "error", "tumblr");
+            log(QString("포스트 가져오기 실패 (HTTP %1)%2").arg(postsResp.statusCode)
+                    .arg(postsResp.statusCode <= 0 ? QStringLiteral(" — ") + postsResp.error : QString()), "error", "tumblr");
+            tbCut << QStringLiteral("글 목록");
+            break;
+        }
+        tbKeysTried = 1;
+        if (!QJsonDocument::fromJson(postsResp.data).isObject()) {   // 200 인데 읽을 수 없는 답(점검 쪽 · 잘린 응답) — 빈 쪽으로 보고 끝내지 않는다
+            log("Tumblr 의 답을 읽을 수 없습니다 — 점검 중이거나 응답이 잘렸습니다. 잠시 뒤에 다시 해 보십시오.", "error", "tumblr");
+            tbCut << QStringLiteral("글 목록");
             break;
         }
 
@@ -21841,16 +22470,17 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
             else if (tNow > totalPosts) totalPosts = tNow;
         }
         QJsonArray posts = JsonShape::pickArray(tumblrResp, {"posts", "items", "entries"});
-        if (posts.isEmpty()) {
+        const bool tbListed = tumblrResp["posts"].isArray();
+        if (posts.isEmpty() && !tbListed) {   // ★ 아는 이름이 있는데 비었으면 정말 빈 것이다 — 예전엔 블로그의 프로필 그림 목록을 글로 읽어 번호 0 인 줄을 지어냈다(검토 18회차)
             QString foundAt;
             posts = JsonShape::findArrayOfObjects(tumblrResp, &foundAt);
             if (!posts.isEmpty())
                 log(QString("Tumblr 응답 모양이 바뀐 듯합니다 — '%1' 에서 %2개를 찾았습니다.")
                         .arg(foundAt).arg(posts.size()), "warning", "tumblr");
         }
-        if (posts.isEmpty() && offset == 0 && !tbTypeSeg.isEmpty() && tbTotalSeen == 0) {
+        if (posts.isEmpty() && offset == 0 && tbListed && tbTotalSeen <= 0) {
             // 유형으로 거른 요청이 0개라고 답했다 — 그 유형의 글이 없는 블로그다. 오류가 아니다(다중 수집의 '오류 난 것만 다시' 에 끼지 않게)
-            log(QString("이 블로그에는 '%1' 유형의 글이 없습니다").arg(tbType), "info", "tumblr");
+            log(tbTypeSeg.isEmpty() ? QStringLiteral("이 블로그에는 글이 없습니다") : QString("이 블로그에는 '%1' 유형의 글이 없습니다").arg(tbType), "info", "tumblr");
             tbClean = true;
             break;
         }
@@ -21858,7 +22488,7 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
             if (offset == 0) {
                 log(QString("Tumblr 가 200 을 주면서 글을 하나도 주지 않았습니다. 받은 칸: %1")
                         .arg(JsonShape::describe(tumblrResp)), "error", "tumblr");
-                ++m_collectionErrorCount;
+                tbCut << QStringLiteral("글 목록");
             }
             break;
         }
@@ -21898,17 +22528,18 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
                     fname = sanitizeFilename(fname, 200);
                     QString typePath = typeDir + "/" + fname;
                     QString completePath = completeDir + "/" + fname;
-                    if (QFile::exists(typePath)) return;
+                    if (QFile::exists(typePath)) { tbMedia.had(); return; }
                     // 예전 판은 이 앞자리를 맥의 현지 시각으로 적었다(일본 · 한국의 맥은 같은 이름) — 다른 시간대의 맥에서 또 받지 않는다
                     if (ts > 0) {
                         const QString oldFname = sanitizeFilename(QString("%1%2 (%3_%4%5).%6")
                             .arg(QDateTime::fromSecsSinceEpoch(ts).toString("yyyyMMdd_HHmmss_"), cleanSummary, postId).arg(tag).arg(idx).arg(ext), 200);
-                        if (QFile::exists(typeDir + "/" + oldFname)) return;
+                        if (QFile::exists(typeDir + "/" + oldFname)) { tbMedia.had(); return; }
                     }
                     if (!http.downloadFile(url, typePath)) {   // 처음 실패한 것은 다음 판이 끝까지 보며 다시 받는다(중지로 끊긴 것은 실패가 아니다)
-                        if (platformRunning("tumblr")) tbFailed.insert(postId);
+                        if (platformRunning("tumblr")) { tbFailed.insert(postId); tbMedia.miss(http.lastDownloadStatus(), postUrl); }
                         return;
                     }
+                    tbMedia.got();
                     {
                         Common::addExifMetadata(typePath, blogName, summary,
                             QString("Tumblr/%1").arg(blogName), postUrl, post["date"].toString());
@@ -21924,6 +22555,14 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
                     }
                 };
 
+                // ★ 바깥 사이트의 영상 · 노래(유튜브 · 스포티파이)를 붙인 칸은 주소만 온다 — 예전엔 그 웹 쪽을 .mp4 · .mp3 라는 이름으로 받아 두었다(검토 18회차)
+                const auto tbOwnFile = [this](const QJsonObject &b) {
+                    const QString own = b["media"].toObject()["url"].toString(), url = b["url"].toString();
+                    if (!own.isEmpty()) return own;
+                    if (url.isEmpty() || QUrl(url).host().endsWith(QLatin1String("tumblr.com"))) return url;
+                    log(QString("바깥의 영상 · 노래라 주소만 남깁니다: %1").arg(url), "info", "tumblr");
+                    return QString();
+                };
                 // NPF content blocks — extract media
                 QJsonArray content = post["content"].toArray();
                 int imgIdx = 0, vIdx = 0, aIdx = 0;
@@ -21947,13 +22586,9 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
                             downloadToBoth(imgUrl, photoDir, ext, "P", imgIdx++);
                         }
                     } else if (btype == "video") {
-                        QString videoUrl = block["url"].toString();
-                        if (videoUrl.isEmpty()) videoUrl = block["media"].toObject()["url"].toString();
-                        downloadToBoth(videoUrl, videoDir, "mp4", "V", vIdx++);
+                        downloadToBoth(tbOwnFile(block), videoDir, "mp4", "V", vIdx++);
                     } else if (btype == "audio") {
-                        QString audioUrl = block["url"].toString();
-                        if (audioUrl.isEmpty()) audioUrl = block["media"].toObject()["url"].toString();
-                        downloadToBoth(audioUrl, audioDir, "mp3", "A", aIdx++);
+                        downloadToBoth(tbOwnFile(block), audioDir, "mp3", "A", aIdx++);
                     }
                 }
 
@@ -22056,20 +22691,21 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
             log(QString("두 판 잇따라 미디어를 받지 못한 글 %1개는 일찍 멈춤을 더는 막지 않습니다(지워졌거나 막힌 듯 — 4~5주마다 끝까지 볼 때 다시 받아 봅니다)").arg(gaveUp), "info", "tumblr");
         Common::putWalkFailures(blogDir, tbWalkKind, tbFailed + (tbPrevFailed - tbSeen));
     }
-    if (tbClean && !tbWalkBroken && !tbShrunk && platformRunning("tumblr")) Common::putCleanWalkMark(blogDir, tbWalkKind);
+    bool tbWholeWalk = tbClean && !tbWalkBroken && !tbShrunk && platformRunning("tumblr") && allPosts.ok();
 
-    // Excel — type별 + complete
-    if (saveExcel && allPosts.count() > 0) {
-        log("Excel 저장 중...", "info", "tumblr");
     // ★ 버퍼가 조용히 실패했으면(디스크 참·권한) 결과가 말없이 짧아진다. 반드시 알린다.
     if (!allPosts.ok())
         log("⚠ 수집 버퍼 쓰기에 실패한 항목이 있습니다 — 결과가 일부 빠졌을 수 있습니다."
             " 저장 디스크의 남은 공간을 확인하십시오.", "error", "tumblr");
+    if (!allPosts.ok()) tbCut << QStringLiteral("엑셀의 일부");
+    // Excel — type별 + complete
+    if (saveExcel && allPosts.count() > 0) {
+        log("Excel 저장 중...", "info", "tumblr");
         QJsonArray allPostsArray = allPosts.readAll();
         QStringList hdrs = {"ID", "Date", "Type", "Slug", "Summary", "Tags", "Notes", "URL"};
 
         // helper: write a subset of posts to an xlsx file
-        auto writeExcel = [&](const QString &path, const QJsonArray &rows) {
+        auto writeExcel = [&](const QString &path, const QJsonArray &rows) -> bool {
             ExcelWriter writer;
             writer.writeHeader(hdrs, QColor("#36465d"));
             int row = 2;
@@ -22083,7 +22719,7 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
                     ts > 0 ? Common::jstTime(QDateTime::fromSecsSinceEpoch(ts)).toString("yyyy-MM-dd HH:mm:ss") : "",   // 일본 시간(예전엔 맥의 현지 시각)
                     p["type"].toString(),
                     p["slug"].toString(),
-                    p["summary"].toString().left(200),
+                    p["summary"].toString(),
                     tags.join(", "),
                     QString::number(p["note_count"].toInt()),
                     p["post_url"].toString()
@@ -22091,25 +22727,18 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
             }
             // ★ 예전엔 이번 판의 글로만 통째 덮었다 — 일찍 멈춘 판(새 글 몇 개)이면 엑셀이 그만큼으로 줄었다.
             //   전에 있던 줄 가운데 이번에 다시 적지 않은 것을 뒤에 그대로 잇는다(1열 = ID).
-            if (QFile::exists(path)) {
-                QSet<QString> ids;
-                for (const auto &val : rows) ids.insert(QString::number(val.toObject()["id"].toVariant().toLongLong()));
-                QXlsx::Document old(path);
-                const int lr = old.dimension().lastRow();
-                for (int r = 2; r <= lr; ++r) {
-                    const QString oid = old.read(r, 1).toString().trimmed();
-                    if (oid.isEmpty() || ids.contains(oid)) continue;
-                    QStringList cols;
-                    for (int c = 1; c <= hdrs.size(); ++c) cols << old.read(r, c).toString();
-                    writer.writeRow(row++, cols);
-                }
-            }
+            QSet<QString> ids;
+            for (const auto &val : rows) ids.insert(QString::number(val.toObject()["id"].toVariant().toLongLong()));
+            QList<QStringList> before;
+            if (!takeOldRows(this, "tumblr", path, hdrs.size(), &before)) return false;
+            for (const QStringList &cols : std::as_const(before))
+                if (!ids.contains(cols[0].trimmed()) && cols[0].trimmed() != QLatin1String("0")) writer.writeRow(row++, cols);   // 0 = 예전 판이 지어낸 줄
             writer.autoFitColumns(hdrs);
-            writer.save(path);
+            return writer.save(path);
         };
 
         // _complete (all)
-        writeExcel(FileHelper::typeExcelPath(excelDir, blogName, "complete"), allPostsArray);
+        bool tbSaved = writeExcel(FileHelper::typeExcelPath(excelDir, blogName, "complete"), allPostsArray);
 
         // per-type (photo/video/audio/text/quote/link/chat/answer)
         QMap<QString, QJsonArray> byType;
@@ -22119,17 +22748,28 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
             byType[t].append(val);
         }
         for (auto it = byType.begin(); it != byType.end(); ++it) {
-            writeExcel(FileHelper::typeExcelPath(excelDir, blogName, it.key()), it.value());
+            tbSaved = writeExcel(FileHelper::typeExcelPath(excelDir, blogName, it.key()), it.value()) && tbSaved;
         }
-        log(QString("Excel 저장 완료 (%1 types)").arg(byType.size() + 1), "success", "tumblr");
+        if (tbSaved) {
+            log(QString("Excel 저장 완료 (%1 types)").arg(byType.size() + 1), "success", "tumblr");
+        } else {   // 까닭은 이미 적었다
+            tbCut << QStringLiteral("엑셀");
+            tbWholeWalk = false;
+        }
     }
+    if (tbWholeWalk && !tbMedia.failed()) Common::putCleanWalkMark(blogDir, tbWalkKind);   // 엑셀까지 저장한 뒤에. 그림을 받지 못한 판은 적지 않는다(팬박스와 같다)
 
     // 대상 목록에 남길 이번 판 결과 — 새 글 · 가장 새 글 · 일찍 멈춤
     noteTrackFresh(tbFresh);
     if (tbNewestMs > 0) noteTrackNewest(tbNewestMs);
     if (tbKnownStop > 0) noteTrackEarlyStop(tbKnownStop);
-    log(QString("━━ Tumblr 수집 완료: %1 포스트, %2 미디어 ━━").arg(allPosts.count()).arg(mediaDownloaded), "success", "tumblr");
-    updateStats(allPosts.count(), mediaDownloaded, "완료", "tumblr");
+    if (platformRunning("tumblr")) {
+        if (tellMissed(this, tbMedia, "tumblr")) tbCut << QStringLiteral("그림 · 영상");
+        if (tbCut.isEmpty()) log(QString("━━ Tumblr 수집 완료: %1 포스트, %2 미디어 ━━").arg(allPosts.count()).arg(mediaDownloaded), "success", "tumblr");
+        else log(QString("끝까지 받지 못한 것: %1 — 까닭은 위에 적었습니다. 받은 것은 저장했습니다(%2 포스트, %3 미디어)")
+                     .arg(tbCut.join(", ")).arg(allPosts.count()).arg(mediaDownloaded), "error", "tumblr");
+    }
+    updateStats(allPosts.count(), mediaDownloaded, tbCut.isEmpty() ? "완료" : "오류", "tumblr");
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -22145,25 +22785,17 @@ void HanishikiBackend::runTumblrCollection(const QJsonObject &config)
 
 void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("spinspin"), this, "spinspin");
+    CollectionGuard _cg(platformSem("spinspin"), this, "spinspin", config);
+    if (!_cg.ok) return;
     setIntegrityActiveForPlatform("spinspin", config["integrityCheck"].toBool(false));
-    if (config["method"].toString() == "chrome") {
+    if (viaRealChrome(config)) {
         runRealChromeCollection(config);
         return;
     }
-    if (config["method"].toString() == "web") {
-        runWebCrawlCollection(config);
-        return;
-    }
-    QString target = config["target"].toString().trimmed();
-    if (target.startsWith("@")) target = target.mid(1);
-    // Allow user to paste a URL
-    if (target.contains("spin-spin.com/")) {
-        target = target.section("spin-spin.com/", 1).section('/', 0, 0).section('?', 0, 0);
-    }
+    const QString target = targetName(QStringLiteral("spinspin"), config["target"].toString());
     QString cookie = config["cookie"].toString();
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     bool saveExcel = config["excel"].toBool(true);
     bool downloadMedia = config["downloadMedia"].toBool(true);
 
@@ -22202,6 +22834,7 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
     // ── Step 1: getBoxInfo ──
     QString boxInfoUrl = QString("%1/api/requestbox/getBoxInfo?handle=%2").arg(API_BASE, target);
     HttpResponse boxResp = http.get(boxInfoUrl, headers);
+    if (!platformRunning("spinspin")) return;   // 중지로 끊긴 것은 실패가 아니다
     if (!boxResp.isOk()) {
         log(QString("getBoxInfo 실패 (HTTP %1)").arg(boxResp.statusCode), "error", "spinspin");
         return;
@@ -22228,7 +22861,7 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
     //     replies/   (letter + reply media, 업로드 순 prefix)
     //     excel/{handle}_replies.xlsx
     //     profile.json
-    QString spinDir = savePath + "/spinspin/" + sanitizeFilename(target, 100);
+    QString spinDir = accountDir(savePath + "/spinspin", sanitizeFilename(target, 100));
     QDir().mkpath(spinDir);
     QString profileDir = FileHelper::typeFolder(spinDir, "profile");
     QString repliesDir = FileHelper::typeFolder(spinDir, "replies");
@@ -22245,6 +22878,8 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
     }
 
     int mediaCount = 0;
+    MediaTally spMedia;
+    bool spMediaLost = false;
 
     // Download profile + back image (date-tagged archiving)
     if (downloadMedia) {
@@ -22274,14 +22909,23 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
 
     // ── Step 2: getRepliedLetters 페이지네이션 ──
     QJsonArray allLetters;
+    // 편지를 가리는 열쇠 — 번호가 없으면 내용으로(없는 것끼리 같다고도, 늘 새것이라고도 보지 않는다)
+    const auto letterKey = [](const QJsonValue &v) {
+        const QString id = v.toObject()["_id"].toString();
+        return id.isEmpty() ? QString::fromUtf8(QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact)) : id;
+    };
     int page = 0;
-    const int MAX_PAGES = 500;
-    while (platformRunning("spinspin") && page < MAX_PAGES) {
+    QSet<QString> spSeen;        // 본 편지 — 새것이 하나도 없는 쪽이 오면 끝낸다. ★ 예전엔 500쪽에서 말없이 그쳐 그보다 옛 편지를 영영 묻지 않고 '완료' 였다(검토 18회차)
+    bool spListBroken = false;   // 목록을 끝까지 받지 못했다 — ★ 예전엔 도중에 거절돼도 '완료' 로 끝났다(2026-12-31)
+    bool spLedgerLost = false;   // 엑셀을 저장하지 못했다
+    int spWaits = 0;             // 막혀서 이어서 쉰 횟수 — 예전엔 거절(403)도 '잠깐 막힘' 으로 보고 끝없이 기다렸다
+    while (platformRunning("spinspin")) {
         QString listUrl = QString("%1/api/requestbox/getRepliedLetters?boxId=%2&page=%3")
                               .arg(API_BASE, boxId).arg(page);
         HttpResponse listResp = http.get(listUrl, headers);
+        if (!platformRunning("spinspin")) break;
         if (!listResp.isOk()) {
-            if (listResp.statusCode == 429 || listResp.statusCode == 403) {
+            if ((listResp.statusCode == 429 || listResp.statusCode == 403) && ++spWaits <= 10) {
                 // 계정 로테이션
                 if (cookies.size() > 1) {
                     currentCookieIdx = (currentCookieIdx + 1) % cookies.size();
@@ -22298,21 +22942,41 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
                 }
                 continue;
             }
-            log(QString("getRepliedLetters page=%1 실패 (HTTP %2)").arg(page).arg(listResp.statusCode),
-                "warning", "spinspin");
+            log(QString("편지 목록 %1쪽을 받지 못했습니다 (HTTP %2)").arg(page + 1).arg(listResp.statusCode),
+                "error", "spinspin");
+            spListBroken = true;
             break;
         }
+        spWaits = 0;
         QJsonObject lj = listResp.json();
+        if (lj.isEmpty()) {
+            log(QString("편지 목록 %1쪽의 답을 읽을 수 없습니다 — 점검 중이거나 응답이 잘렸습니다").arg(page + 1), "error", "spinspin");
+            spListBroken = true;
+            break;
+        }
+        if (lj["success"].isBool() && !lj["success"].toBool()) {   // 200 으로 거절하기도 한다 — '편지가 없다' 로 읽지 않는다
+            log(QString("편지 목록 %1쪽을 주지 않습니다: %2").arg(page + 1).arg(JsonShape::pickString(lj, {"message", "error", "msg"})), "error", "spinspin");
+            spListBroken = true;
+            break;
+        }
         QJsonArray replyInfo = JsonShape::pickArray(lj, {"replyInfo", "letters", "items", "replies"});
         if (replyInfo.isEmpty()) {
             QString foundAt;
             replyInfo = JsonShape::findArrayOfObjects(lj, &foundAt);
             if (!replyInfo.isEmpty())
-                log(QString("Asked 응답 모양이 바뀐 듯합니다 — '%1' 에서 %2개를 찾았습니다.")
-                        .arg(foundAt).arg(replyInfo.size()), "warning", "asked");
+                log(QString("SpinSpin 응답 모양이 바뀐 듯합니다 — '%1' 에서 %2개를 찾았습니다.")
+                        .arg(foundAt).arg(replyInfo.size()), "warning", "spinspin");
         }
         if (replyInfo.isEmpty()) break;
-        for (const auto &v : replyInfo) allLetters.append(v);
+        int fresh = 0;
+        for (const auto &v : std::as_const(replyInfo)) {
+            const QString id = letterKey(v);
+            if (spSeen.contains(id)) continue;   // 받는 사이 새 답장이 올라와 쪽이 밀렸다
+            spSeen.insert(id);
+            allLetters.append(v);
+            ++fresh;
+        }
+        if (fresh == 0 && page > 1) break;   // 둘째 쪽까지는 본다 — 0쪽과 1쪽을 같은 쪽으로 주는 서버일 수 있다
         log(QString("page=%1 수신 (%2건, 누적 %3)").arg(page).arg(replyInfo.size()).arg(allLetters.size()),
             "info", "spinspin");
         updateStats(allLetters.size(), mediaCount, QString("수집 중 (page %1)").arg(page), "spinspin");
@@ -22322,15 +22986,39 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
         QThread::msleep(800); // polite rate limit
     }
 
-    log(QString("📬 총 편지 %1건 수신").arg(allLetters.size()), "success", "spinspin");
+    if (allLetters.isEmpty() && spListBroken) {   // 받은 것이 없다 — 전에 받아 둔 목록 · 엑셀은 그대로 둔다
+        updateStats(0, mediaCount, "오류", "spinspin");
+        return;
+    }
+    if (allLetters.isEmpty() && !platformRunning("spinspin")) return;
+    if (allLetters.isEmpty()) log("답장이 달린 편지가 없습니다", "info", "spinspin");
+    else log(QString("📬 총 편지 %1건 수신").arg(allLetters.size()), "success", "spinspin");
 
     // Save raw feed as JSON
+    // ★ 전에 받은 편지 가운데 이번에 오지 않은 것은 뒤에 남긴다. 예전엔 통째로 덮어, 도중에 끊기거나 멈춘 판 · 주인이 지운 편지만큼 줄었다
     {
-        QFile rf(spinDir + "/replies_raw.json");
-        if (rf.open(QIODevice::WriteOnly)) {
-            rf.write(QJsonDocument(allLetters).toJson(QJsonDocument::Indented));
+        const QString rawPath = spinDir + "/replies_raw.json";
+        QSet<QString> ids;
+        for (const auto &v : std::as_const(allLetters)) ids.insert(letterKey(v));
+        QJsonArray keep = allLetters;
+        bool mayWrite = true;
+        QFile rf(rawPath);
+        if (rf.exists()) {
+            const QByteArray had = rf.open(QIODevice::ReadOnly) ? rf.readAll() : QByteArray();
             rf.close();
+            const QJsonDocument before = QJsonDocument::fromJson(had);
+            if (before.isArray()) {
+                for (const auto &v : before.array()) {
+                    if (v.isObject() && !ids.contains(letterKey(v))) keep.append(v);
+                }
+            } else {   // 읽을 수 없다(쓰다 끊긴 파일) — 덮지 않고 옆에 남긴다. 엑셀(takeOldRows)과 같다
+                const QString aside = QString("%1/replies_raw (읽지 못한 것 %2).json").arg(spinDir, Common::jstNow().toString("yyyyMMdd_HHmmss"));
+                mayWrite = QFile::rename(rawPath, aside);
+                if (mayWrite) log(QString("전에 받은 원본 목록을 읽을 수 없어 옆에 남기고 새로 만듭니다: %1").arg(QFileInfo(aside).fileName()), "warning", "spinspin");
+            }
         }
+        if (!keep.isEmpty() && !(mayWrite && Common::writeFileAtomic(rawPath, QJsonDocument(keep).toJson(QJsonDocument::Indented))))
+            log("원본 목록(replies_raw.json)을 저장하지 못했습니다 — 저장 폴더의 권한과 남은 공간을 확인하십시오", "warning", "spinspin");
     }
 
     // ── Step 3: 편지별 미디어 다운로드 + Excel 행 생성 ──
@@ -22411,7 +23099,11 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
                                     .arg(idx).arg(ext);
                 fname = sanitizeFilename(fname, 200);
                 QString filepath = repliesDir + "/" + fname;
-                if (!QFile::exists(filepath) && http.downloadFile(url, filepath, headers)) {
+                if (QFile::exists(filepath)) { spMedia.had(); return; }
+                if (!http.downloadFile(url, filepath, headers)) {
+                    if (platformRunning("spinspin")) spMedia.miss(http.lastDownloadStatus(), QString("https://spin-spin.com/q/%1").arg(letterId));
+                } else {
+                    spMedia.got();
                     mediaCount++;
                     QString postUrl = QString("https://spin-spin.com/q/%1").arg(letterId);
                     // EXIF → Finder comment → xattr+mtime → _complete mirror
@@ -22445,7 +23137,12 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
                                     .arg(orderPrefix, title, letterId.right(6), ext);
                 fname = sanitizeFilename(fname, 200);
                 QString fp = repliesDir + "/" + fname;
-                if (!QFile::exists(fp) && http.downloadFile(letterImage, fp, headers)) {
+                const bool had = QFile::exists(fp);
+                const bool got = !had && http.downloadFile(letterImage, fp, headers);
+                if (had) spMedia.had();
+                else if (got) spMedia.got();
+                else if (platformRunning("spinspin")) spMedia.miss(http.lastDownloadStatus(), QString("https://spin-spin.com/q/%1").arg(letterId));
+                if (got) {
                     mediaCount++;
                     QString postUrl = QString("https://spin-spin.com/q/%1").arg(letterId);
                     // EXIF → Finder comment → xattr+mtime → _complete mirror
@@ -22504,16 +23201,34 @@ void HanishikiBackend::runSpinSpinCollection(const QJsonObject &config)
             }
             xw.writeRow(i + 2, vals);
         }
-        xw.autoFitColumns(hdr);
         QString excelPath = FileHelper::typeExcelPath(excelDir, target, "replies");
-        if (xw.save(excelPath)) {
+        // ★ 전에 적은 줄 가운데 이번에 다시 적지 않은 것을 뒤에 그대로 잇는다(1열 = letterId). 예전엔 이번 판의 편지로만 통째 덮어,
+        //   도중에 끊기거나 멈춘 판이면 엑셀이 그만큼으로 줄었다
+        QSet<QString> ids;
+        for (const auto &v : std::as_const(excelRows)) ids.insert(v.toObject()["letterId"].toString());
+        QList<QStringList> before;
+        const bool spMayWrite = takeOldRows(this, "spinspin", excelPath, hdr.size(), &before, "replies");
+        int at = excelRows.size() + 2;
+        for (const QStringList &cols : std::as_const(before))
+            if (!ids.contains(cols[0].trimmed())) xw.writeRow(at++, cols);
+        xw.autoFitColumns(hdr);
+        if (spMayWrite && xw.save(excelPath))
             log(QString("📊 Excel 저장: %1").arg(excelPath), "success", "spinspin");
-        }
+        else
+            spLedgerLost = true;   // 까닭은 이미 적었다
     }
 
-    updateStats(allLetters.size(), mediaCount, "완료", "spinspin");
-    log(QString("━━ 수집 완료: 편지 %1건, 미디어 %2개 ━━")
-            .arg(allLetters.size()).arg(mediaCount), "success", "spinspin");
+    if (platformRunning("spinspin")) {
+        spMediaLost = tellMissed(this, spMedia, "spinspin");
+        if (!spListBroken && !spLedgerLost && !spMediaLost)
+            log(QString("━━ 수집 완료: 편지 %1건, 미디어 %2개 ━━").arg(allLetters.size()).arg(mediaCount), "success", "spinspin");
+        else
+            log(QString("%1 — 까닭은 위에 적었습니다(편지 %2건, 미디어 %3개)")
+                    .arg(spListBroken ? QStringLiteral("편지 목록을 끝까지 받지 못했습니다")
+                         : spLedgerLost ? QStringLiteral("엑셀을 저장하지 못했습니다") : QStringLiteral("그림을 받지 못했습니다"))
+                    .arg(allLetters.size()).arg(mediaCount), "error", "spinspin");
+    }
+    updateStats(allLetters.size(), mediaCount, spListBroken || spLedgerLost || spMediaLost ? "오류" : "완료", "spinspin");
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -22902,21 +23617,17 @@ QJsonObject parseNuxtFlexible(const QString &nuxtStr)
 
 void HanishikiBackend::runAskedCollection(const QJsonObject &config)
 {
-    CollectionGuard _cg(platformSem("asked"), this, "asked");
+    CollectionGuard _cg(platformSem("asked"), this, "asked", config);
+    if (!_cg.ok) return;
     setIntegrityActiveForPlatform("asked", config["integrityCheck"].toBool(false));
-    if (config["method"].toString() == "chrome") {
+    if (viaRealChrome(config)) {
         runRealChromeCollection(config);
         return;
     }
-    if (config["method"].toString() == "web") {
-        runWebCrawlCollection(config);
-        return;
-    }
-    QString target = config["target"].toString().trimmed();
-    if (target.startsWith("@")) target = target.mid(1);
+    const QString target = targetName(QStringLiteral("asked"), config["target"].toString());
     QString cookie = config["cookie"].toString();
     QString savePath = config["path"].toString();
-    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+    expandTilde(savePath);
     bool saveExcel = config["excel"].toBool(true);
     bool downloadMediaFlag = config["downloadMedia"].toBool(true);
     bool saveExif = config["exif"].toBool(true);
@@ -22952,6 +23663,7 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
     QString userUrl = QString("https://asked.kr/%1").arg(target);
     HttpResponse pageResp = http.get(userUrl, headers);
 
+    if (!platformRunning("asked")) return;   // 중지로 끊긴 것은 실패가 아니다
     if (!pageResp.isOk()) {
         log(QString("페이지 가져오기 실패 (HTTP %1)").arg(pageResp.statusCode), "error", "asked");
         return;
@@ -22960,7 +23672,7 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
     // 공통 저장 정책: savePath/asked/{target}/{type}/
     //   type ∈ {answers, media, _complete}
     QString askedDir = savePath + "/asked";
-    QString userDir = askedDir + "/" + sanitizeFilename(target, 100);
+    QString userDir = accountDir(askedDir, sanitizeFilename(target, 100));
     QDir().mkpath(userDir);
     QString mediaDir = FileHelper::typeFolder(userDir, "media");
     QString completeDir = FileHelper::typeFolder(userDir, "complete");
@@ -23168,6 +23880,7 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
     // 포스트(질문/답변) 추출 — NUXT/NEXT/API
     // ──────────────────────────────────────────
     QJsonArray postsArr;
+    bool askedCut = false;   // 글 목록을 끝까지 받지 못했다
     // ★ 글 배열을 '알아보는' 기준. 여기 없는 이름으로 바뀌면 글을 못 알아보고 조용히 0개가 된다.
     //   SpinSpin 은 질문·답변 서비스이니 그 둘을 부르는 흔한 이름을 넉넉히 깔아 둔다.
     QStringList postItemKeys = {"question","answer","content","body","q","a",
@@ -23228,19 +23941,40 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
                 postsArr = apiPosts;
                 log(QString("포스트 %1개 (API에서 추출)").arg(postsArr.size()), "success", "asked");
 
-                // 페이지네이션 시도 — 같은 endpoint에 ?page=N
-                for (int page = 2; page <= 30 && platformRunning("asked"); ++page) {
+                // 페이지네이션 시도 — 같은 endpoint에 ?page=N. 새 글이 하나도 없는 쪽이 오면 끝낸다
+                //   (?page= 를 모르는 곳은 같은 쪽을 되풀이해 준다 — 예전엔 글 하나가 장부에 서른 줄이 될 수 있었고, 30쪽에서 말없이 그쳤다)
+                const auto keyOf = [](const QJsonValue &v) {
+                    const QString id = askedFirstNonEmpty(v.toObject(), {"id","_id","postId","answerId","questionId","uuid"});
+                    return id.isEmpty() ? QJsonDocument(v.toObject()).toJson(QJsonDocument::Compact) : id.toUtf8();
+                };
+                QSet<QByteArray> seen;
+                for (const auto &v : std::as_const(postsArr)) seen.insert(keyOf(v));
+                for (int page = 2; platformRunning("asked"); ++page) {
                     QString pageUrl = apiUrl + (apiUrl.contains('?') ? "&page=" : "?page=") + QString::number(page);
                     HttpResponse pgResp = http.get(pageUrl, headers);
-                    if (!pgResp.isOk()) break;
+                    if (!pgResp.isOk()) {   // 없는 쪽(404 등)은 끝이다. 닿지 못했거나 서버가 고장 난 것은 끝이 아니다
+                        if (platformRunning("asked") && (pgResp.statusCode <= 0 || pgResp.statusCode == 429 || pgResp.statusCode >= 500)) {
+                            askedCut = true;
+                            log(QString("글 목록 %1쪽을 받지 못했습니다 (HTTP %2)").arg(page).arg(pgResp.statusCode), "error", "asked");
+                        }
+                        break;
+                    }
                     QJsonDocument pgDoc = QJsonDocument::fromJson(pgResp.data);
                     QJsonArray pgArr;
                     if (pgDoc.isArray()) pgArr = pgDoc.array();
                     else if (pgDoc.isObject())
                         pgArr = askedFindFirstArrayOfPosts(QJsonValue(pgDoc.object()), postItemKeys, 1);
                     if (pgArr.isEmpty()) break;
-                    for (const auto &v : pgArr) postsArr.append(v);
-                    log(QString("페이지 %1: +%2개").arg(page).arg(pgArr.size()), "info", "asked");
+                    int fresh = 0;
+                    for (const auto &v : std::as_const(pgArr)) {
+                        const QByteArray k = keyOf(v);
+                        if (seen.contains(k)) continue;
+                        seen.insert(k);
+                        postsArr.append(v);
+                        ++fresh;
+                    }
+                    if (fresh == 0) break;
+                    log(QString("페이지 %1: +%2개").arg(page).arg(fresh), "info", "asked");
                     QThread::msleep(400);
                 }
                 break;
@@ -23248,9 +23982,13 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
         }
         QThread::msleep(300);
     }
+    if (!platformRunning("asked") && postsArr.isEmpty()) return;
     if (!apiFound) {
         log("공개 API 없음 — HTML/state 기반으로 진행", "warning", "asked");
     }
+    // ★ 글 목록을 담은 것이 페이지에도 API 에도 없으면 '글이 없다' 가 아니라 '읽지 못했다' 이다 — 예전엔 0개로 '완료' 였다(2026-12-31)
+    const bool askedUnread = postsArr.isEmpty() && !apiFound && nuxtState.isEmpty() && nextState.isEmpty();
+    if (postsArr.isEmpty() && !askedUnread) log("글을 하나도 찾지 못했습니다 — 글이 없는 계정이거나 페이지 모양이 바뀌었습니다", "warning", "asked");
 
     // 포스트 저장
     QString postsDir = userDir + "/posts";
@@ -23260,6 +23998,23 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
     QString orderPrefix = FileHelper::uploadOrderPrefix(now);
 
     QJsonArray postsForExcel;  // {id, question, answer, askerName, createdAt, likes, mediaCount}
+    MediaTally askedMedia;
+    bool askedMediaLost = false;
+    int askedUnsaved = 0;           // 원본(posts/*.json)을 쓰지 못한 글
+    int askedOddUrls = 0;           // 주소가 온전하지 않은 그림 — 어디 것인지 모르므로 받지 않는다
+    bool askedLedgerLost = false;   // 엑셀을 저장하지 못했다
+    // 받아 둔 미디어 — 이름 앞의 시각은 받은 때라 판마다 다르다. 그것을 뗀 나머지(<대상>_<글 ID>_<번호>.<확장자>)로 알아본다.
+    //   ★ 예전엔 판마다 같은 그림을 새 이름으로 다시 받아 두 벌, 세 벌이 되었다
+    QHash<QString, QString> askedHave;
+    {
+        static const QRegularExpression reWhen(R"(^\d{8}_\d{6}_)");
+        const QStringList have = QDir(mediaDir).entryList(QDir::Files);
+        for (const QString &f : have) {
+            QString tail = f;
+            tail.remove(reWhen);
+            askedHave.insert(tail, f);
+        }
+    }
 
     QRegularExpression mediaInTextRe(
         R"re((https?://[^\s"'<>]+\.(?:jpg|jpeg|png|gif|webp|mp4|mov|webm))(?:\?[^\s"'<>]*)?)re",
@@ -23271,7 +24026,8 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
         QJsonObject p = postsArr[i].toObject();
 
         QString postId = askedFirstNonEmpty(p, {"id","_id","postId","answerId","questionId","uuid"});
-        if (postId.isEmpty()) postId = QString::number(i + 1);
+        const bool ownId = !postId.isEmpty();   // 번호를 우리가 매긴 글은 다음 판에 다른 글일 수 있다
+        if (!ownId) postId = QString::number(i + 1);
         QString question  = askedFirstNonEmpty(p, {"question","q","questionContent","ask","askContent","query"});
         QString answer    = askedFirstNonEmpty(p, {"answer","a","answerContent","reply","content","body","text"});
         QString askerName = askedFirstNonEmpty(p, {"askerName","asker","fromName","authorName","fromUser"});
@@ -23280,11 +24036,7 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
 
         // 포스트 raw JSON 저장
         QString jsonName = sanitizeFilename(QString("%1_%2.json").arg(orderPrefix, postId), 200);
-        QFile jf(postsDir + "/" + jsonName);
-        if (jf.open(QIODevice::WriteOnly)) {
-            jf.write(QJsonDocument(p).toJson(QJsonDocument::Indented));
-            jf.close();
-        }
+        if (!Common::writeFileAtomic(postsDir + "/" + jsonName, QJsonDocument(p).toJson(QJsonDocument::Indented))) ++askedUnsaved;
 
         // 본문/답변 안의 미디어 URL 추출
         QStringList postMediaUrls;
@@ -23313,11 +24065,20 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
             int mIdx = 0;
             for (const QString &mUrl : postMediaUrls) {
                 if (!platformRunning("asked")) break;
+                if (!mUrl.startsWith(QLatin1String("http"))) { ++askedOddUrls; ++mIdx; continue; }   // 번호는 그대로 센다 — 받아 둔 이름이 밀리지 않게
                 QString ext = askedExtFromUrl(mUrl, "jpg");
-                QString fname = sanitizeFilename(
-                    QString("%1%2_%3_%4.%5").arg(orderPrefix, target, postId).arg(mIdx++).arg(ext), 200);
+                const QString tail = sanitizeFilename(QString("%1_%2_%3.%4").arg(target, postId).arg(mIdx).arg(ext), 200);
+                QString fname = ownId ? askedHave.value(tail) : QString();
+                if (fname.isEmpty())
+                    fname = sanitizeFilename(QString("%1%2_%3_%4.%5").arg(orderPrefix, target, postId).arg(mIdx).arg(ext), 200);
+                ++mIdx;
                 QString filepath = mediaDir + "/" + fname;
-                if (!QFile::exists(filepath) && http.downloadFile(mUrl, filepath, headers)) {
+                const bool had = QFile::exists(filepath);
+                const bool got = !had && http.downloadFile(mUrl, filepath, headers);
+                if (had) askedMedia.had();
+                else if (got) askedMedia.got();
+                else if (platformRunning("asked")) askedMedia.miss(http.lastDownloadStatus(), QString("https://asked.kr/%1/%2").arg(target, postId));
+                if (got) {
                     mediaCount++;
                     if (saveExif) {
                         Common::addExifMetadata(filepath, "@" + target, "",
@@ -23359,6 +24120,7 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
 
         QJsonObject row;
         row["id"] = postId;
+        row["ownId"] = ownId;
         row["question"] = question;
         row["answer"] = answer;
         row["askerName"] = askerName;
@@ -23409,6 +24171,8 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
         // posts 시트
         QStringList postHdr = {"id","question","answer","askerName","createdAt","likeCount","mediaCount"};
         auto writePostsExcel = [&](const QString &path) {
+            // ★ 이번에 하나도 받지 못했으면 전에 받은 표를 그대로 둔다. 예전엔 빈 표로 덮어 받아 둔 글이 엑셀에서 모두 사라졌다
+            if (postsForExcel.isEmpty() && QFile::exists(path)) return;
             ExcelWriter writer;
             writer.writeHeader(postHdr, QColor("#e0245e"));
             for (int i = 0; i < postsForExcel.size(); ++i) {
@@ -23423,8 +24187,24 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
                     QString::number(r.value("mediaCount").toInt())
                 });
             }
+            // 전에 적은 줄 가운데 이번에 다시 적지 않은 것은 뒤에 그대로 잇는다(멈춘 판 · 지워진 글). 같은 글인지는 글 ID 로, 번호를 우리가
+            //   매긴 글은 질문 · 답 · 날짜로 본다
+            const QChar sep(0x1f);
+            QSet<QString> ids, texts;
+            for (const auto &v : std::as_const(postsForExcel)) {
+                const QJsonObject r = v.toObject();
+                if (r.value("ownId").toBool()) ids.insert(r.value("id").toString());
+                // 장부에서 되읽은 글과 견준다 — 적을 때 지우는 글자와 줄바꿈(\r\n → \n)까지 맞춰야 한다. ★ 그대로 견주면 그런 글이 판마다 한 줄씩 늘었다(검토 18회차)
+                texts.insert(ExcelWriter::asStored(r.value("question").toString()) + sep + ExcelWriter::asStored(r.value("answer").toString()) + sep
+                             + ExcelWriter::asStored(r.value("createdAt").toString()));
+            }
+            QList<QStringList> before;
+            if (!takeOldRows(this, "asked", path, postHdr.size(), &before)) { askedLedgerLost = true; return; }
+            int at = postsForExcel.size() + 2;
+            for (const QStringList &cols : std::as_const(before))
+                if (!ids.contains(cols[0].trimmed()) && !texts.contains(cols[1] + sep + cols[2] + sep + cols[4])) writer.writeRow(at++, cols);
             writer.autoFitColumns(postHdr);
-            writer.save(path);
+            if (!writer.save(path)) askedLedgerLost = true;
         };
 
         // complete (profile + summary)
@@ -23444,18 +24224,31 @@ void HanishikiBackend::runAskedCollection(const QJsonObject &config)
                 apiFound ? "Yes" : "No"
             });
             writer.autoFitColumns(cHdr);
-            writer.save(path);
+            if (!writer.save(path)) askedLedgerLost = true;
         };
 
         writeCompleteExcel(FileHelper::typeExcelPath(excelDir, target, "complete"));
         writePostsExcel(FileHelper::typeExcelPath(excelDir, target, "posts"));
         writePostsExcel(FileHelper::typeExcelPath(excelDir, target, "answers"));
-        log("Excel 저장 완료 (complete + posts + answers)", "success", "asked");
+        if (!askedLedgerLost) log("Excel 저장 완료 (complete + posts + answers)", "success", "asked");
     }
 
-    updateStats(answerCount, mediaCount, "완료", "asked");
-    log(QString("━━ Asked 수집 완료: 포스트 %1개, 미디어 %2개 ━━")
-            .arg(answerCount).arg(mediaCount), "success", "asked");
+    if (platformRunning("asked")) {
+        askedMediaLost = tellMissed(this, askedMedia, "asked");
+        if (askedOddUrls > 0) log(QString("주소가 온전하지 않은 그림 %1개는 받지 않았습니다").arg(askedOddUrls), "warning", "asked");
+        if (askedUnsaved > 0)
+            log(QString("글 %1개의 원본(posts/*.json)을 저장하지 못했습니다 — 저장 디스크의 남은 공간과 권한을 확인하십시오").arg(askedUnsaved), "error", "asked");
+        if (askedUnread)
+            log("글 목록을 읽지 못했습니다 — Asked 가 페이지 모양을 바꿨거나 로그인이 필요합니다. '쿠키 새로고침' 뒤에 다시 해 보십시오", "error", "asked");
+        else if (askedLedgerLost || askedCut || askedMediaLost || askedUnsaved > 0)
+            log(QString("%1 — 까닭은 위에 적었습니다(포스트 %2개, 미디어 %3개)")
+                    .arg(askedLedgerLost ? QStringLiteral("엑셀을 저장하지 못했습니다") : askedCut ? QStringLiteral("글 목록을 끝까지 받지 못했습니다")
+                         : askedUnsaved > 0 ? QStringLiteral("글의 원본을 저장하지 못했습니다") : QStringLiteral("그림을 받지 못했습니다"))
+                    .arg(answerCount).arg(mediaCount), "error", "asked");
+        else
+            log(QString("━━ Asked 수집 완료: 포스트 %1개, 미디어 %2개 ━━").arg(answerCount).arg(mediaCount), "success", "asked");
+    }
+    updateStats(answerCount, mediaCount, askedUnread || askedLedgerLost || askedCut || askedMediaLost || askedUnsaved > 0 ? "오류" : "완료", "asked");
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -23475,7 +24268,7 @@ void HanishikiBackend::runCrawlCollection(const QJsonObject &config)
     const bool record = config["record"].toBool(false);
     if (record || config["useRealChrome"].toBool(false) || config["method"].toString() == "chrome") {
         QString savePath = config["path"].toString();
-        if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());
+        expandTilde(savePath);
         QString urls = config["url"].toString();
         QStringList urlList;
         for (const QString &u : urls.split(QRegularExpression("[\\s,;]+"), Qt::SkipEmptyParts)) {
@@ -23488,7 +24281,7 @@ void HanishikiBackend::runCrawlCollection(const QJsonObject &config)
             //   모두 헛돌았고 맥과 화면이 잠들지 않았다(검토, ccec534 뒤로)
             setPlatformRunning("crawl", false);
             updateStats(0, 0, "Error", "crawl");
-            runJsAll("if(window.setRunning) setRunning('crawl', false)");
+            pushRunning(QStringLiteral("crawl"), false);
             closeTerminalLog("crawl");
             if (m_window) m_window->releaseAwake();
             return;
@@ -23539,7 +24332,8 @@ void HanishikiBackend::runCrawlCollection(const QJsonObject &config)
             }
         }
         QThread *thread = QThread::create([this, urlList, capturesDir, crawlDir, loginCheckJs, crawlCookies, config, crawlRun,
-                                           record, recordLogins]() {
+                                           record, recordLogins, flag = runFlag("crawl")]() {
+            RunFlagScope here(QStringLiteral("crawl"), flag);   // 캡쳐와 그 차례 기다림이 [중지] 를 바로 보게
             // ★ r56 — 지난번에 저장 폴더로 못 옮긴 캡쳐를 먼저 옮긴다(옆 기록이 있는 것만 — 크롤은 트위터 저장 경로를 찾아보지 않는다)
             if (!record) deliverStagedCaptures(QString());
             int saved = 0;
@@ -23587,7 +24381,8 @@ void HanishikiBackend::runCrawlCollection(const QJsonObject &config)
                 if (!stopped)
                     log(QString("✅ 크롤 완료: %1/%2 저장 → %3").arg(saved).arg(total).arg(doneDir), "success", "crawl");
                 closeTerminalLog("crawl");   // 앱 안 터미널 창에 끝 표시 — SiteCrawler 쪽(finished)과 같게
-                runJsAll("setRunning('crawl', false)");
+                pushRunning(QStringLiteral("crawl"), false);
+                closeIdleCaptureChromes();
                 if (m_window) m_window->releaseAwake();
             }, Qt::QueuedConnection);
         });
@@ -23629,7 +24424,8 @@ void HanishikiBackend::runCrawlCollection(const QJsonObject &config)
 
         m_crawler = nullptr;
         crawler->deleteLater();
-        runJsAll("setRunning('crawl', false)");
+        pushRunning(QStringLiteral("crawl"), false);
+        closeIdleCaptureChromes();
     });
 
     // Show crawled page in browser view
@@ -23984,7 +24780,11 @@ void HanishikiBackend::organizeStop()
 
 void HanishikiBackend::organizeBrowse(const QString &fieldId)
 {
+#ifdef Q_OS_LINUX
+    const QString startDir = pickStartDir();
+#else
     const QString startDir = QDir("/Volumes").exists() ? QStringLiteral("/Volumes") : QDir::homePath();
+#endif
     const QString folder = QFileDialog::getExistingDirectory(m_window, "폴더 선택", startDir);
     if (folder.isEmpty()) return;
     // 경로는 JS 문자열로 안전하게 — 따옴표 · 역슬래시가 든 폴더 이름도 깨지지 않게
@@ -24042,6 +24842,12 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
     auto failDone = [cmd](const QString &why) {
         return QJsonObject{{"ev", "done"}, {"ok", false}, {"cmd", cmd}, {"counts", QJsonObject()}, {"why", why}, {"failed", true}};
     };
+    // 도우미가 뜨지도 못한 끝 — 되돌리기면 '되돌리지 않음' 이다(refused). 안 그러면 화면이 그 판을 '반쯤 되돌림' 으로 적어 둔 채 [저장 경로 바꾸기] 를 영영 숨겼다
+    auto neverStarted = [cmd, failDone](const QString &why) {
+        QJsonObject o = failDone(why);
+        if (cmd == QLatin1String("undo")) o["refused"] = true;
+        return o;
+    };
     QJsonObject req = QJsonDocument::fromJson(json.toUtf8()).object();
     req["cmd"] = cmd;
     if (m_consolidateRunning.exchange(true)) {
@@ -24068,7 +24874,7 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         //   (검토 2026-12-11). '모두' 는 칸이 아예 없을 때(손으로 부름)만 — 앱 화면은 늘 칸을 보낸다.
         if (req.contains(QStringLiteral("platforms")) && picked.isEmpty()) {
             m_consolidateRunning = false;
-            send(failDone(QStringLiteral("플랫폼을 하나 이상 고르십시오")));
+            send(neverStarted(QStringLiteral("플랫폼을 하나 이상 고르십시오")));
             return;
         }
         if (cmd == QLatin1String("run")) plats = picked;
@@ -24079,11 +24885,8 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         // ★ 그 플랫폼을 받는 중이면 하지 않는다 — 수집기가 같은 장부(엑셀)를 통째로 다시 쓰고 같은 폴더에 파일을 둔다.
         //   깃발(platformRunning)만이 아니라 중지한 판의 마무리(살아 있는 일꾼 · yt-dlp 스크립트)까지 본다.
         QStringList busy;
-        const auto threads = m_collectionThreads;
         for (const QString &p : std::as_const(plats)) {
-            bool on = anyRunningFor(p);
-            for (auto it = threads.constBegin(); !on && it != threads.constEnd(); ++it)
-                if ((it.key() == p || it.key().startsWith(p + "#")) && it.value() && !it.value()->isFinished()) on = true;
+            bool on = platformBusy(p);   // 도는 판 · 마무리 중인 일꾼 · 시작을 기다리는 판
             if (!on && (p == QLatin1String("youtube") || p == QLatin1String("niconico")))
                 on = ytWorkerBusy(p) || ytBatchAlive(p);
             if (on) busy << p;
@@ -24139,7 +24942,7 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
     if (!QFileInfo::exists(script)) {
         log("합치기 도우미(consolidate.py)가 없습니다", "error", "consolidate");
         release();
-        send(failDone(QStringLiteral("합치기 도우미가 없습니다")));
+        send(neverStarted(QStringLiteral("합치기 도우미가 없습니다")));
         return;
     }
     if (cmd != QLatin1String("plan"))
@@ -24158,7 +24961,7 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
     const QByteArray init = QJsonDocument(req).toJson(QJsonDocument::Compact);
     // ★ 끝날 때까지 맥을 붙든다(정리하기와 같다) — 스레드가 끝나면 releaseAwake 가 다른 일이 남았는지 보고 놓는다
     if (m_window) m_window->holdAwake(false);
-    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, release, reqMode, reqTarget, reqRepathed]() {
+    QThread *t = QThread::create([this, script, python, orgDir, init, send, failDone, neverStarted, release, reqMode, reqTarget, reqRepathed]() {
         auto forward = [this](const QByteArray &line) {
             const QByteArray l = line.trimmed();
             if (l.isEmpty() || !l.startsWith('{') || Common::appQuitting()) return;
@@ -24174,7 +24977,7 @@ void HanishikiBackend::consolidateStart(const QString &cmd, const QString &json)
         if (!p.waitForStarted(15000)) {
             log("합치기 도우미를 띄우지 못했습니다", "error", "consolidate");
             release();
-            send(failDone(QStringLiteral("합치기 도우미를 띄우지 못했습니다")));
+            send(neverStarted(QStringLiteral("합치기 도우미를 띄우지 못했습니다")));
             return;
         }
         p.write(init);
@@ -24328,8 +25131,49 @@ void HanishikiBackend::consHoldsPush()
                  .arg(Common::jsStringLiteral(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)))));
 }
 
-bool HanishikiBackend::naikakukaiWatchHeld(const QJsonObject &watch)
+// ★ 보류 판정이 쓰는 경로의 정체 — 화면 스레드에서 stat 하지 않는다(검토 14회차). 응답 없는 네트워크 디스크(잠든 NAS · 끊긴 망)의 stat 은
+//   마운트가 포기할 때까지 돌아오지 않는데, 보류가 하나라도 남아 있으면 内閣会 틱(15초)마다 감시 경로를 여기서 재어 앱이 통째로 멈췄다.
+//   적어 둔 값을 주고, 없거나 묵었으면 뒤에서 잰다. 경로마다 스레드 하나 — 한 곳이 멈춰도 다른 경로의 답은 온다.
+//   받은 곳의 뿌리(isRoot)가 5초 넘게 답이 없으면 '없는 곳' 으로 친다 — 답한 감시 경로와 같은 곳이면 함께 답했을 것이다(멈춘 디스크 하나가
+//   다른 디스크의 감시까지 세우지 않게)
+QString HanishikiBackend::consPathId(const QString &path, qint64 maxAgeMs, bool isRoot, bool *known)
 {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const auto it = m_consPathIds.constFind(path);
+    const bool have = it != m_consPathIds.constEnd();
+    const qint64 age = have ? now - it->second : -1;   // 시계가 뒤로 가면 음수 — 묵은 것으로 본다
+    if ((age < 0 || age > kConsPathIdMaxAgeMs) && !m_consPathAsked.contains(path)) {
+        m_consPathAsked.insert(path, now);
+        QPointer<HanishikiBackend> self(this);
+        QThread *t = QThread::create([self, path]() {
+            const QString id = Common::pathHoldId(path);
+            if (Common::appQuitting() || !self) return;
+            QMetaObject::invokeMethod(self.data(), [self, path, id]() { if (self) self->consPathIdGot(path, id); }, Qt::QueuedConnection);
+        });
+        connect(t, &QThread::finished, t, &QObject::deleteLater);
+        t->start();
+    }
+    if (have && (maxAgeMs < 0 || (age >= 0 && age <= maxAgeMs))) { *known = true; return it->first; }
+    *known = isRoot && now - m_consPathAsked.value(path, now) > 5000;
+    return QString();
+}
+
+void HanishikiBackend::consPathIdGot(const QString &path, const QString &id)
+{
+    const auto it = m_consPathIds.constFind(path);
+    const bool changed = it == m_consPathIds.constEnd() || it->first != id;
+    m_consPathIds.insert(path, qMakePair(id, QDateTime::currentMSecsSinceEpoch()));
+    m_consPathAsked.remove(path);
+    if (changed) consHoldsPush();   // 화면의 '보류' 표시도 새로
+    if (m_consTickWaits) {          // 기다리던 틱 — 곧 이어 올 답까지 한 번에 본다(남은 것이 있으면 틱이 다시 기다린다)
+        m_consTickWaits = false;
+        QTimer::singleShot(30, this, &HanishikiBackend::naikakukaiTick);
+    }
+}
+
+bool HanishikiBackend::naikakukaiWatchHeld(const QJsonObject &watch, qint64 maxAgeMs, bool *unknown)
+{
+    if (unknown) *unknown = false;
     consHoldsLoad();
     QJsonArray holds;
     {
@@ -24345,7 +25189,14 @@ bool HanishikiBackend::naikakukaiWatchHeld(const QJsonObject &watch)
         if (path.isEmpty()) path = QStringLiteral("~/Downloads");
     }
     const QString key = naikakukaiWatchKey(watch);
-    if (!Common::consHoldMatches(holds, platform, path, key)) {
+    const Common::ConsHold st = Common::consHoldState(holds, platform, path, key, [this, maxAgeMs](const QString &p, bool isRoot, bool *known) {
+        return consPathId(p, maxAgeMs, isRoot, known);
+    });
+    if (st == Common::ConsHold::Unknown) {
+        if (unknown) *unknown = true;
+        return false;
+    }
+    if (st == Common::ConsHold::No) {
         m_consHoldNoted.remove(key);
         return false;
     }
@@ -24393,8 +25244,11 @@ void HanishikiBackend::forgetTwitterSequential(const QString &why)
         else c.remove(QStringLiteral("path"));
         m_lastConfig.insert(QStringLiteral("twitter"), c);
     }
-    if (m_twitterCollector && !platformRunning(QStringLiteral("twitter")) && !m_twitterCollector->currentUserDir().isEmpty()) {
+    if (m_twitterCollector && !platformRunning(QStringLiteral("twitter"))
+        && !m_collectionThreads.contains(QStringLiteral("twitter"))   // 중지한 판의 마무리도 수집기를 쓴다(끝 처리가 돌면 빠진다)
+        && !m_twitterCollector->currentUserDir().isEmpty()) {
         m_twitterCollector->forgetLastTarget();
+        setCheckNewTarget(QStringLiteral("twitter"), QString());
         log(QString("'새 트윗 확인' 이 기억한 계정 폴더를 버렸습니다(%1) — 다음 수집 뒤에 다시 쓸 수 있습니다").arg(why), "info", "twitter");
     }
 }
@@ -24407,19 +25261,34 @@ void HanishikiBackend::consolidateAfterDone(const QJsonObject &done, const QStri
     consHoldsPush();
     const QString cmd = done.value("cmd").toString();
     if (cmd == QLatin1String("plan")) return;
-    QJsonArray held;
-    for (const QJsonValue &v : m_consUiWatches.isEmpty() ? m_naikakukaiWatches : m_consUiWatches)
-        if (naikakukaiWatchHeld(v.toObject())) held.append(v);
     // ★ 지금 남은 보류로만 센다 — 보류가 없으면 적지 않는다(검토 11회차: 보류하지 않는 되돌리기에도 '쉬게 했습니다' 를 적었다)
-    if (!held.isEmpty() && cmd == QLatin1String("undo"))
-        log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 되돌린 모을 곳 · 받은 곳을 받는 감시입니다. %2").arg(held.size())
-                .arg(done.value("partial").toBool() || done.value("stopped").toBool() || done.value("failed").toBool()
-                         ? QStringLiteral("되돌리기를 마칠 때까지(다시 누르면 이어서 되돌립니다) 받지 않습니다")
-                         : QStringLiteral("저장 경로를 예전으로 되돌릴지 답하거나 内閣会 목록에서 '다시 켜기' 를 누를 때까지 받지 않습니다")),
-            "warning", "consolidate");
-    else if (!held.isEmpty())
-        log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 합치기로 옮긴 곳을 받는 감시입니다. '저장 경로 바꾸기' 를 누르거나 内閣会 목록에서 "
-                    "'다시 켜기' 를 누를 때까지 받지 않습니다").arg(held.size()), "warning", "consolidate");
+    auto heldNow = [this](bool *unsure) {
+        int n = 0;
+        for (const QJsonValue &v : m_consUiWatches.isEmpty() ? m_naikakukaiWatches : m_consUiWatches) {
+            bool u = false;
+            if (naikakukaiWatchHeld(v.toObject(), -1, &u)) ++n;
+            if (u) *unsure = true;
+        }
+        return n;
+    };
+    auto noteHeld = [this, heldNow, cmd, done]() {
+        bool unsure = false;
+        const int held = heldNow(&unsure);
+        if (held > 0 && cmd == QLatin1String("undo"))
+            log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 되돌린 모을 곳 · 받은 곳을 받는 감시입니다. %2").arg(held)
+                    .arg(done.value("partial").toBool() || done.value("stopped").toBool() || done.value("failed").toBool()
+                             ? QStringLiteral("되돌리기를 마칠 때까지(다시 누르면 이어서 되돌립니다) 받지 않습니다")
+                             : QStringLiteral("저장 경로를 예전으로 되돌릴지 답하거나 内閣会 목록에서 '다시 켜기' 를 누를 때까지 받지 않습니다")),
+                "warning", "consolidate");
+        else if (held > 0)
+            log(QString("内閣会 감시 %1개를 쉬게 했습니다 — 합치기로 옮긴 곳을 받는 감시입니다. '저장 경로 바꾸기' 를 누르거나 内閣会 목록에서 "
+                        "'다시 켜기' 를 누를 때까지 받지 않습니다").arg(held), "warning", "consolidate");
+    };
+    // 아직 재지 않은 감시 경로가 있으면(처음 보는 경로 — 위 consHoldsPush 가 뒤에서 재기 시작했다) 답을 조금 기다려 세어 적는다
+    bool unsure = false;
+    heldNow(&unsure);
+    if (unsure) QTimer::singleShot(1500, this, noteHeld);
+    else noteHeld();
     QSet<QString> plats;
     for (const QJsonValue &p : done.value("platforms").toArray()) plats.insert(Common::consCanonPlatform(p.toString()));
     const QJsonObject c = done.value("counts").toObject();
@@ -24428,6 +25297,8 @@ void HanishikiBackend::consolidateAfterDone(const QJsonObject &done, const QStri
     // ★ '새 트윗 확인' 의 기억(m_currentUserDir · m_lastConfig) — 트위터를 건드린 판이 끝나거나 되돌려지면 버린다(검토 10회차)
     if (changed && (plats.isEmpty() || plats.contains(QStringLiteral("twitter"))))
         forgetTwitterSequential(cmd == QLatin1String("undo") ? QStringLiteral("합치기를 되돌림") : QStringLiteral("합치기"));
+    if (changed && (plats.isEmpty() || plats.contains(QStringLiteral("bluesky"))))
+        forgetBlueskyCheck(cmd == QLatin1String("undo") ? QStringLiteral("합치기를 되돌림") : QStringLiteral("합치기"));
     // ★ 못 옮긴 캡쳐의 기억(자리 → 임시 파일) — 도우미가 옆 기록의 자리를 고쳤으면 새 자리로(옛 자리로 다시 옮기지 않게)
     if (c.value("staged").toInt() > 0 || (cmd == QLatin1String("undo") && changed)) {
         QMutexLocker lk(&m_stagedCapturesMutex);
@@ -24453,7 +25324,11 @@ void HanishikiBackend::consolidateStop()
 
 void HanishikiBackend::consolidateBrowse(const QString &fieldId)
 {
+#ifdef Q_OS_LINUX
+    const QString startDir = pickStartDir();
+#else
     const QString startDir = QDir("/Volumes").exists() ? QStringLiteral("/Volumes") : QDir::homePath();
+#endif
     const QString folder = QFileDialog::getExistingDirectory(m_window, "폴더 선택", startDir);
     if (folder.isEmpty()) return;
     runJs(QStringLiteral("window.setConsolidateField && setConsolidateField(%1, %2)")
@@ -24464,6 +25339,8 @@ void HanishikiBackend::consolidateBrowse(const QString &fieldId)
 //   수집기는 <뿌리>/ 아래에 작은 글자 이름(twitter · youtube … · 옛 이름 x · bsky) 그대로 쓴다. 이름이 그대로 맞으면 플랫폼 폴더(1).
 //   이름이 다르고 그 안에 플랫폼 폴더가 있으면 다른 탭의 저장 뿌리(2 — ~/Downloads/YouTube 의 youtube/). 큰/작은 글자만 다르고 뿌리가
 //   아니면, 작은 글자 경로가 같은 폴더(대소문자를 가리지 않는 디스크)일 때만 플랫폼 폴더. 그 밖은 0.
+//   ★ 이름이 다르고 그 폴더 자신이 이미 아는 저장 뿌리(listed — pathIdentity 의 모음)면 안에 무엇이 있든 2(검토 15회차 — 옮기기로 비워진
+//     ~/Downloads/YouTube 가 ~/Downloads 의 플랫폼 폴더로 바뀌어 보여, 도우미는 함께 받는데 화면만 '겹칩니다' 로 껐다)
 static const QStringList kConsPlatDirs = kConsPlatforms + QStringList{QStringLiteral("x"), QStringLiteral("bsky")};
 static QStringList consCollectorPlats(const QString &dir)
 {
@@ -24472,14 +25349,14 @@ static QStringList consCollectorPlats(const QString &dir)
         if (kConsPlatDirs.contains(n.normalized(QString::NormalizationForm_C))) out << n;
     return out;
 }
-static int consPlatformChild(const QString &root, const QString &name)
+static int consPlatformChild(const QString &root, const QString &name, const QSet<QString> &listed)
 {
     const QString nn = name.normalized(QString::NormalizationForm_C);
     if (kConsPlatDirs.contains(nn)) return 1;
     const QString full = root + QLatin1Char('/') + name;
     const QFileInfo fi(full);
     const bool realDir = fi.isDir() && !fi.isSymLink();
-    if (realDir && !consCollectorPlats(full).isEmpty()) return 2;
+    if (realDir && (listed.contains(Common::pathIdentity(full)) || !consCollectorPlats(full).isEmpty())) return 2;
     if (realDir && kConsPlatDirs.contains(nn.toLower())) {
         // 작은 글자 경로가 같은 폴더(같은 장치 · inode)인가 — 대소문자를 가리지 않는 디스크
         struct stat a{}, b{};
@@ -24507,11 +25384,17 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
     QList<Item> items;
     auto expand = [](QString p) {
         p = p.trimmed();
-        if (p.startsWith(QLatin1Char('~'))) p.replace(0, 1, QDir::homePath());
+        expandTilde(p);
         return p.isEmpty() ? p : QDir::cleanPath(p);
     };
     auto add = [&](const QString &raw, const QString &label, bool tab) {
+#ifdef Q_OS_LINUX
+        // 우분투의 디스크는 글자의 이은 모양(NFC · NFD)을 가린다 — 맥에서 가져온 폴더 이름을 바꿔 부르면 없는 폴더가 된다
+        QString p = expand(raw);
+        if (const QString c = p.normalized(QString::NormalizationForm_C); !QFileInfo::exists(p) || QFileInfo::exists(c)) p = c;
+#else
         const QString p = expand(raw).normalized(QString::NormalizationForm_C);
+#endif
         if (p.isEmpty() || !p.startsWith(QLatin1Char('/'))) return;
         for (Item &it : items) {
             if (it.path == p) {
@@ -24626,7 +25509,7 @@ void HanishikiBackend::consolidateSuggestRoots(const QString &extraJson)
                 //   Pixiv(다른 탭의 기본 저장 뿌리)를 ~/Downloads 의 자료로 셌다(검토 4회차)
                 const QStringList tops = QDir(it.path).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
                 for (const QString &top : tops) {
-                    const int k = consPlatformChild(it.path, top);
+                    const int k = consPlatformChild(it.path, top, knownIds);
                     if (k == 1) {
                         data += QDir(it.path + QLatin1Char('/') + top).entryList(QDir::AllEntries | QDir::NoDotAndDotDot).size();
                     } else if (k == 2) {

@@ -29,11 +29,14 @@
 #include <QStandardPaths>
 #include <QTimer>
 #include <QSysInfo>
-#include <QEventLoop>
 #include <QCryptographicHash>
 #include <QUrl>
 #include <QGuiApplication>
 #include <QWindow>
+#include <utility>
+#ifdef Q_OS_LINUX
+#include "core/LinuxDesktop.h"
+#endif
 
 RealChromeCrawler::RealChromeCrawler(HanishikiBackend *backend, QObject *parent)
     : QObject(parent), m_backend(backend), m_nam(new QNetworkAccessManager(this))
@@ -43,6 +46,8 @@ RealChromeCrawler::RealChromeCrawler(HanishikiBackend *backend, QObject *parent)
 
 RealChromeCrawler::~RealChromeCrawler()
 {
+    // ★ 앱이 끝나며 백엔드와 함께 지워질 때는 기다리던 콜백을 부르지 않는다 — 콜백이 쓰는 백엔드는 이미 치워진 뒤다
+    if (Common::appQuitting()) { m_pendingCmds.clear(); m_startDone = nullptr; }
     stop();
 }
 
@@ -105,12 +110,13 @@ QString RealChromeCrawler::findChromeExecutable()
             candidates << core.absolutePath() + "/" + v + "/msedge.exe";
     }
 #else
+    // 우분투 — 앱에 든 Chromium 이 먼저(맥과 같은 까닭), 없으면 시스템에 깔린 것.
+    //   ★ /usr/bin/chromium-browser 는 넣지 않는다 — 우분투의 그것은 snap 이라 앱이 준 프로필 · 확장 폴더를 읽지 못한다.
     candidates
-        << "/usr/bin/google-chrome"
+        << QDir::cleanPath(QCoreApplication::applicationDirPath() + "/../Resources/chromium/chrome-linux64/chrome")
         << "/usr/bin/google-chrome-stable"
-        << "/usr/bin/chromium"
-        << "/usr/bin/chromium-browser"
-        << "/usr/bin/microsoft-edge"
+        << "/usr/bin/google-chrome"
+        << "/usr/bin/microsoft-edge-stable"
         << "/usr/bin/brave-browser";
 #endif
     for (const QString &p : candidates) {
@@ -119,47 +125,77 @@ QString RealChromeCrawler::findChromeExecutable()
     return QString();
 }
 
-QString RealChromeCrawler::resolveDebuggerWsUrl(int port) const
+// 이 포트의 Chrome 에 열린 페이지의 웹소켓 주소를 한 번 묻는다. 답이 없거나 아직 페이지가 없으면 빈 글. stop() 한 뒤에 온 답은 버린다.
+//   ★ 예전에는 이벤트 루프를 따로 돌리며 기다렸다. 여기는 메인 스레드라, 그 사이에 중지가 끼어들어 이 객체를 지우면 돌아온 자리에는 없는
+//     객체가 있었다. 0.5초 타이머도 그 안에서 또 울려, 답이 느리면 웹소켓이 둘 생겼다.
+void RealChromeCrawler::askPageSocket(std::function<void(const QString &)> then)
 {
     // ★ /json/list → 페이지 타겟 배열. 첫 번째 page 타겟의 webSocketDebuggerUrl을 사용.
     //   (이전: /json/version → 브라우저 endpoint를 줘서 Page.navigate가 안 먹힘)
-    QNetworkAccessManager mgr;
-    QNetworkRequest req(QUrl(QString("http://localhost:%1/json/list").arg(port)));
-    QNetworkReply *reply = mgr.get(req);
-    QEventLoop loop;
-    QObject::connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
-    QTimer::singleShot(5000, &loop, &QEventLoop::quit);
-    loop.exec();
-    if (reply->error() != QNetworkReply::NoError) {
+    QNetworkRequest req(QUrl(QString("http://localhost:%1/json/list").arg(m_debugPort)));
+    req.setTransferTimeout(5000);
+    QNetworkReply *reply = m_nam->get(req);
+    connect(reply, &QNetworkReply::finished, this, [this, reply, then, round = m_startRound]() {
         reply->deleteLater();
-        return QString();
-    }
-    QByteArray body = reply->readAll();
-    reply->deleteLater();
-    QJsonArray arr = QJsonDocument::fromJson(body).array();
-    // 첫 번째 page 타입 타겟 찾기
-    for (const QJsonValue &v : arr) {
-        QJsonObject t = v.toObject();
-        if (t["type"].toString() == "page") {
-            QString u = t["webSocketDebuggerUrl"].toString();
-            if (!u.isEmpty()) return u;
+        if (round != m_startRound) return;
+        QString found;
+        if (reply->error() == QNetworkReply::NoError) {
+            const QJsonArray arr = QJsonDocument::fromJson(reply->readAll()).array();
+            for (const QJsonValue &v : arr) {
+                const QJsonObject t = v.toObject();
+                if (t["type"].toString() != "page") continue;
+                found = t["webSocketDebuggerUrl"].toString();
+                if (!found.isEmpty()) break;
+            }
         }
-    }
-    // page 타겟이 없으면 첫 번째 아무거나
-    if (!arr.isEmpty()) {
-        return arr[0].toObject()["webSocketDebuggerUrl"].toString();
-    }
-    return QString();
+        then(found);
+    });
 }
+
+#ifndef Q_OS_WIN
+static QList<qint64> listenersOn(int port)
+{
+    QProcess lsof;
+    lsof.start("lsof", {"-nP", "-ti", QString("TCP:%1").arg(port), "-sTCP:LISTEN"});
+    lsof.waitForFinished(2000);
+    QList<qint64> pids;
+    for (const QByteArray &one : lsof.readAllStandardOutput().split('\n'))
+        if (const qint64 pid = one.trimmed().toLongLong(); pid > 0) pids << pid;
+    return pids;
+}
+
+// 그 프로세스의 명령줄. ★ 로캘을 정해 준다 — Finder 에서 띄운 앱에는 LANG 이 없고, 그러면 ps 는 한글 · 일본어 경로를 'M-c^…' 로 풀어 적는다.
+//   제 프로필을 쓰는 Chrome 을 남의 것으로 알았다.
+static QString commandLineOf(qint64 pid)
+{
+#ifdef Q_OS_LINUX
+    // 우분투 — 커널에서 바로 읽는다(값 사이는 NUL). 폴더 이름에 빈칸이 있어도 '--user-data-dir=…' 한 덩어리는 그대로다
+    QFile f(QStringLiteral("/proc/%1/cmdline").arg(pid));
+    if (!f.open(QIODevice::ReadOnly)) return QString();
+    return QString::fromUtf8(f.readAll().replace('\0', ' ')).trimmed();
+#else
+    QProcess ps;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert("LC_ALL", "en_US.UTF-8");
+    ps.setProcessEnvironment(env);
+    ps.start("/bin/ps", {"-o", "command=", "-p", QString::number(pid)});
+    ps.waitForFinished(2000);
+    return QString::fromUtf8(ps.readAllStandardOutput()).trimmed();
+#endif
+}
+#endif
 
 void RealChromeCrawler::start(std::function<void(bool)> done)
 {
     if (m_ready) { if (done) done(true); return; }
+    stop();                                  // 앞서 띄우다 만 것이 남아 있으면 치운다 — 한 객체가 Chrome 둘을 쥐지 않게
+    m_startDone = std::move(done);
+    m_problem.clear();
+    m_probes = 0;
 
     QString chrome = findChromeExecutable();
     if (chrome.isEmpty()) {
-        if (m_backend) m_backend->log("Chrome/Edge/Brave 실행파일을 찾을 수 없습니다", "error", "crawl");
-        if (done) done(false);
+        startFailed("Chrome/Edge/Brave 실행파일을 찾을 수 없습니다");
         return;
     }
     if (m_backend) m_backend->log(QString("Chrome 발견: %1").arg(chrome), "info", "crawl");
@@ -200,25 +236,14 @@ void RealChromeCrawler::start(std::function<void(bool)> done)
         // ★ 포트를 쥔 프로세스는 '우리 캡처 프로필' 을 쓰는 Chrome 일 때만 끈다.
         //   예전엔 주인을 묻지 않고 그 포트의 프로세스를 모두 껐다. 같은 맥에서 앱이 둘(사용자 앱 · 시험 사본,
         //   또는 옛 판)이 돌면 서로의 캡처 Chrome 을 '좀비' 로 보고 죽였다. 다른 프로필의 것이면 그대로 두고
-        //   알린다 — 그 경우 이 Chrome 은 포트를 못 얻어 시작에 실패하지만, 남의 수집을 끊지는 않는다.
-        QProcess lsof;
-        lsof.start("lsof", {"-ti", QString(":%1").arg(m_debugPort)});
-        lsof.waitForFinished(2000);
-        QString out = QString::fromUtf8(lsof.readAllStandardOutput()).trimmed();
-        for (const QString &pidStr : out.split('\n', Qt::SkipEmptyParts)) {
-            qint64 pid = pidStr.toLongLong();
-            if (pid <= 0) continue;
-            QProcess psq;
-            psq.start("/bin/ps", {"-o", "command=", "-p", QString::number(pid)});
-            psq.waitForFinished(2000);
-            const QString cmdline = QString::fromUtf8(psq.readAllStandardOutput());
-            if (!m_userDataDir.isEmpty() && cmdline.contains(m_userDataDir)) {
+        //   시작하지 않는다(아래) — 남의 수집을 끊지 않는다.
+        qint64 other = 0;                    // 포트를 쥔 남의 프로그램
+        for (const qint64 pid : listenersOn(m_debugPort)) {
+            if (!m_userDataDir.isEmpty() && commandLineOf(pid).contains(m_userDataDir)) {
                 ::kill(static_cast<pid_t>(pid), SIGTERM);
                 if (m_backend) m_backend->log(QString("이전 Chrome 좀비 종료 (PID %1)").arg(pid), "info", "crawl");
-            } else if (m_backend) {
-                m_backend->log(QString("포트 %1 을 다른 프로그램(PID %2)이 쓰고 있어 끄지 않았습니다 — "
-                                       "같은 맥에서 앱을 둘 띄웠다면 하나를 닫으십시오").arg(m_debugPort).arg(pid),
-                               "warning", "crawl");
+            } else {
+                other = pid;
             }
         }
         // ★ 포트뿐 아니라 '같은 캡쳐 프로필'을 쓰는 잔존 Chrome 도 정리.
@@ -235,10 +260,7 @@ void RealChromeCrawler::start(std::function<void(bool)> done)
                     // ★ pgrep -f 는 부분 일치다. 기본 프로필(…/chrome_capture_profile)로 찾으면 트랙별·출구별
                     //   (…/chrome_capture_profile_<b64>) Chrome 까지 걸려, 순차 캡쳐 Chrome(또는 m_realChrome)이 뜰 때
                     //   병렬 트랙들의 캡쳐 Chrome 을 모두 죽였다. --user-data-dir 값이 정확히 같을 때만 끈다.
-                    QProcess psq;
-                    psq.start("/bin/ps", {"-o", "command=", "-p", QString::number(pid)});
-                    psq.waitForFinished(2000);
-                    const QString cl = QString::fromUtf8(psq.readAllStandardOutput()).trimmed();
+                    const QString cl = commandLineOf(pid);
                     const QString key = QStringLiteral("--user-data-dir=") + m_userDataDir;
                     const int at = cl.indexOf(key);
                     if (at < 0 || (at + key.size() < cl.size() && cl.at(at + key.size()) != QLatin1Char(' ')))
@@ -250,43 +272,65 @@ void RealChromeCrawler::start(std::function<void(bool)> done)
         }
 #endif
         QThread::msleep(500);
+#ifndef Q_OS_WIN
+        // ★ 예전에는 알리기만 하고 띄웠다. 그러면 우리 Chrome 은 포트를 못 얻고 아래의 물음에는 포트를 쥔 쪽이 답한다 — 그쪽도 Chrome 이면
+        //   남의 창에 붙어 로그인 쿠키를 넣고 페이지를 옮겼다. (잠깐 쉰 뒤 다시 본다 — 막 끝나던 것이면 이미 사라졌다)
+        if (other > 0 && listenersOn(m_debugPort).contains(other)) {
+            startFailed(QString("포트 %1 을 다른 프로그램(PID %2)이 쓰고 있어 Chrome 을 띄우지 않았습니다 — "
+#ifdef Q_OS_LINUX
+                                "같은 컴퓨터에서 앱을 둘 띄웠다면 하나를 닫으십시오").arg(m_debugPort).arg(other));
+#else
+                                "같은 맥에서 앱을 둘 띄웠다면 하나를 닫으십시오").arg(m_debugPort).arg(other));
+#endif
+            return;
+        }
+#endif
     }
 
     // 사용자 프로필 모드일 때만 기존 세션 재사용 (사용자가 일부러 켜놓은 경우)
-    QString existingWs;
-    if (m_useUserProfile) {
-        existingWs = resolveDebuggerWsUrl(m_debugPort);
-    }
-    if (existingWs.isEmpty()) {
+    if (!m_useUserProfile) { launch(chrome, false); return; }
+    askPageSocket([this, chrome](const QString &wsUrl) {
+        // ★ 프록시로 나가야 하면 떠 있는 Chrome 에 붙지 않는다 — 그 Chrome 은 제 길(이 컴퓨터의 회선)로 나간다
+        const bool proxied = m_proxyPinned ? (m_proxyRequired || !m_proxyServer.isEmpty()) : Common::proxyEnabled();
+        if (!wsUrl.isEmpty() && proxied) {
+            startFailed("이미 떠 있는 Chrome 에는 프록시를 걸 수 없습니다 — 그 Chrome 을 끝내고 다시 시작하십시오");
+            return;
+        }
+        launch(chrome, !wsUrl.isEmpty());
+    });
+}
+
+// 시작의 나머지 — Chrome 을 띄우고(attach 면 이미 떠 있는 것에) CDP 가 답하기를 기다린다
+void RealChromeCrawler::launch(const QString &chrome, bool attach)
+{
+    if (!attach) {
         QStringList args;
         args << QString("--remote-debugging-port=%1").arg(m_debugPort);
-        if (!m_useUserProfile) {
-            // ★ 크로미움은 SOCKS5 의 사용자/비밀번호 인증을 지원하지 않는다.
-            //   그래서 인증이 붙은 프록시를 켜면 여기만 진짜 IP 로 새어 나갔다.
-            //   앱이 띄운 로컬 중계기(인증 없음 → 상위에 인증)를 가리킨다.
-            //   자격증명이 크로미움 명령줄에 실리지 않는 이점도 있다.
-            //   ★ 출구가 있어야 하는데 중계 주소를 못 얻으면(파이썬 없음·중계기가 죽음) 띄우지 않는다.
-            //     예전엔 그냥 --proxy-server 없이 띄워 그 Chrome 만 이 컴퓨터의 회선으로 나갔다.
-            {
-                const bool required = m_proxyPinned ? m_proxyRequired : Common::proxyEnabled();
-                const QString relay = m_proxyPinned ? m_proxyServer : Common::proxyLocalRelayUrl();
-                if (required && relay.isEmpty()) {
-                    if (m_backend)
-                        m_backend->log("프록시 중계기를 띄우지 못해 Chrome 을 열지 않습니다 — 직접 연결로 새지 않게 멈춥니다",
-                                       "error", "crawl");
-                    if (done) done(false);
-                    return;
-                }
-                if (!relay.isEmpty()) args << "--proxy-server=" + relay;
-                m_proxyServerUsed = relay;
+        // ★ 크로미움은 SOCKS5 의 사용자/비밀번호 인증을 지원하지 않는다.
+        //   그래서 인증이 붙은 프록시를 켜면 여기만 진짜 IP 로 새어 나갔다.
+        //   앱이 띄운 로컬 중계기(인증 없음 → 상위에 인증)를 가리킨다.
+        //   자격증명이 크로미움 명령줄에 실리지 않는 이점도 있다.
+        //   ★ 출구가 있어야 하는데 중계 주소를 못 얻으면(파이썬 없음·중계기가 죽음) 띄우지 않는다.
+        //     예전엔 그냥 --proxy-server 없이 띄워 그 Chrome 만 이 컴퓨터의 회선으로 나갔다.
+        //   ★ 사용자 프로필이어도 건다 — 전용 프로필일 때만 걸어, 계정의 프록시를 두고 직접 나갔다.
+        {
+            const bool required = m_proxyPinned ? m_proxyRequired : Common::proxyEnabled();
+            const QString relay = m_proxyPinned ? m_proxyServer : Common::proxyLocalRelayUrl();
+            if (required && relay.isEmpty()) {
+                startFailed("프록시 중계기를 띄우지 못해 Chrome 을 열지 않습니다 — 직접 연결로 새지 않게 멈춥니다");
+                return;
             }
+            if (!relay.isEmpty()) args << "--proxy-server=" + relay;
+            m_proxyServerUsed = relay;
+        }
+        if (!m_useUserProfile) {
             args << "--user-data-dir=" + m_userDataDir;
             // ★ 시크릿 모드 — 임시 프로필이라도 incognito 윈도우로 띄움. 흔적 안 남음.
             //   CDP Network.setCookie 로 주입하는 토큰 (auth_token/ct0/sessionid 등) 은 정상 작동.
             args << "--incognito";
         }
         // ★ --disable-blink-features=AutomationControlled 제거 — Chrome이 보안 경고 띄움.
-        //   대신 onWsConnected에서 Page.addScriptToEvaluateOnNewDocument로 JS 단에서 webdriver 가림.
+        //   대신 onWsConnected에서 Page.addScriptToEvaluateOnNewDocument로 JS 단에서 webdriver 가림(우분투판은 가리지 않는다).
         // ★ --disable-features 는 한 번만 넘긴다(아래 #endif 뒤). 크로미움은 같은 스위치가 여러 번 오면
         //   마지막 것만 쓴다 — 예전엔 셋(윈도우 갈래는 일곱)으로 나뉘어 마지막 줄만 먹고 나머지는 버려졌다.
         //   ※ 합치면서 둘을 뺐다. 그동안 '안 먹던' 덕에 해가 없었던 것들이다.
@@ -376,7 +420,21 @@ void RealChromeCrawler::start(std::function<void(bool)> done)
                          << QStringLiteral("ChromeWhatsNewUI")
                          << QStringLiteral("DnsOverHttpsUpgrade");   // DoH 자동 upgrade 차단 (MITM 우회 방지)
 #endif
+#ifdef Q_OS_LINUX
+        // ★ 우분투 — Wayland 로 바로 그린다. X11(XWayland)을 거치면 200% 화면에서 창 크기 · 글씨가 어긋날 수 있다.
+        args << "--ozone-platform-hint=auto";
+        // 독(Dock)이 이 창을 알아보게 — com.hanishiki.capture.desktop(패키지가 둔다)의 이름과 아이콘으로 나온다. 로그인할 때 사용자가
+        //   눌러야 하는 창이라(setWindowMinimized) 이름 없는 톱니바퀴로 두지 않는다
+        args << "--class=com.hanishiki.capture";
+        // ★ 로그인 키링(비밀번호 저장소)을 묻지 않게 — 자동 로그인이면 키링이 잠겨 있어 Chrome 이 '키링 잠금 해제' 창을 띄우고 멎는다.
+        //   이 프로필은 시크릿이라 저장할 비밀이 없다(쿠키는 CDP 로 넣고 끝나면 사라진다).
+        if (!m_useUserProfile) args << "--password-store=basic";
+        // ★ 샌드박스는 끄지 않는다(--no-sandbox 금지) — 패키지의 AppArmor 프로필이 정상 샌드박스를 허락한다.
+#endif
         args << (QStringLiteral("--disable-features=") + disabledFeatures.join(QLatin1Char(',')));
+        // ★ 시험용 격리 사본만 — 홈이 달라 로그인 키체인이 없다. Chrome 은 열쇠를 둘 곳을 물으며 서 있고, 끝내라고 해도 끝나지 않는다(실측 2026-12-24).
+        //   크로미움이 시험용으로 둔 가짜 열쇠를 쓰게 한다. 사용자의 앱에는 이 값이 없다
+        if (qEnvironmentVariableIsSet("HANISHIKI_MOCK_KEYCHAIN")) args << "--use-mock-keychain";
         args << "--disable-gpu"
              << "--disable-software-rasterizer"
              << "--disable-accelerated-2d-canvas"
@@ -409,10 +467,17 @@ void RealChromeCrawler::start(std::function<void(bool)> done)
         m_refocusAfterLaunch = (QGuiApplication::applicationState() == Qt::ApplicationActive)
                                    ? QGuiApplication::focusWindow() : nullptr;
 #endif
+#ifdef Q_OS_LINUX
+        // 앱이 제 Qt 를 찾으려고 쓰는 길이 있더라도 Chrome 에게는 물려주지 않는다 — 다른 판의 라이브러리를 물면 뜨지 않는다
+        {
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.remove(QStringLiteral("LD_LIBRARY_PATH"));
+            m_chromeProc->setProcessEnvironment(env);
+        }
+#endif
         m_chromeProc->start();
         if (!m_chromeProc->waitForStarted(5000)) {
-            if (m_backend) m_backend->log("Chrome 프로세스 시작 실패", "error", "crawl");
-            if (done) done(false);
+            startFailed("Chrome 프로세스 시작 실패");
             return;
         }
         if (m_backend) m_backend->log(QString("Chrome 시작 (포트 %1)").arg(m_debugPort), "success", "crawl");
@@ -421,205 +486,241 @@ void RealChromeCrawler::start(std::function<void(bool)> done)
                                        "info", "crawl");
     }
 
-    // CDP 엔드포인트 polling — Chrome이 listen 시작할 때까지 최대 10초(우리가 띄운 Chrome 이 살아 있으면 20초) 대기
-    int attempts = 0;
-    QTimer *probe = new QTimer(this);
-    probe->setInterval(500);
-    QString *wsUrl = new QString();
-    QObject::connect(probe, &QTimer::timeout, this, [this, probe, wsUrl, done, attempts]() mutable {
-        attempts++;
-        QString u = resolveDebuggerWsUrl(m_debugPort);
-        if (!u.isEmpty()) {
-            *wsUrl = u;
-            probe->stop();
-            probe->deleteLater();
+    askLater();
+}
 
-            m_ws = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
-            connect(m_ws, &QWebSocket::connected, this, &RealChromeCrawler::onWsConnected);
-            connect(m_ws, &QWebSocket::textMessageReceived, this, &RealChromeCrawler::onWsTextMessage);
-            connect(m_ws, &QWebSocket::disconnected, this, [this](){
-                m_ready = false;
-                // ★ Chrome process가 죽거나 ws 끊기면 m_pendingCmds 콜백이 영원히 hang.
-                //   모든 대기 중 콜백을 error로 호출 → 호출자(captureRealPageCDP 등)가 자연 종료.
-                failAllPending(QStringLiteral("WebSocket disconnected (Chrome closed?)"));
-                emit disconnected();
-            });
+// CDP 엔드포인트 polling — Chrome이 listen 시작할 때까지 최대 10초(우리가 띄운 Chrome 이 살아 있으면 20초) 대기
+void RealChromeCrawler::askLater()
+{
+    QTimer::singleShot(500, this, [this, round = m_startRound]() {
+        if (round != m_startRound) return;
+        askPageSocket([this](const QString &wsUrl) { if (wsUrl.isEmpty()) notYet(); else openSocket(wsUrl); });
+    });
+}
 
-            // connected 후 done 콜백
-            connect(m_ws, &QWebSocket::connected, this, [this, done, wsUrl]() {
-                m_ready = true;
-                if (m_backend) m_backend->log("Chrome CDP 연결됨", "success", "crawl");
-                // ★ webdriver 자동화 시그널 숨김 — 모든 새 문서에 사전 주입되는 JS
-                //   --disable-blink-features 플래그 대신 사용 (Chrome 보안 경고 회피)
-                {
-                    QJsonObject p;
-                    // ★ IntersectionObserver 기록기 — 무엇을 관찰하는지 적어 둔다(동작은 원래와 같다). 수집 창은 최소화돼 있고
-                    //   (화면이 꺼진 맥도 같다) 그런 창은 '가려진(hidden)' 쪽이라 그리지 않는다 — 실측(2026-11-15, macOS 27 · 이 Chrome):
-                    //   최소화하면 --disable-backgrounding-occluded-windows 가 있어도 visibilityState 'hidden' · requestAnimationFrame 0번.
-                    //   그리지 않으면 IntersectionObserver 가 판정하지 않아 '보일 때 불러오는' 것이 하나도 오지 않는다 — X 는 그림
-                    //   (프로필 · 여러 장 넘김 칸)을 그렇게 불러, 캡처에 그림이 한 장도 없었다(사용자 보고).
-                    //   · __hkTickIO(): 관찰 대상이 지금 화면(과 잘라 내는 조상 · root · rootMargin)에 실제로 들어 있는지 자로 재어,
-                    //     관찰자가 마지막으로 들은 것과 다를 때만 알린다. 그리는 중이면 원래 관찰자가 판정하므로 하지 않는다 —
-                    //     {carousel:true} 의 가로로 넘기는 칸(여러 장 그림)만은 그리는 중에도: 그 칸의 줄이 화면에 들면 가로 잘림
-                    //     (넘김 칸 · 창 너비)을 보지 않고 '보인다' 를 알린다 — 캡처는 넘겨야 보이는 그림까지 담는다(넘김 칸이 아닌 대상은
-                    //     그리는 중에 건드리지 않아 화면이 켜진 때의 캡처가 다른 데서 바뀌지 않는다). {force:true} 는 그리는 중에도 모두.
-                    //   · __hkFireIO(): (r50) 아직 못 들은 '그림' 대상에 '보인다' — 마지막 안전망.
-                    //   · requestAnimationFrame: 그리지 않는 동안엔 0.1초 뒤 타이머로도 부른다(그리면 원래대로 — 먼저 오는 쪽 한 번만).
-                    //   HANISHIKI_NO_VIS_EMU=1 이면 __hkTickIO · rAF 대체를 넣지 않는다(시험에서 앞뒤를 견줄 때만).
-                    const bool visEmu = !qEnvironmentVariableIsSet("HANISHIKI_NO_VIS_EMU");
-                    p["source"] = QString::fromUtf8(
-                        "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-                        "Object.defineProperty(navigator, 'languages', {get: () => ['ko-KR', 'ko', 'en-US', 'en']});"
-                        "Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});"
-                        "(() => { try {"
-                        " const VIS = %1;"
-                        " const nRAF = window.requestAnimationFrame.bind(window), nCAF = window.cancelAnimationFrame.bind(window);"
-                        " let lastFrame = 0; const beat = t => { lastFrame = performance.now(); nRAF(beat); }; nRAF(beat);"
-                        " const rendering = () => performance.now() - lastFrame < 400;"
-                        " if (VIS) {"
-                        "  let seq = 0; const live = new Map();"
-                        "  const raf = function requestAnimationFrame(cb) { const id = ++seq; let done = false, tm = 0, nid = 0;"
-                        "   const run = ts => { if (done) return; done = true; live.delete(id); if (tm) clearTimeout(tm); if (nid) nCAF(nid); cb(ts); };"
-                        "   nid = nRAF(run); if (!rendering()) tm = setTimeout(() => run(performance.now()), 100);"
-                        "   live.set(id, () => { done = true; if (tm) clearTimeout(tm); nCAF(nid); }); return id; };"
-                        "  const caf = function cancelAnimationFrame(id) { const c = live.get(id); if (c) { c(); live.delete(id); } };"
-                        "  Object.defineProperty(raf, 'toString', {value: () => 'function requestAnimationFrame() { [native code] }'});"
-                        "  Object.defineProperty(caf, 'toString', {value: () => 'function cancelAnimationFrame() { [native code] }'});"
-                        "  window.requestAnimationFrame = raf; window.cancelAnimationFrame = caf;"
-                        " }"
-                        " const N = window.IntersectionObserver; if (!N || N.__hk || typeof WeakRef !== 'function') return;"
-                        " const data = new WeakMap(), refs = new Set();"
-                        " class IntersectionObserver extends N {"
-                        "  constructor(cb, opts) { const d = {cb, opts: opts || {}, targets: new Set(), state: new WeakMap()};"
-                        "   super(function (ents, obs) { for (const e of ents) d.state.set(e.target, e.isIntersecting); return cb.call(this, ents, obs); }, opts);"
-                        "   data.set(this, d); refs.add(new WeakRef(this)); }"
-                        "  observe(t) { const d = data.get(this); if (d && t) d.targets.add(t); return super.observe(t); }"
-                        "  unobserve(t) { const d = data.get(this); if (d) { d.targets.delete(t); d.state.delete(t); } return super.unobserve(t); }"
-                        "  disconnect() { const d = data.get(this); if (d) d.targets.clear(); return super.disconnect(); }"
-                        " }"
-                        " Object.defineProperty(IntersectionObserver, '__hk', {value: true});"
-                        " Object.defineProperty(IntersectionObserver, 'toString', {value: () => N.toString()});"
-                        " window.IntersectionObserver = IntersectionObserver;"
-                        " const each = f => { for (const w of Array.from(refs)) { const o = w.deref(); if (!o) { refs.delete(w); continue; }"
-                        "   const d = data.get(o); if (d) f(o, d); } };"
-                        " const deliver = (o, d, ents) => { if (!ents.length) return 0; try { d.cb.call(o, ents, o); } catch (e) {} return ents.length; };"
-                        " const imgLike = t => t && t.isConnected && (t.tagName === 'IMG' || t.tagName === 'PICTURE'"
-                        "   || t.hasAttribute('data-src') || t.hasAttribute('data-srcset') || t.hasAttribute('data-bg') || t.hasAttribute('data-background'));"
-                        " const entry = (t, v, root) => { const b = t.getBoundingClientRect(); return {target: t, isIntersecting: v, isVisible: v,"
-                        "   intersectionRatio: v ? 1 : 0, boundingClientRect: b, intersectionRect: v ? b : new DOMRect(0, 0, 0, 0),"
-                        "   rootBounds: root ? root.getBoundingClientRect() : new DOMRect(0, 0, innerWidth, innerHeight), time: performance.now()}; };"
-                        " Object.defineProperty(window, '__hkFireIO', {value: () => { let n = 0; each((o, d) => { const ents = [];"
-                        "   for (const t of Array.from(d.targets)) { if (!imgLike(t) || d.state.get(t) === true) continue; d.state.set(t, true); ents.push(entry(t, true, null)); }"
-                        "   n += deliver(o, d, ents); }); return n; }});"
-                        " if (!VIS) return;"
-                        " const px = (v, size) => { v = String(v || '0px').trim(); const n = parseFloat(v) || 0; return v.endsWith('%') ? size * n / 100 : n; };"
-                        " const rc = el => { const x = el.getBoundingClientRect(); return {l: x.left, t: x.top, r: x.right, b: x.bottom}; };"
-                        " const seen = (t, root, rm, carousel) => { const r = rc(t); const zero = r.r - r.l <= 0 || r.b - r.t <= 0; let hs = false;"
-                        "  for (let a = t.parentElement; a && a !== root && a !== document.documentElement && a !== document.body; a = a.parentElement) {"
-                        "   const cs = getComputedStyle(a); const ox = cs.overflowX !== 'visible', oy = cs.overflowY !== 'visible';"
-                        "   if (!ox && !oy) continue; const ar = rc(a);"
-                        "   if (carousel && ox && a.scrollWidth > a.clientWidth + 1) hs = true;"
-                        "   if (ox && !hs) { r.l = Math.max(r.l, ar.l); r.r = Math.min(r.r, ar.r); }"
-                        "   if (oy) { r.t = Math.max(r.t, ar.t); r.b = Math.min(r.b, ar.b); } }"
-                        "  const rr = root ? rc(root) : {l: 0, t: 0, r: innerWidth, b: innerHeight}; const w = rr.r - rr.l, h = rr.b - rr.t;"
-                        "  const m = String(rm || '0px').trim().split(/\\s+/); const mt = px(m[0], h), mr = px(m[1] ?? m[0], w), mb = px(m[2] ?? m[0], h), ml = px(m[3] ?? m[1] ?? m[0], w);"
-                        "  const L = hs ? r.l : Math.max(r.l, rr.l - ml), R = hs ? r.r : Math.min(r.r, rr.r + mr);"
-                        "  const T = Math.max(r.t, rr.t - mt), B = Math.min(r.b, rr.b + mb);"
-                        "  return {v: zero ? (R >= L && B >= T) : (R > L && B > T), hs}; };"
-                        " Object.defineProperty(window, '__hkTickIO', {value: o => { const carousel = !!(o && o.carousel); const all = !!(o && o.force) || !rendering();"
-                        "  if (!all && !carousel) return 0;"
-                        "  let n = 0; each((ob, d) => { const root = d.opts.root && d.opts.root.nodeType === 1 ? d.opts.root : null;"
-                        "   if (root && !root.isConnected) return; const ents = [];"
-                        "   for (const t of Array.from(d.targets)) { if (!t.isConnected) continue; let s; try { s = seen(t, root, d.opts.rootMargin, carousel); } catch (e) { continue; }"
-                        "    if (!all && (!s.hs || !s.v)) continue;"
-                        "    const v = s.v, was = d.state.get(t); if (was === v) continue; d.state.set(t, v); if (was === undefined && !v) continue; ents.push(entry(t, v, root)); }"
-                        "   n += deliver(ob, d, ents); }); return n; }});"
-                        "} catch (e) {} })();").arg(visEmu ? QStringLiteral("true") : QStringLiteral("false"));
-                    sendCommand("Page.enable", QJsonObject(), nullptr);
-                    sendCommand("Page.addScriptToEvaluateOnNewDocument", p, nullptr);
-                    // ★ 탭이 버려지거나(메모리가 모자라면 Chrome 은 숨은 탭부터 버린다) 죽으면 알 수 있게 — 그때 기다리던 명령을 바로 실패시킨다
-                    sendCommand("Inspector.enable", QJsonObject(), nullptr);
-                    // 페이지가 '창이 앞에 있다' 고 여기게(포커스를 보고 멈추는 페이지가 있다) — 창의 실제 상태와 상관없이
-                    sendCommand("Emulation.setFocusEmulationEnabled", QJsonObject{{"enabled", true}}, nullptr);
-                    // ★ 어떤 Chrome · macOS 로 캡처했는지 남긴다 — 다음에 OS 가 동작을 바꾸면(r52 의 최소화 창처럼) 기록에서 바로 가린다
-                    sendCommand("Browser.getVersion", QJsonObject(), [this](const QJsonValue &r, const QJsonValue &) {
-                        if (m_backend)
-                            m_backend->log(QString("수집 Chrome %1 · macOS %2").arg(r.toObject().value("product").toString(),
-                                                                                 QSysInfo::productVersion()), "info", "crawl");
-                    });
-                    // ★ SingleFile 은 페이지 안(main world)에서 fetch()·DOMParser 로 자원을 모은다.
-                    //   페이지 CSP 의 connect-src 가 CDN 을 막으면 그림이 'data:,' 로 비고,
-                    //   Trusted Types(require-trusted-types-for 'script' — 유튜브)면 DOMParser 가 막혀 getPageData 가 통째로 실패했다.
-                    //   캡쳐 전용 탭이므로 CSP 를 끈다(다음 navigate 부터 적용).
-                    //   ★ 사용자 본인 프로필(setUseUserProfile(true) — 실제 Chrome 모드의 '내 프로필')이면 그 탭은
-                    //     캡쳐 전용이 아니고 SingleFile 도 돌지 않는다 — CSP 를 끄지 않는다.
-                    if (!m_useUserProfile) {
-                        QJsonObject bp;
-                        bp["enabled"] = true;
-                        sendCommand("Page.setBypassCSP", bp, nullptr);
-                    }
-                }
-                // Network 자동 활성화
-                if (!m_responseSaveDir.isEmpty()) {
-                    enableNetwork([this](bool){});
-                }
-                // ★ 윈도우처럼 최소화로 수집한다 — 화면을 가리지 않게.
-                //   윈도우는 CreateProcess 의 SW_SHOWMINNOACTIVE 로 처음부터 최소화로 띄운다.
-                //   맥은 그런 실행 옵션이 없어 CDP 가 붙자마자 내린다 (잠깐 보였다 내려간다).
-                //   직접 띄운 Chrome(m_chromeProc)만 — 이미 떠 있던 사용자 Chrome 에 붙은 경우는 그 창을 건드리지 않는다.
-                //   ※ macOS 27(실측 2026-11-15): 최소화된 창의 페이지는 'hidden' 이고 그리지 않는다 — --disable-backgrounding-occluded-windows
-                //     가 있어도. 스크립트 · 타이머는 돌므로 스크롤 · SingleFile 은 되지만, 그리기에 기대는 것(rAF · IntersectionObserver)은
-                //     새 문서마다 심는 스크립트(__hkTickIO · rAF 대체)가 대신한다. 탭이 얼거나 버려지는 것은 명령마다의 시간 제한 ·
-                //     Inspector.detached 로 끝낸다. 예전 판의 '그래도 visible 로 남는다' 는 더는 맞지 않는다.
-                // ★ 설정의 '캡처용 Chrome 창 자동 최소화'(r58 — 사용자가 고른다). 끄면 창을 그대로 두고 우리 앱으로 포커스만 돌려준다.
-                const bool minimizeOn = m_startMinimized
-                    && (!m_backend || !m_backend->config() || m_backend->config()->captureChromeMinimize());
-                if (!minimizeOn && m_chromeProc) {
-                    QPointer<QWindow> back = m_refocusAfterLaunch;
-                    m_refocusAfterLaunch = nullptr;
-                    if (back) { back->raise(); back->requestActivate(); }
-                }
-                if (minimizeOn && m_chromeProc) {
-                    QPointer<QWindow> back = m_refocusAfterLaunch;
-                    m_refocusAfterLaunch = nullptr;
-                    setWindowMinimized(true, [this, back](bool ok) {
-                        if (!ok) {
-                            if (m_backend) m_backend->log("Chrome 창 최소화 실패 — 창이 보이는 채로 수집합니다", "warning", "crawl");
-                            return;
-                        }
-                        // 띄우기 전 우리 앱이 앞에 있었다면 포커스를 돌려준다 (윈도우의 '포커스도 주지 않는다').
-                        if (back) { back->raise(); back->requestActivate(); }
-                    });
-                }
-                if (done) done(true);
-                delete wsUrl;
-            }, Qt::SingleShotConnection);
+void RealChromeCrawler::notYet()
+{
+    const int attempts = ++m_probes;
+    // ★ 10초(20번)는 빠른 맥 기준이었다. 2코어 인텔 맥(2014 MacBook Pro · 인텔판)에서 처음 띄우는 Chrome 은 디스크에서
+    //   올라오느라 더 걸릴 수 있다(검토 r58). 우리가 띄운 Chrome 이 아직 살아 있으면 20초(40번)까지 기다리고 — 부르는 쪽의
+    //   한도 30초(waitForStarted 5초 포함) 안이다. 이미 끝났으면 예전처럼 10초까지만 본다 — 같은 프로필의 Chrome 이 떠 있으면
+    //   새 프로세스는 그쪽에 넘기고 바로 끝나는데, 그 포트는 살아 있는 쪽이 받을 수 있어 '끝났다' 만으로 실패로 보지 않는다.
+    const bool ownAlive = m_chromeProc && m_chromeProc->state() != QProcess::NotRunning;
+    const bool ownDied  = m_chromeProc && m_chromeProc->state() == QProcess::NotRunning;
+    if (attempts >= (ownAlive ? 40 : 20)) {
+        startFailed(ownDied
+                ? QString("Chrome CDP 엔드포인트 응답 없음 (%1초 · Chrome 이 먼저 끝났습니다 — 한 번 더 해 보십시오)").arg(attempts / 2)
+                : QString("Chrome CDP 엔드포인트 응답 없음 (%1초 타임아웃)").arg(attempts / 2));
+        return;
+    }
+    askLater();
+}
 
-            m_ws->open(QUrl(*wsUrl));
+void RealChromeCrawler::openSocket(const QString &wsUrl)
+{
+    auto *ws = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
+    m_ws = ws;
+    connect(ws, &QWebSocket::connected, this, &RealChromeCrawler::onWsConnected);
+    connect(ws, &QWebSocket::textMessageReceived, this, &RealChromeCrawler::onWsTextMessage);
+    connect(ws, &QWebSocket::disconnected, this, [this, ws](){
+        if (m_ws != ws) return;              // 이미 놓은 연결의 늦은 알림 — 새로 붙은 것을 끊긴 것으로 보지 않는다
+        if (!m_ready) {
+            // ★ 붙기도 전에 끊겼다(막 뜬 Chrome 은 첫 탭을 갈아 끼우기도 한다) — 다시 묻는다. 예전에는 아무도 듣지 않아 start 의 답이 영영 오지 않았다
+            m_ws = nullptr;
+            ws->deleteLater();
+            notYet();
             return;
         }
-        // ★ 10초(20번)는 빠른 맥 기준이었다. 2코어 인텔 맥(2014 MacBook Pro · 인텔판)에서 처음 띄우는 Chrome 은 디스크에서
-        //   올라오느라 더 걸릴 수 있다(검토 r58). 우리가 띄운 Chrome 이 아직 살아 있으면 20초(40번)까지 기다리고 — 부르는 쪽의
-        //   한도 30초(waitForStarted 5초 포함) 안이다. 이미 끝났으면 예전처럼 10초까지만 본다 — 같은 프로필의 Chrome 이 떠 있으면
-        //   새 프로세스는 그쪽에 넘기고 바로 끝나는데, 그 포트는 살아 있는 쪽이 받을 수 있어 '끝났다' 만으로 실패로 보지 않는다.
-        const bool ownAlive = m_chromeProc && m_chromeProc->state() != QProcess::NotRunning;
-        const bool ownDied  = m_chromeProc && m_chromeProc->state() == QProcess::NotRunning;
-        if (attempts >= (ownAlive ? 40 : 20)) {
-            probe->stop();
-            probe->deleteLater();
-            delete wsUrl;
-            if (m_backend) m_backend->log(ownDied
-                    ? QString("Chrome CDP 엔드포인트 응답 없음 (%1초 · Chrome 이 먼저 끝났습니다 — 한 번 더 해 보십시오)").arg(attempts / 2)
-                    : QString("Chrome CDP 엔드포인트 응답 없음 (%1초 타임아웃)").arg(attempts / 2), "error", "crawl");
-            if (done) done(false);
-        }
+        m_ready = false;
+        // ★ Chrome process가 죽거나 ws 끊기면 m_pendingCmds 콜백이 영원히 hang.
+        //   모든 대기 중 콜백을 error로 호출 → 호출자(captureRealPageCDP 등)가 자연 종료.
+        failAllPending(QStringLiteral("WebSocket disconnected (Chrome closed?)"));
+        emit disconnected();
     });
-    probe->start();
+    // 받아 놓고 답하지 않는 연결은 10초 뒤에 끊는다(위의 '붙기도 전에 끊겼다' 로 간다)
+    QTimer::singleShot(10000, ws, [this, ws]() { if (m_ws == ws && !m_ready) ws->abort(); });
+
+    // connected 후 done 콜백
+    connect(ws, &QWebSocket::connected, this, [this]() {
+        m_ready = true;
+        if (m_backend) m_backend->log("Chrome CDP 연결됨", "success", "crawl");
+        // ★ webdriver 자동화 시그널 숨김 — 모든 새 문서에 사전 주입되는 JS
+        //   --disable-blink-features 플래그 대신 사용 (Chrome 보안 경고 회피)
+        //   ★ 우분투판에는 넣지 않는다 — 자동화를 감추거나 함수를 브라우저 것처럼 꾸미는 줄은 빼고, 그리지 않는 창에서도 그림을
+        //     불러오게 하는 것(rAF 대체 · __hkTickIO · __hkFireIO)만 심는다.
+        {
+            QJsonObject p;
+            // ★ IntersectionObserver 기록기 — 무엇을 관찰하는지 적어 둔다(동작은 원래와 같다). 수집 창은 최소화돼 있고
+            //   (화면이 꺼진 맥도 같다) 그런 창은 '가려진(hidden)' 쪽이라 그리지 않는다 — 실측(2026-11-15, macOS 27 · 이 Chrome):
+            //   최소화하면 --disable-backgrounding-occluded-windows 가 있어도 visibilityState 'hidden' · requestAnimationFrame 0번.
+            //   그리지 않으면 IntersectionObserver 가 판정하지 않아 '보일 때 불러오는' 것이 하나도 오지 않는다 — X 는 그림
+            //   (프로필 · 여러 장 넘김 칸)을 그렇게 불러, 캡처에 그림이 한 장도 없었다(사용자 보고).
+            //   · __hkTickIO(): 관찰 대상이 지금 화면(과 잘라 내는 조상 · root · rootMargin)에 실제로 들어 있는지 자로 재어,
+            //     관찰자가 마지막으로 들은 것과 다를 때만 알린다. 그리는 중이면 원래 관찰자가 판정하므로 하지 않는다 —
+            //     {carousel:true} 의 가로로 넘기는 칸(여러 장 그림)만은 그리는 중에도: 그 칸의 줄이 화면에 들면 가로 잘림
+            //     (넘김 칸 · 창 너비)을 보지 않고 '보인다' 를 알린다 — 캡처는 넘겨야 보이는 그림까지 담는다(넘김 칸이 아닌 대상은
+            //     그리는 중에 건드리지 않아 화면이 켜진 때의 캡처가 다른 데서 바뀌지 않는다). {force:true} 는 그리는 중에도 모두.
+            //   · __hkFireIO(): (r50) 아직 못 들은 '그림' 대상에 '보인다' — 마지막 안전망.
+            //   · requestAnimationFrame: 그리지 않는 동안엔 0.1초 뒤 타이머로도 부른다(그리면 원래대로 — 먼저 오는 쪽 한 번만).
+            //   HANISHIKI_NO_VIS_EMU=1 이면 __hkTickIO · rAF 대체를 넣지 않는다(시험에서 앞뒤를 견줄 때만).
+            const bool visEmu = !qEnvironmentVariableIsSet("HANISHIKI_NO_VIS_EMU");
+            p["source"] = QString::fromUtf8(
+#ifndef Q_OS_LINUX
+                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+                "Object.defineProperty(navigator, 'languages', {get: () => ['ko-KR', 'ko', 'en-US', 'en']});"
+                "Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3, 4, 5]});"
+#endif
+                "(() => { try {"
+                " const VIS = %1;"
+                " const nRAF = window.requestAnimationFrame.bind(window), nCAF = window.cancelAnimationFrame.bind(window);"
+                " let lastFrame = 0; const beat = t => { lastFrame = performance.now(); nRAF(beat); }; nRAF(beat);"
+                " const rendering = () => performance.now() - lastFrame < 400;"
+                " if (VIS) {"
+                "  let seq = 0; const live = new Map();"
+                "  const raf = function requestAnimationFrame(cb) { const id = ++seq; let done = false, tm = 0, nid = 0;"
+                "   const run = ts => { if (done) return; done = true; live.delete(id); if (tm) clearTimeout(tm); if (nid) nCAF(nid); cb(ts); };"
+                "   nid = nRAF(run); if (!rendering()) tm = setTimeout(() => run(performance.now()), 100);"
+                "   live.set(id, () => { done = true; if (tm) clearTimeout(tm); nCAF(nid); }); return id; };"
+                "  const caf = function cancelAnimationFrame(id) { const c = live.get(id); if (c) { c(); live.delete(id); } };"
+#ifndef Q_OS_LINUX
+                "  Object.defineProperty(raf, 'toString', {value: () => 'function requestAnimationFrame() { [native code] }'});"
+                "  Object.defineProperty(caf, 'toString', {value: () => 'function cancelAnimationFrame() { [native code] }'});"
+#endif
+                "  window.requestAnimationFrame = raf; window.cancelAnimationFrame = caf;"
+                " }"
+                " const N = window.IntersectionObserver; if (!N || N.__hk || typeof WeakRef !== 'function') return;"
+                " const data = new WeakMap(), refs = new Set();"
+                " class IntersectionObserver extends N {"
+                "  constructor(cb, opts) { const d = {cb, opts: opts || {}, targets: new Set(), state: new WeakMap()};"
+                "   super(function (ents, obs) { for (const e of ents) d.state.set(e.target, e.isIntersecting); return cb.call(this, ents, obs); }, opts);"
+                "   data.set(this, d); refs.add(new WeakRef(this)); }"
+                "  observe(t) { const d = data.get(this); if (d && t) d.targets.add(t); return super.observe(t); }"
+                "  unobserve(t) { const d = data.get(this); if (d) { d.targets.delete(t); d.state.delete(t); } return super.unobserve(t); }"
+                "  disconnect() { const d = data.get(this); if (d) d.targets.clear(); return super.disconnect(); }"
+                " }"
+                " Object.defineProperty(IntersectionObserver, '__hk', {value: true});"
+#ifndef Q_OS_LINUX
+                " Object.defineProperty(IntersectionObserver, 'toString', {value: () => N.toString()});"
+#endif
+                " window.IntersectionObserver = IntersectionObserver;"
+                " const each = f => { for (const w of Array.from(refs)) { const o = w.deref(); if (!o) { refs.delete(w); continue; }"
+                "   const d = data.get(o); if (d) f(o, d); } };"
+                " const deliver = (o, d, ents) => { if (!ents.length) return 0; try { d.cb.call(o, ents, o); } catch (e) {} return ents.length; };"
+                " const imgLike = t => t && t.isConnected && (t.tagName === 'IMG' || t.tagName === 'PICTURE'"
+                "   || t.hasAttribute('data-src') || t.hasAttribute('data-srcset') || t.hasAttribute('data-bg') || t.hasAttribute('data-background'));"
+                " const entry = (t, v, root) => { const b = t.getBoundingClientRect(); return {target: t, isIntersecting: v, isVisible: v,"
+                "   intersectionRatio: v ? 1 : 0, boundingClientRect: b, intersectionRect: v ? b : new DOMRect(0, 0, 0, 0),"
+                "   rootBounds: root ? root.getBoundingClientRect() : new DOMRect(0, 0, innerWidth, innerHeight), time: performance.now()}; };"
+                " Object.defineProperty(window, '__hkFireIO', {value: () => { let n = 0; each((o, d) => { const ents = [];"
+                "   for (const t of Array.from(d.targets)) { if (!imgLike(t) || d.state.get(t) === true) continue; d.state.set(t, true); ents.push(entry(t, true, null)); }"
+                "   n += deliver(o, d, ents); }); return n; }});"
+                " if (!VIS) return;"
+                " const px = (v, size) => { v = String(v || '0px').trim(); const n = parseFloat(v) || 0; return v.endsWith('%') ? size * n / 100 : n; };"
+                " const rc = el => { const x = el.getBoundingClientRect(); return {l: x.left, t: x.top, r: x.right, b: x.bottom}; };"
+                " const seen = (t, root, rm, carousel) => { const r = rc(t); const zero = r.r - r.l <= 0 || r.b - r.t <= 0; let hs = false;"
+                "  for (let a = t.parentElement; a && a !== root && a !== document.documentElement && a !== document.body; a = a.parentElement) {"
+                "   const cs = getComputedStyle(a); const ox = cs.overflowX !== 'visible', oy = cs.overflowY !== 'visible';"
+                "   if (!ox && !oy) continue; const ar = rc(a);"
+                "   if (carousel && ox && a.scrollWidth > a.clientWidth + 1) hs = true;"
+                "   if (ox && !hs) { r.l = Math.max(r.l, ar.l); r.r = Math.min(r.r, ar.r); }"
+                "   if (oy) { r.t = Math.max(r.t, ar.t); r.b = Math.min(r.b, ar.b); } }"
+                "  const rr = root ? rc(root) : {l: 0, t: 0, r: innerWidth, b: innerHeight}; const w = rr.r - rr.l, h = rr.b - rr.t;"
+                "  const m = String(rm || '0px').trim().split(/\\s+/); const mt = px(m[0], h), mr = px(m[1] ?? m[0], w), mb = px(m[2] ?? m[0], h), ml = px(m[3] ?? m[1] ?? m[0], w);"
+                "  const L = hs ? r.l : Math.max(r.l, rr.l - ml), R = hs ? r.r : Math.min(r.r, rr.r + mr);"
+                "  const T = Math.max(r.t, rr.t - mt), B = Math.min(r.b, rr.b + mb);"
+                "  return {v: zero ? (R >= L && B >= T) : (R > L && B > T), hs}; };"
+                " Object.defineProperty(window, '__hkTickIO', {value: o => { const carousel = !!(o && o.carousel); const all = !!(o && o.force) || !rendering();"
+                "  if (!all && !carousel) return 0;"
+                "  let n = 0; each((ob, d) => { const root = d.opts.root && d.opts.root.nodeType === 1 ? d.opts.root : null;"
+                "   if (root && !root.isConnected) return; const ents = [];"
+                "   for (const t of Array.from(d.targets)) { if (!t.isConnected) continue; let s; try { s = seen(t, root, d.opts.rootMargin, carousel); } catch (e) { continue; }"
+                "    if (!all && (!s.hs || !s.v)) continue;"
+                "    const v = s.v, was = d.state.get(t); if (was === v) continue; d.state.set(t, v); if (was === undefined && !v) continue; ents.push(entry(t, v, root)); }"
+                "   n += deliver(ob, d, ents); }); return n; }});"
+                "} catch (e) {} })();").arg(visEmu ? QStringLiteral("true") : QStringLiteral("false"));
+            sendCommand("Page.enable", QJsonObject(), nullptr);
+            sendCommand("Page.addScriptToEvaluateOnNewDocument", p, nullptr);
+            // ★ 탭이 버려지거나(메모리가 모자라면 Chrome 은 숨은 탭부터 버린다) 죽으면 알 수 있게 — 그때 기다리던 명령을 바로 실패시킨다
+            sendCommand("Inspector.enable", QJsonObject(), nullptr);
+            // 페이지가 '창이 앞에 있다' 고 여기게(포커스를 보고 멈추는 페이지가 있다) — 창의 실제 상태와 상관없이
+            sendCommand("Emulation.setFocusEmulationEnabled", QJsonObject{{"enabled", true}}, nullptr);
+            // ★ 어떤 Chrome · macOS 로 캡처했는지 남긴다 — 다음에 OS 가 동작을 바꾸면(r52 의 최소화 창처럼) 기록에서 바로 가린다
+            sendCommand("Browser.getVersion", QJsonObject(), [this](const QJsonValue &r, const QJsonValue &) {
+                if (m_backend)
+#ifdef Q_OS_LINUX
+                    m_backend->log(QString("수집 Chrome %1 · %2").arg(r.toObject().value("product").toString(),
+                                                                    QSysInfo::prettyProductName()), "info", "crawl");
+#else
+                    m_backend->log(QString("수집 Chrome %1 · macOS %2").arg(r.toObject().value("product").toString(),
+                                                                         QSysInfo::productVersion()), "info", "crawl");
+#endif
+            });
+            // ★ SingleFile 은 페이지 안(main world)에서 fetch()·DOMParser 로 자원을 모은다.
+            //   페이지 CSP 의 connect-src 가 CDN 을 막으면 그림이 'data:,' 로 비고,
+            //   Trusted Types(require-trusted-types-for 'script' — 유튜브)면 DOMParser 가 막혀 getPageData 가 통째로 실패했다.
+            //   캡쳐 전용 탭이므로 CSP 를 끈다(다음 navigate 부터 적용).
+            //   ★ 사용자 본인 프로필(setUseUserProfile(true) — 실제 Chrome 모드의 '내 프로필')이면 그 탭은
+            //     캡쳐 전용이 아니고 SingleFile 도 돌지 않는다 — CSP 를 끄지 않는다.
+            if (!m_useUserProfile) {
+                QJsonObject bp;
+                bp["enabled"] = true;
+                sendCommand("Page.setBypassCSP", bp, nullptr);
+            }
+        }
+        // Network 자동 활성화
+        if (!m_responseSaveDir.isEmpty()) {
+            enableNetwork([this](bool){});
+        }
+        // ★ 윈도우처럼 최소화로 수집한다 — 화면을 가리지 않게.
+        //   윈도우는 CreateProcess 의 SW_SHOWMINNOACTIVE 로 처음부터 최소화로 띄운다.
+        //   맥은 그런 실행 옵션이 없어 CDP 가 붙자마자 내린다 (잠깐 보였다 내려간다).
+        //   직접 띄운 Chrome(m_chromeProc)만 — 이미 떠 있던 사용자 Chrome 에 붙은 경우는 그 창을 건드리지 않는다.
+        //   ※ macOS 27(실측 2026-11-15): 최소화된 창의 페이지는 'hidden' 이고 그리지 않는다 — --disable-backgrounding-occluded-windows
+        //     가 있어도. 스크립트 · 타이머는 돌므로 스크롤 · SingleFile 은 되지만, 그리기에 기대는 것(rAF · IntersectionObserver)은
+        //     새 문서마다 심는 스크립트(__hkTickIO · rAF 대체)가 대신한다. 탭이 얼거나 버려지는 것은 명령마다의 시간 제한 ·
+        //     Inspector.detached 로 끝낸다. 예전 판의 '그래도 visible 로 남는다' 는 더는 맞지 않는다.
+        // ★ 설정의 '캡처용 Chrome 창 자동 최소화'(r58 — 사용자가 고른다). 끄면 창을 그대로 두고 우리 앱으로 포커스만 돌려준다.
+        const bool minimizeOn = m_startMinimized
+            && (!m_backend || !m_backend->config() || m_backend->config()->captureChromeMinimize());
+        if (!minimizeOn && m_chromeProc) {
+            QPointer<QWindow> back = m_refocusAfterLaunch;
+            m_refocusAfterLaunch = nullptr;
+            if (back) { back->raise(); back->requestActivate(); }
+        }
+        if (minimizeOn && m_chromeProc) {
+            QPointer<QWindow> back = m_refocusAfterLaunch;
+            m_refocusAfterLaunch = nullptr;
+            setWindowMinimized(true, [this, back](bool ok) {
+                if (!ok) {
+                    if (m_backend) m_backend->log("Chrome 창 최소화 실패 — 창이 보이는 채로 수집합니다", "warning", "crawl");
+                    return;
+                }
+                // 띄우기 전 우리 앱이 앞에 있었다면 포커스를 돌려준다 (윈도우의 '포커스도 주지 않는다').
+                if (back) { back->raise(); back->requestActivate(); }
+            });
+        }
+        finishStart(true);
+    }, Qt::SingleShotConnection);
+
+    ws->open(QUrl(wsUrl));
+}
+
+// 시작의 답은 꼭 한 번 — 붙었거나, 못 붙었거나, 그 사이 stop() 했거나
+void RealChromeCrawler::finishStart(bool ok)
+{
+    if (const auto done = std::exchange(m_startDone, nullptr)) done(ok);
+}
+
+void RealChromeCrawler::startFailed(const QString &why)
+{
+    if (m_backend) m_backend->log(why, "error", "crawl");
+    m_problem = why;
+    stop();                                  // 띄우다 만 Chrome 도 여기서 끈다. 답(false)은 stop() 이 보낸다
 }
 
 void RealChromeCrawler::onWsConnected()
 {
-    // m_ready 등은 start()의 connected 람다에서 설정 — 여기선 no-op
+    // m_ready 등은 openSocket()의 connected 람다에서 설정 — 여기선 no-op
 }
 
 void RealChromeCrawler::onWsTextMessage(const QString &msg)
@@ -684,6 +785,15 @@ void RealChromeCrawler::setWindowMinimized(bool minimized, std::function<void(bo
                 [this, minimized, done](const QJsonValue &, const QJsonValue &err2) {
                     const bool ok = err2.toObject().isEmpty();
                     if (!ok || minimized) { if (done) done(ok); return; }
+#ifdef Q_OS_LINUX
+                    // ★ Wayland 는 프로그램이 스스로 내려 둔 창을 올리거나 앞에 내는 것을 허락하지 않는다(그런 요청이 없다) — 말없이
+                    //   안 올라오면 사용자는 로그인할 창을 못 찾고 한 시간을 기다린다. 어디를 누르면 되는지 알린다.
+                    if (qEnvironmentVariableIsSet("WAYLAND_DISPLAY")) {
+                        const QString how = QStringLiteral("독(Dock)에서 '캡처 Chrome' 아이콘을 누르면 창이 올라옵니다");
+                        if (m_backend) m_backend->log(QStringLiteral("이 화면 방식(Wayland)에서는 앱이 내려 둔 Chrome 창을 직접 올릴 수 없습니다 — ") + how, "warning", "crawl");
+                        LinuxDesktop::notify(QStringLiteral("Chrome 창에서 할 일이 있습니다"), how);
+                    }
+#endif
                     // 올렸으면 앞으로 — 로그인할 창이 다른 창 뒤에 묻히지 않게 (앱 활성화 포함).
                     const int sent3 = sendCommand("Page.bringToFront", QJsonObject(),
                         [done](const QJsonValue &, const QJsonValue &) { if (done) done(true); });
@@ -763,7 +873,13 @@ void RealChromeCrawler::setCookies(const QJsonArray &cookies, std::function<void
     if (cookies.isEmpty()) { if (done) done(true); return; }
     // Network 도메인 enable 후 setCookie (single) 반복 호출.
     //   Network.setCookies (plural)는 일부 Chrome 버전에서 미지원 → 호환성을 위해 singular 사용.
-    sendCommand("Network.enable", QJsonObject(), [this, cookies, done](const QJsonValue &, const QJsonValue &) {
+    sendCommand("Network.enable", QJsonObject(), [this, cookies, done](const QJsonValue &, const QJsonValue &enableErr) {
+        // ★ 그 사이 끊겼으면 여기서 끝낸다 — 아래의 명령이 하나도 나가지 않아 콜백이 영영 오지 않았다
+        if (!m_ready || !enableErr.toObject().isEmpty()) { if (done) done(false); return; }
+        // 트위터의 것이면 트위터 기록에, 아니면 크롤 기록에 — 어느 사이트의 쿠키든 트위터 기록에 적혔다
+        const QString domain = cookies.first().toObject().value("domain").toString();
+        const QString logTo = domain.endsWith(QLatin1String("x.com")) || domain.endsWith(QLatin1String("twitter.com"))
+                                  ? QStringLiteral("twitter") : QStringLiteral("crawl");
         auto remaining = std::make_shared<int>(cookies.size());
         auto okCount = std::make_shared<int>(0);
         for (const QJsonValue &v : cookies) {
@@ -780,16 +896,16 @@ void RealChromeCrawler::setCookies(const QJsonArray &cookies, std::function<void
             //     거르면 한 번도 켜지지 않는다 — 이름이 맞으면 덮어쓴다.
             if (kSessionCookies.contains(ck.value(QStringLiteral("name")).toString()))
                 ck[QStringLiteral("httpOnly")] = true;
-            sendCommand("Network.setCookie", ck,
-                        [this, remaining, okCount, total = cookies.size(), done](const QJsonValue &result, const QJsonValue &err) {
-                            bool ok = err.isNull() || err.isUndefined() || (err.isObject() && err.toObject().isEmpty());
-                            if (ok) (*okCount)++;
-                            (*remaining)--;
-                            if (*remaining == 0) {
-                                if (m_backend) m_backend->log(QString("[CDP] 쿠키 %1/%2 설정됨").arg(*okCount).arg(total), "info", "twitter");
-                                if (done) done(*okCount > 0);
-                            }
-                        });
+            const auto one = [this, remaining, okCount, total = cookies.size(), logTo, done](bool ok) {
+                if (ok) (*okCount)++;
+                (*remaining)--;
+                if (*remaining == 0) {
+                    if (m_backend) m_backend->log(QString("[CDP] 쿠키 %1/%2 설정됨").arg(*okCount).arg(total), "info", logTo);
+                    if (done) done(*okCount > 0);
+                }
+            };
+            if (sendCommand("Network.setCookie", ck, [one](const QJsonValue &, const QJsonValue &err) { one(err.toObject().isEmpty()); }) < 0)
+                one(false);
         }
     });
 }
@@ -840,6 +956,11 @@ void RealChromeCrawler::handleEvent(const QString &method, const QJsonObject &pa
             : QString("수집 Chrome 탭이 떨어져 나갔습니다(%1)").arg(params.value("reason").toString());
         if (m_backend) m_backend->log(why, "warning", "crawl");
         failAllPending(why);
+        return;
+    }
+    if (method == "Page.javascriptDialogOpening" && m_dismissDialogs) {
+        m_dialogText = params.value("message").toString();
+        sendCommand("Page.handleJavaScriptDialog", QJsonObject{{"accept", false}}, nullptr);
         return;
     }
     if (method == "Fetch.requestPaused") {   // setCorsRelax(true) 동안만 온다
@@ -911,30 +1032,30 @@ void RealChromeCrawler::handleEvent(const QString &method, const QJsonObject &pa
         });
         return;
     }
-    if (method == "Network.requestWillBeSent") {
-        QString reqId = params["requestId"].toString();
-        QJsonObject req = params["request"].toObject();
-        QJsonObject meta;
-        meta["url"] = req["url"];
-        meta["method"] = req["method"];
-        meta["ts"] = QDateTime::currentMSecsSinceEpoch();
-        m_requestMeta.insert(reqId, meta);
-    }
-    else if (method == "Network.responseReceived") {
-        QString reqId = params["requestId"].toString();
+    if (method == "Network.responseReceived") {
         QJsonObject resp = params["response"].toObject();
         QString mime = resp["mimeType"].toString().toLower();
         QString url = resp["url"].toString();
 
-        // JSON 응답만 자동 저장 (이미지/HTML은 너무 큼)
-        bool isJson = mime.contains("json") || mime.contains("javascript");
-        if (m_responseSaveDir.isEmpty() || !isJson) {
-            emit responseReceived(resp);
-            return;
-        }
+        // JSON 응답만 자동 저장 (이미지/HTML은 너무 큼). JSON 을 'javascript' 라고 보내는 곳이 있어 그것도 본다
+        //   ★ <script> 로 부른 코드와 Chrome 의 첫 화면(chrome://)이 읽는 제 파일은 뺀다 — 판마다 서른 개 남짓이 보관 폴더에 쌓였다
+        bool isJson = url.startsWith("http") && (mime.contains("json")
+                                                 || (mime.contains("javascript") && params["type"].toString() != "Script"));
+        // ★ 본문은 다 온 뒤에(loadingFinished) 달라고 한다. 머리말이 왔을 때 바로 묻던 때는, 늦게 오는 답이 '아직 없다' 로 빠져 저장되지 않았다
+        if (isJson && !m_responseSaveDir.isEmpty()) m_awaitedBodies.insert(params["requestId"].toString(), resp);
+        emit responseReceived(resp);
+    }
+    else if (method == "Network.loadingFailed") {
+        m_awaitedBodies.remove(params["requestId"].toString());
+    }
+    else if (method == "Network.loadingFinished") {
+        const QString reqId = params["requestId"].toString();
+        const QJsonObject resp = m_awaitedBodies.take(reqId);
+        if (resp.isEmpty()) return;
+        const QString url = resp["url"].toString();
 
         // 본문 가져와서 저장
-        getResponseBody(reqId, [this, url, resp](const QString &body, const QString &mt) {
+        getResponseBody(reqId, [this, url, resp](const QString &body, const QString &) {
             if (body.isEmpty()) return;
             QDir().mkpath(m_responseSaveDir);
             QString hash = QCryptographicHash::hash(
@@ -951,7 +1072,7 @@ void RealChromeCrawler::handleEvent(const QString &method, const QJsonObject &pa
             if (!f.open(QIODevice::WriteOnly)) return;
             QJsonObject wrapped;
             wrapped["url"] = url;
-            wrapped["mimeType"] = mt;
+            wrapped["mimeType"] = resp["mimeType"];
             wrapped["status"] = resp["status"];
             wrapped["capturedAt"] = Common::jstNow().toString(Qt::ISODate);
             QJsonDocument bodyDoc = QJsonDocument::fromJson(body.toUtf8());
@@ -963,8 +1084,6 @@ void RealChromeCrawler::handleEvent(const QString &method, const QJsonObject &pa
             m_capturedRespFiles.append(path);
             emit networkResponseSaved(path);
         });
-
-        emit responseReceived(resp);
     }
 }
 
@@ -981,6 +1100,7 @@ void RealChromeCrawler::navigate(const QString &url, std::function<void(bool)> d
         const QString navErr = result.toObject().value("errorText").toString();
         if (!navErr.isEmpty() && m_backend)
             m_backend->log(QString("navigate 실패 (%1): %2").arg(navErr, url), "warning", "crawl");
+        m_problem = navErr.isEmpty() ? err.toObject().value("message").toString() : navErr;
         if (done) done((err.isNull() || err.toObject().isEmpty()) && navErr.isEmpty());
     });
 }
@@ -1016,6 +1136,7 @@ void RealChromeCrawler::getRenderedHtml(std::function<void(const QString &)> don
 
 void RealChromeCrawler::enableNetwork(std::function<void(bool)> done)
 {
+    if (!m_ready) { if (done) done(false); return; }
     sendCommand("Network.enable", QJsonObject(), [done](const QJsonValue &, const QJsonValue &err) {
         if (done) done(err.isNull() || err.toObject().isEmpty());
     });
@@ -1024,6 +1145,7 @@ void RealChromeCrawler::enableNetwork(std::function<void(bool)> done)
 void RealChromeCrawler::getResponseBody(const QString &requestId,
                                          std::function<void(const QString &, const QString &)> done)
 {
+    if (!m_ready) { if (done) done(QString(), QString()); return; }
     QJsonObject params;
     params["requestId"] = requestId;
     sendCommand("Network.getResponseBody", params,
@@ -1061,21 +1183,37 @@ void RealChromeCrawler::captureScreenshot(std::function<void(const QByteArray &)
         });
 }
 
-void RealChromeCrawler::stop()
+void RealChromeCrawler::stop(std::function<void()> gone)
 {
-    if (m_ws) {
-        m_ws->close();
-        m_ws->deleteLater();
-        m_ws = nullptr;
-    }
-    if (m_chromeProc) {
-        if (m_chromeProc->state() != QProcess::NotRunning) {
-            m_chromeProc->terminate();
-            if (!m_chromeProc->waitForFinished(3000)) m_chromeProc->kill();
-        }
-        m_chromeProc->deleteLater();
-        m_chromeProc = nullptr;
-    }
+    // ★ 가진 것을 먼저 모두 놓고 나서 치운다. 기다리던 콜백은 이 안에서 다시 stop() · start() 를 부를 수 있다 — 예전에는 소켓을 닫는 순간
+    //   콜백이 불리고, 그 콜백이 stop() 을 부르면 m_ws 가 비어 바로 다음 줄에서 죽었다. 시작하는 도중의 stop() 은 답을 주지 않았다.
+    ++m_startRound;                          // 묻던 답 · 다음 물음은 이제 버린다
     m_ready = false;
+    QWebSocket *ws = m_ws;
+    const QPointer<QProcess> proc = m_chromeProc;   // 콜백이 이 객체를 지우면 함께 사라진다
+    m_ws = nullptr;
+    m_chromeProc = nullptr;
+    m_awaitedBodies.clear();
+    if (ws) {
+        ws->disconnect(this);
+        ws->close();
+        ws->deleteLater();
+    }
+    failAllPending(QStringLiteral("stopped"));
+    finishStart(false);
+    if (proc && proc->state() != QProcess::NotRunning) {
+        proc->terminate();
+        if (gone && !Common::appQuitting()) {
+            // ★ Chrome 은 끝나는 데 0.2초일 때도 10초일 때도 있다(실측 2026-12-24) — 여기서 기다리면 그동안 화면이 굳는다.
+            //   이 객체가 먼저 지워져도 되게 떼어 놓고, 3초 뒤에도 살아 있으면 끈다.
+            proc->setParent(QCoreApplication::instance());
+            connect(proc, &QProcess::finished, proc, [proc, gone]() { proc->deleteLater(); gone(); });
+            QTimer::singleShot(3000, proc, [proc]() { proc->kill(); });
+            return;
+        }
+        if (!proc->waitForFinished(3000)) proc->kill();
+    }
+    if (proc) proc->deleteLater();
+    if (gone) gone();
     // 임시 프로필은 그대로 남겨둠 (다음 실행에서 캐시 활용 가능)
 }

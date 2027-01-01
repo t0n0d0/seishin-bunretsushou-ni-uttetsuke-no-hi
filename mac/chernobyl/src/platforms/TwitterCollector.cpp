@@ -3,6 +3,7 @@
 #include <QFileInfo>
 #include "core/HanishikiBackend.h"
 #include "core/Common.h"
+#include "core/TargetName.h"
 #include <QDirIterator>
 #include "utils/HttpClient.h"
 #include "utils/ExcelWriter.h"
@@ -33,7 +34,7 @@
 #include <QQueue>
 #include <functional>
 #include <QHash>
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(__linux__)
 #include <sys/xattr.h>
 #endif
 
@@ -292,6 +293,18 @@ void TwitterCollector::adoptHttpToCurrentThread()
     m_http->setTimeout(30000);
 }
 
+TwitterCollector::FlagLease::FlagLease(TwitterCollector *collector, const std::atomic<bool> &flag)
+    : c(collector), prev(collector->m_runFlag)
+{
+    c->m_runFlag = &flag;
+    if (c->m_http) c->m_http->setRunFlag(&flag);   // 받던 미디어도 중지하면 바로 끊는다
+}
+TwitterCollector::FlagLease::~FlagLease()
+{
+    c->m_runFlag = prev;
+    if (c->m_http) c->m_http->setRunFlag(prev);
+}
+
 TwitterCollector::~TwitterCollector()
 {
     // multi-target: HanishikiBackend가 매 collect()마다 collector를 새로 만들므로
@@ -363,6 +376,7 @@ void TwitterCollector::setupClientFor(const QJsonObject &account)
     }
     m_expectedUid = account["uid"].toString();
     m_expectedUidTok = account["uid_tok"].toString();
+    m_accountName = account["name"].toString();
     setupClient(account["auth_token"].toString(), account["ct0"].toString());
 }
 
@@ -466,9 +480,21 @@ bool TwitterCollector::startDaemon()
         return false;
     }
 
+    // 답이 올 때까지 기다린다 — 중지하면 곧바로 그만둔다(목록의 줄은 제 도우미를 쓰므로 [중지] 가 끊어 주지 않는다)
+    const auto waitMore = [this](int ms) {
+        QElapsedTimer t;
+        t.start();
+        while (t.elapsed() < ms) {
+            if (m_daemon->waitForReadyRead(500)) return true;
+            if ((m_runFlag && !m_runFlag->load()) || m_daemon->state() != QProcess::Running) return false;
+        }
+        return false;
+    };
+
     // Wait for "ready"signal (up to 60 seconds — may include twikit upgrade)
-    if (!m_daemon->waitForReadyRead(60000)) {
-        m_backend->log("Daemon: timeout waiting for ready", "error", "twitter");
+    if (!waitMore(60000)) {
+        if (!m_runFlag || m_runFlag->load())
+            m_backend->log(m_daemon->state() == QProcess::Running ? "Daemon: timeout waiting for ready" : "Daemon: ended before it was ready", "error", "twitter");
         stopDaemon();
         return false;
     }
@@ -477,7 +503,7 @@ bool TwitterCollector::startDaemon()
     for (int attempt = 0; attempt < 40; ++attempt) {
         QByteArray line = m_daemon->readLine().trimmed();
         if (line.isEmpty()) {
-            if (!m_daemon->waitForReadyRead(10000)) break;
+            if (!waitMore(10000)) break;
             continue;
         }
         QJsonObject msg = QJsonDocument::fromJson(line).object();
@@ -608,14 +634,19 @@ QJsonObject TwitterCollector::sendDaemonCommand(const QJsonObject &cmd, int time
     }
 
     if (!m_daemon || m_daemon->state() != QProcess::Running || !m_daemonReady) {
+        // ★ 중지한 판은 도우미를 새로 띄우지 않는다 — 중지가 도우미를 끊은 뒤에도 마무리하던 단계가 새 도우미를 띄워 요청을 이어 갔고,
+        //   그만큼 다음 수집 · 새 트윗 확인이 그 스레드를 기다렸다(검토 15회차)
+        const auto halted = [this]() { return m_runFlag && !m_runFlag->load(); };
         // Try to restart daemon — with network recovery wait (sleep/wake 복구)
         m_daemonRequestCount = 0;
-        for (int retry = 0; retry < 5; ++retry) {
+        for (int retry = 0; retry < 5 && !halted(); ++retry) {
             if (startDaemon()) break;
+            if (halted()) break;
             // 네트워크 미복구 가능성 — 대기 후 재시도
             m_backend->log(QString("데몬 재시작 실패, %1초 후 재시도 (%2/5)...").arg(10 * (retry + 1)).arg(retry + 1), "warning", "twitter");
-            QThread::sleep(10 * (retry + 1));
+            for (int s = 0; s < 10 * (retry + 1) && !halted(); ++s) QThread::sleep(1);
         }
+        if (halted()) return QJsonObject{{"error", "stopped"}};
         if (!m_daemon || m_daemon->state() != QProcess::Running || !m_daemonReady) {
             return QJsonObject{{"error", "Daemon not available after retries"}};
         }
@@ -636,12 +667,20 @@ QJsonObject TwitterCollector::sendDaemonCommand(const QJsonObject &cmd, int time
     QByteArray buffer;
     QElapsedTimer timer;
     timer.start();
+    // ★ 멈춘 판은 답을 더 기다리지 않는다. 하나씩 받는 판은 [중지] 가 도우미를 내려 곧 깨어나지만(stopRun), 목록의 줄은 제 도우미를
+    //   쓰므로 답이 올 때까지(길게는 이 시간 제한까지) 그 자리를 쥐고 있었고, 앱을 끌 때는 10초 안에 끝나지 못할 수 있었다(검토 19회차)
+    const auto halted = [this]() {
+        if (!m_runFlag || m_runFlag->load()) return false;
+        stopDaemon();
+        return true;
+    };
 
     while (timer.elapsed() < timeoutMs) {
         int remaining = timeoutMs - static_cast<int>(timer.elapsed());
         if (remaining <= 0) break;
 
-        if (!m_daemon->waitForReadyRead(qMin(remaining, 5000))) {
+        if (!m_daemon->waitForReadyRead(qMin(remaining, 500))) {
+            if (halted()) return QJsonObject{{"error", "stopped"}};
             if (m_daemon->state() != QProcess::Running) {
                 m_backend->log("Daemon: process died", "error", "twitter");
                 stopDaemon();
@@ -714,7 +753,8 @@ QJsonObject TwitterCollector::sendDaemonCommand(const QJsonObject &cmd, int time
         int remaining = timeoutMs - static_cast<int>(timer.elapsed());
         if (remaining <= 0) break;
 
-        if (!m_daemon->waitForReadyRead(qMin(remaining, 5000))) {
+        if (!m_daemon->waitForReadyRead(qMin(remaining, 500))) {
+            if (halted()) return QJsonObject{{"error", "stopped"}};
             if (m_daemon->state() != QProcess::Running) {
                 m_backend->log("Daemon: process died while waiting for response", "error", "twitter");
                 stopDaemon();
@@ -998,9 +1038,45 @@ static QJsonObject defaultFeatures()
     return f;
 }
 
+// 응답 본문의 X 오류 번호들 — 200 이 아닌 답의 본문은 글자로 온다(twitter_daemon.py _api_reply)
+static QSet<int> xErrorCodes(const QJsonValue &body)
+{
+    const QJsonObject o = body.isString() ? QJsonDocument::fromJson(body.toString().toUtf8()).object() : body.toObject();
+    QSet<int> codes;
+    for (const auto &e : o["errors"].toArray())
+        if (const int code = e.toObject()["code"].toVariant().toInt()) codes.insert(code);
+    return codes;
+}
+
+// ★ 로그인이 거절돼도(401) '사용자를 찾을 수 없습니다 · 아이디를 확인해주세요' 라고 했다(검토 16회차) — 멀쩡한 대상의 아이디를 의심하게 하고
+//   죽은 로그인은 어디에도 말하지 않았다. 대상 · 로그인 · 요청 한도 · 회선의 문제를 갈라, 무엇을 해야 하는지 적는다.
+QString TwitterCollector::userLookupProblem(const QString &handle) const
+{
+    if (m_lastUserGone == QLatin1String("deleted")) return QString("없는 계정입니다: @%1 (지워졌거나 아이디가 바뀜)").arg(handle);
+    if (!m_lastUserGone.isEmpty()) return QString("볼 수 없는 계정입니다: @%1 (%2)").arg(handle, m_lastUserGone);
+
+    const int st = m_lastUserHttp;
+    const QString who = m_accountName.isEmpty() ? QStringLiteral("지금 쓰는 계정") : QStringLiteral("계정 '") + m_accountName + QLatin1Char('\'');
+    const auto has = [this](int code) { return m_lastUserCodes.contains(code); };
+    const QString relogin = QStringLiteral("Chrome 에서 그 계정으로 x.com 에 다시 로그인한 뒤 설정 → 계정 토큰 자동 추출 → Twitter 를 누르십시오");
+    if (has(326)) return QString("X 가 잠근 계정입니다(오류 326): %1 — x.com 에 로그인해 잠금을 푼 뒤 다시 시작하십시오").arg(who);
+    if (has(64)) return QString("X 가 정지한 계정입니다(오류 64): %1 — X 앱에서 계정 상태를 확인하십시오").arg(who);
+    if (st == 401 || has(32) || has(89))
+        return QString("X 가 로그인을 받아 주지 않습니다(HTTP %1): %2 — 대상 @%3 의 문제가 아닙니다. %4").arg(st).arg(who, handle, relogin);
+    if (st == 403)
+        return QString("X 가 요청을 거절했습니다(HTTP 403): %1 — 대상 @%2 의 문제가 아닙니다. 로그인이 끊겼으면 %3. 그래도 이러면 이 회선(프록시)이 막힌 것입니다")
+            .arg(who, handle, relogin);
+    if (st == 429) return QStringLiteral("X 의 요청 한도에 걸렸습니다 — 약 15분 뒤에 다시 시작하십시오");
+    if (st == 0) return QString("X 에 물어보지 못했습니다(@%1) — 인터넷 연결 · 프록시 · 트위터 도우미를 확인하십시오").arg(handle);
+    if (st == 200) return QString("X 가 @%1 의 정보를 주지 않았습니다 — 아이디를 확인하고, 맞으면 잠시 뒤에 다시 시작하십시오").arg(handle);
+    return QString("X 가 @%1 을(를) 묻는 말에 HTTP %2 로 답했습니다 — 잠시 뒤에 다시 시작하십시오").arg(handle).arg(st);
+}
+
 QJsonObject TwitterCollector::getUserByScreenName(const QString &screenName)
 {
     m_lastUserGone.clear();
+    m_lastUserHttp = 0;
+    m_lastUserCodes.clear();
     QJsonObject cmd;
     cmd["action"] = "user_by_screen_name";
     cmd["screen_name"] = screenName;
@@ -1049,10 +1125,13 @@ QJsonObject TwitterCollector::getUserByScreenName(const QString &screenName)
             }
         }
     }
+    m_lastUserHttp = status;
+    m_lastUserCodes = xErrorCodes(resp["body"]);
     if (status != 200) {
-        m_backend->log(QString("getUserByScreenName HTTP %1").arg(status), "error", "twitter");
+        const QString kind = status == 429 ? QStringLiteral("warning") : QStringLiteral("error");   // 한도는 기다리면 풀린다 — 오류로 세지 않는다
+        m_backend->log(QString("getUserByScreenName HTTP %1").arg(status), kind, "twitter");
         QString body = resp["body"].toString();
-        if (!body.isEmpty()) m_backend->log("Response: "+ body.left(300), "error", "twitter");
+        if (!body.isEmpty()) m_backend->log("Response: "+ body.left(300), kind, "twitter");
         return QJsonObject();
     }
 
@@ -1770,8 +1849,18 @@ static void _parseTimelineEntries(const QJsonArray &instructions, QJsonArray &re
     }
 }
 
+// ★ 200 인데 목록은 없고 errors 만 온 답(없는 번호 · 비공개 · X 쪽 장애)은 빈 목록이 아니다 — 예전에는 빈 쪽으로 읽어 '완료 0' 으로 끝났다
+static bool listPageRefused(HanishikiBackend *be, const QString &what, const QJsonObject &body, const QJsonArray &instructions)
+{
+    const QJsonArray errors = body["errors"].toArray();
+    if (!instructions.isEmpty() || errors.isEmpty()) return false;
+    be->log(QString("%1: X 가 목록 대신 오류를 주었습니다 — %2").arg(what, errors.first().toObject()["message"].toString().left(200)), "error", "twitter");
+    return true;
+}
+
 QPair<QJsonArray, QString> TwitterCollector::getHighlights(const QString &userId, const QString &cursor)
 {
+    m_lastPageShaped = false;
     QJsonObject cmd;
     cmd["action"] = "highlights";
     cmd["user_id"] = userId;
@@ -1791,6 +1880,8 @@ QPair<QJsonArray, QString> TwitterCollector::getHighlights(const QString &userId
     }
 
     QJsonArray instructions = xInstructions(resp["body"].toObject(), {"user", "user_result"});
+    if (listPageRefused(m_backend, QStringLiteral("하이라이트"), resp["body"].toObject(), instructions)) return {QJsonArray(), QStringLiteral("ERROR")};
+    m_lastPageShaped = !instructions.isEmpty();
     QJsonArray results;
     QString nextCursor;
     _parseTimelineEntries(instructions, results, nextCursor, false);
@@ -1799,6 +1890,7 @@ QPair<QJsonArray, QString> TwitterCollector::getHighlights(const QString &userId
 
 QPair<QJsonArray, QString> TwitterCollector::getFavoriters(const QString &tweetId, const QString &cursor)
 {
+    m_lastPageShaped = false;
     QJsonObject cmd;
     cmd["action"] = "favoriters";
     cmd["tweet_id"] = tweetId;
@@ -1818,6 +1910,8 @@ QPair<QJsonArray, QString> TwitterCollector::getFavoriters(const QString &tweetI
     }
 
     QJsonArray instructions = xInstructions(resp["body"].toObject(), {"favoriters_timeline", "liking_users_timeline"});
+    if (listPageRefused(m_backend, QStringLiteral("좋아요한 유저"), resp["body"].toObject(), instructions)) return {QJsonArray(), QStringLiteral("ERROR")};
+    m_lastPageShaped = !instructions.isEmpty();
     QJsonArray results;
     QString nextCursor;
     _parseTimelineEntries(instructions, results, nextCursor, true);
@@ -1826,6 +1920,7 @@ QPair<QJsonArray, QString> TwitterCollector::getFavoriters(const QString &tweetI
 
 QPair<QJsonArray, QString> TwitterCollector::getRetweeters(const QString &tweetId, const QString &cursor)
 {
+    m_lastPageShaped = false;
     QJsonObject cmd;
     cmd["action"] = "retweeters";
     cmd["tweet_id"] = tweetId;
@@ -1845,6 +1940,8 @@ QPair<QJsonArray, QString> TwitterCollector::getRetweeters(const QString &tweetI
     }
 
     QJsonArray instructions = xInstructions(resp["body"].toObject(), {"retweeters_timeline", "retweeted_by_timeline"});
+    if (listPageRefused(m_backend, QStringLiteral("리트윗한 유저"), resp["body"].toObject(), instructions)) return {QJsonArray(), QStringLiteral("ERROR")};
+    m_lastPageShaped = !instructions.isEmpty();
     QJsonArray results;
     QString nextCursor;
     _parseTimelineEntries(instructions, results, nextCursor, true);
@@ -1853,6 +1950,7 @@ QPair<QJsonArray, QString> TwitterCollector::getRetweeters(const QString &tweetI
 
 QPair<QJsonArray, QString> TwitterCollector::getListTweets(const QString &listId, const QString &cursor)
 {
+    m_lastPageShaped = false;
     QJsonObject cmd;
     cmd["action"] = "list_tweets";
     cmd["list_id"] = listId;
@@ -1874,6 +1972,8 @@ QPair<QJsonArray, QString> TwitterCollector::getListTweets(const QString &listId
     QJsonArray instructions = xInstructions(
         QJsonObject{{"data", resp["body"].toObject()["data"].toObject()["list"].toObject()}},
         {"tweets_timeline", "timeline"});
+    if (listPageRefused(m_backend, QStringLiteral("리스트"), resp["body"].toObject(), instructions)) return {QJsonArray(), QStringLiteral("ERROR")};
+    m_lastPageShaped = !instructions.isEmpty();
     QJsonArray results;
     QString nextCursor;
     _parseTimelineEntries(instructions, results, nextCursor, false);
@@ -1882,6 +1982,7 @@ QPair<QJsonArray, QString> TwitterCollector::getListTweets(const QString &listId
 
 QPair<QJsonArray, QString> TwitterCollector::getCommunityTweets(const QString &communityId, const QString &cursor)
 {
+    m_lastPageShaped = false;
     QJsonObject cmd;
     cmd["action"] = "community_tweets";
     cmd["community_id"] = communityId;
@@ -1895,12 +1996,15 @@ QPair<QJsonArray, QString> TwitterCollector::getCommunityTweets(const QString &c
     }
     int status = resp["status"].toInt();
     if (status == 429) return {QJsonArray(), "RATE_LIMITED"};
+    if (resp["_cause"].toString() == QLatin1String("op_gone")) return {QJsonArray(), QStringLiteral("GONE")};   // X 가 커뮤니티를 닫았다
     if (status != 200) {
         m_backend->log(QString("CommunityTweets HTTP %1").arg(status), "error", "twitter");
         return {QJsonArray(), QStringLiteral("ERROR")};
     }
 
     QJsonArray instructions = xInstructions(resp["body"].toObject(), {"communityResults", "community_results"});
+    if (listPageRefused(m_backend, QStringLiteral("커뮤니티"), resp["body"].toObject(), instructions)) return {QJsonArray(), QStringLiteral("ERROR")};
+    m_lastPageShaped = !instructions.isEmpty();
     QJsonArray results;
     QString nextCursor;
     _parseTimelineEntries(instructions, results, nextCursor, false);
@@ -1953,6 +2057,16 @@ static QJsonObject retweetedOf(const QJsonObject &tweet)
     if (rt.isEmpty()) rt = tweet["retweeted_status_result"].toObject()["result"].toObject();
     if (rt.contains("tweet")) rt = rt["tweet"].toObject();
     return rt;
+}
+// 글의 갈래 — 미디어 폴더(media/tweets · replies · reposts)를 정한다. 수집과 '새 트윗 확인' 이 같은 규칙을 쓴다(검토 15회차: 확인은 제 스레드의
+//   둘째 글을 tweets/ 에 받아, 다음 수집이 같은 그림을 replies/ 에 또 받았다)
+static QString tweetMediaKind(const QJsonObject &tweet)
+{
+    const QJsonObject legacy = xLegacy(tweet);
+    if (legacy.contains("retweeted_status_result") || !tweet["retweeted_status_result"].toObject()["result"].toObject().isEmpty())
+        return QStringLiteral("reposts");
+    if (!legacy["in_reply_to_status_id_str"].toString().isEmpty()) return QStringLiteral("replies");
+    return QStringLiteral("tweets");
 }
 // 인용한 글(껍질은 벗긴다)
 static QJsonObject quotedOf(const QJsonObject &tweet)
@@ -2042,6 +2156,9 @@ static bool exifDoneMarked(const QString &path)
 {
 #ifdef Q_OS_MACOS
     return getxattr(QFile::encodeName(path).constData(), kExifDoneXattr, nullptr, 0, 0, XATTR_NOFOLLOW) > 0;
+#elif defined(Q_OS_LINUX) && defined(__linux__)
+    // 리눅스에서 프로그램이 쓸 수 있는 속성은 이름이 'user.' 로 시작한다. 속성을 못 받는 디스크(exFAT)에서는 늘 '표시 없음' 이다
+    return ::getxattr(QFile::encodeName(path).constData(), QByteArray("user.").append(kExifDoneXattr).constData(), nullptr, 0) > 0;
 #else
     Q_UNUSED(path);
     return false;
@@ -2051,6 +2168,8 @@ static void markExifDone(const QString &path)
 {
 #ifdef Q_OS_MACOS
     setxattr(QFile::encodeName(path).constData(), kExifDoneXattr, "1", 1, 0, XATTR_NOFOLLOW);
+#elif defined(Q_OS_LINUX) && defined(__linux__)
+    (void)::setxattr(QFile::encodeName(path).constData(), QByteArray("user.").append(kExifDoneXattr).constData(), "1", 1, 0);
 #else
     Q_UNUSED(path);
 #endif
@@ -2101,6 +2220,10 @@ static QString readPathXattr(const QString &path, const char *name)
     char buf[2048];
     const ssize_t n = getxattr(QFile::encodeName(path).constData(), name, buf, sizeof(buf), 0, 0);
     return n > 0 ? QString::fromUtf8(buf, int(n)) : QString();
+#elif defined(Q_OS_LINUX) && defined(__linux__)
+    char buf[2048];
+    const ssize_t n = ::getxattr(QFile::encodeName(path).constData(), QByteArray("user.").append(name).constData(), buf, sizeof(buf));
+    return n > 0 ? QString::fromUtf8(buf, int(n)) : QString();
 #else
     Q_UNUSED(path); Q_UNUSED(name);
     return QString();
@@ -2111,6 +2234,9 @@ static void writePathXattr(const QString &path, const char *name, const QString 
 #ifdef Q_OS_MACOS
     const QByteArray v = value.toUtf8();
     setxattr(QFile::encodeName(path).constData(), name, v.constData(), size_t(v.size()), 0, 0);
+#elif defined(Q_OS_LINUX) && defined(__linux__)
+    const QByteArray v = value.toUtf8();
+    (void)::setxattr(QFile::encodeName(path).constData(), QByteArray("user.").append(name).constData(), v.constData(), size_t(v.size()), 0);
 #else
     Q_UNUSED(path); Q_UNUSED(name); Q_UNUSED(value);
 #endif
@@ -2805,6 +2931,7 @@ int TwitterCollector::saveExcelStreaming(const QString &saveDir, const QString &
                 for (int c = 1; c <= lastCol; ++c) rowData << existingDoc.read(r, c).toString();
                 // 지금 칸 수로 패딩 (아니포 21컬럼 · r55 까지의 30컬럼 호환 — 새 칸은 빈칸으로 두었다가 다시 받으면 채운다)
                 while (rowData.size() < nCols) rowData << "";
+                rowData[20] = ExcelWriter::mendLinkList(rowData[20]);   // media_urls — 옛 판은 주소 사이의 줄바꿈을 '%0A' 로 적었다
                 // 구분선/빈 행 건너뜀
                 if (rowData[0].startsWith("─") || rowData[0].startsWith("===")) continue;
                 if (rowData[0].trimmed().isEmpty()) continue;
@@ -2876,6 +3003,8 @@ int TwitterCollector::saveExcelStreaming(const QString &saveDir, const QString &
                 // 옛 좋아요 · 북마크 줄의 bookmark_count(7번 칸)는 값이 없어도 빈칸이 아니라 0 으로 적혀 있다 — 그것도 빈칸으로 본다
                 const bool blank = r[c].trimmed().isEmpty() || (c == 7 && r[c].trimmed() == QLatin1String("0"));
                 if (blank && !it->at(c).trimmed().isEmpty() && r[c] != it->at(c)) { r[c] = it->at(c); refilled = true; }
+                // 옛 판이 주소로 바꿔 적은 본문('https://…%0A…') — 다시 받은 온전한 글로(ExcelWriter.cpp 의 writeText 설명)
+                else if (!blank && ExcelWriter::mendCell(r[c], it->at(c))) refilled = true;
             }
         }
         if (r[1].trimmed().isEmpty() && reNumId.match(id).hasMatch()) {
@@ -2993,9 +3122,9 @@ int TwitterCollector::saveExcelStreaming(const QString &saveDir, const QString &
     return int(newRows.size());
 }
 
-void TwitterCollector::saveProfileExcel(const QString &saveDir, const QString &target)
+bool TwitterCollector::saveProfileExcel(const QString &saveDir, const QString &target)
 {
-    if (!m_profileBuffer || m_profileBuffer->count() == 0) return;
+    if (!m_profileBuffer || m_profileBuffer->count() == 0) return true;
 
     QString dateStr = Common::jstNow().toString("yyyyMMdd");
 
@@ -3045,7 +3174,7 @@ void TwitterCollector::saveProfileExcel(const QString &saveDir, const QString &t
 
     // 날짜 폴더 안에 Excel 저장
     QString filepath = profileDateDir + "/"+ target + "_profile.xlsx";
-    if (!writer.save(filepath)) return;
+    if (!writer.save(filepath)) return false;
 
     FileHelper::setDownloadMeta(filepath, "(\"https://x.com\", \"Hanishiki\")");
 
@@ -3077,6 +3206,7 @@ void TwitterCollector::saveProfileExcel(const QString &saveDir, const QString &t
             f.close();
         }
     }
+    return true;
 }
 
 // 계정을 idx 로 바꾼다 — 출구(프록시) · 토큰 · 데몬을 함께(r56: 레이트 리밋 · 정지 계정 · 남은 요청 0 이 함께 쓴다).
@@ -4105,9 +4235,9 @@ void TwitterCollector::collectThreadsAuto(const QJsonObject &config, const QStri
     }
 
     const QJsonArray accounts = config["accounts"].toArray();
-    int done = 0;
+    int done = 0, failed = 0;
     for (const QString &conv : convList) {
-        if (!isRunning) break;
+        if (!isRunning || m_subUserMissing) break;
         // 스레드의 첫 글 — 가장 오래된 자기-답글이 답한 이 사람의 글. 대화 뿌리가 남의 글(남에게 단 답글에 이어 쓴 스레드)이어도
         //   이 사람의 글에서 시작해 이 사람의 글만 담는다.
         const QString head = threadHead.value(conv).isEmpty() ? conv : threadHead.value(conv);
@@ -4123,8 +4253,13 @@ void TwitterCollector::collectThreadsAuto(const QJsonObject &config, const QStri
         tcfg["_subCall"] = true;
         tcfg["_threadAuthor"] = target;
         m_lastThreadClean = false;
-        collect(tcfg, isRunning);
-        done++;
+        {
+            // 스레드 하나를 읽지 못한 것은 판의 실패가 아니다 — 다 엮은 목록에 적지 않으므로 다음 판이 다시 엮는다. 몇 개인지는 아래에서 말한다
+            NestedRun one;
+            one.forgive();
+            collect(tcfg, isRunning);
+            if (one.failed()) ++failed; else ++done;
+        }
         if (m_lastThreadClean && isRunning) {
             threadsDone[conv] = QString::number(newestSelfReply.value(conv));
             if (!writeJsonFile(donePath, threadsDone))
@@ -4132,19 +4267,21 @@ void TwitterCollector::collectThreadsAuto(const QJsonObject &config, const QStri
         }
     }
     m_backend->log(QString("🧵 스레드 자동탐지 완료: %1개 재구성.").arg(done), "success", "twitter");
+    if (failed > 0 && isRunning) {
+        m_backend->log(QString("🧵 스레드 %1개는 엮지 못했습니다 — 다음 판에 다시 엮습니다").arg(failed), "warning", "twitter");
+        if (done == 0 || m_subUserMissing) m_backend->updateStats(0, 0, "오류", "twitter");   // 하나도 엮지 못했거나 대상을 놓쳤다 — '전체' 가 이름을 댄다
+    }
 }
 
 void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool> &isRunning)
 {
-    m_runFlag = &isRunning;
     // ★ 이 워커의 HttpClient 로 갈아 끼운다 — adoptHttpToCurrentThread 설명 참고.
     //   collect() 가 자기를 다시 부르는 경우(전체 모드의 하위 수집, 스레드 자동탐지)에도
     //   같은 워커라 그대로 맞다. m_http 는 downloadMedia() 에서만 꺼내 쓰므로 옛 포인터를
     //   쥐고 있는 곳이 없다.
     adoptHttpToCurrentThread();
-
-    // 중지 시 진행 중인 미디어 다운로드를 즉시 끊기 위해 HttpClient에 '진행 플래그' 연결
-    if (m_http) m_http->setRunFlag(&isRunning);
+    // 이 판의 깃발 — 중지하면 받던 미디어 · 도우미의 답을 기다리는 것도 바로 끊는다. 돌아갈 때 풀린다
+    const FlagLease flagLease(this, isRunning);
 
     QString target = config["target"].toString().replace("@", "");
     QString threadFocalId;  // 스레드 모드: 시작 트윗 ID
@@ -4189,15 +4326,46 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             id.remove(QRegularExpression("[^0-9]"));
             if (id.isEmpty()) id = "community";
             target = "community_"+ id;
+        } else if (_t != "thread") {
+            // ★ 예전엔 탭 · 일괄 창 · 内閣会에 프로필 주소를 넣으면 주소째 계정 이름으로 물었다(검토 19회차)
+            target = targetName(QStringLiteral("twitter"), rawTarget);
         }
     }
     QString savePath = config["path"].toString();
-    savePath.replace("~", QDir::homePath());
+    if (savePath.startsWith(QLatin1Char('~'))) savePath.replace(0, 1, QDir::homePath());   // 앞의 것만 — 이름에 '~' 가 든 폴더가 있다
+#ifdef Q_OS_LINUX
+    // 아이디는 대소문자를 가리지 않는데 우분투의 디스크는 가린다 — 'NASA' 로 받던 것을 'nasa' 로 넣으면 폴더가 둘로 갈려 처음부터 다시 받는다.
+    //   이미 있는 폴더의 이름을 쓴다(맥의 디스크에서는 같은 폴더다). 장부 · 진행 기록의 이름도 이것으로 짓는다
+    target = FileHelper::reuseExistingName(savePath + "/twitter", target);
+#endif
     QJsonArray accounts = config["accounts"].toArray();
     QString mode = config["mode"].toString("all");
 
     // "all"모드에서 재귀 호출 시 _subCall=true → 상태 초기화 건너뜀
     bool isSubCall = config["_subCall"].toBool(false);
+
+    // ★ 판(하위 판)의 끝은 모두 여기로 온다 — 까닭(why)이 없으면 '완료'(새것이 없어도), 있으면 그 줄을 적고 '오류'. 중지한 판은 백엔드가
+    //   '중단됨' 으로 적는다. 예전에는 갈래마다 따로 적어, 계정이 없거나 대상을 읽지 못한 판이 말없이 돌아가 '완료' 로 보였다(검토 16회차).
+    auto endRun = [&](int posts, int media, const QString &why = QString()) {
+        if (!why.isEmpty() && isRunning) m_backend->log(why, "error", "twitter");
+        m_backend->updateStats(posts, media, why.isEmpty() ? QStringLiteral("완료") : QStringLiteral("오류"), "twitter");
+        if (!isSubCall) stopDaemon();   // '전체' 의 하위 판은 데몬을 켜 둔 채 돌아간다(r56 — '전체' 설명)
+    };
+    // 엑셀에 적지 못한 줄이 남았다(saveExcelStreaming 은 실패하면 버퍼를 비우지 않는다) — 사람이 손을 써야 하므로 '완료' 가 아니다
+    auto unsavedWhy = [](int rows) {
+        return rows <= 0 ? QString()
+            : QString("%1개를 엑셀에 적지 못했습니다 — 그 파일이 열려 있으면 닫고 디스크에 빈 곳이 있는지 본 뒤 다시 시작하십시오(다시 받아 적습니다)").arg(rows);
+    };
+    // 목록 하나의 결말 — endRun 에 줄 까닭. cut = 목록의 끝을 보기 전에 끊겼다, got = 한 쪽이라도 받았다, unsaved = 엑셀에 적지 못한 줄 수
+    auto listWhy = [&](const QString &what, bool cut, bool got, int unsaved) {
+        if (!isRunning) return QString();
+        if (unsaved > 0) return unsavedWhy(unsaved);
+        if (cut && got) {
+            m_runCut = true;
+            m_backend->log(QString("%1: 목록이 중간에 끊겼습니다 — 받은 것은 저장했고, 다시 시작하면 나머지를 받습니다").arg(what), "warning", "twitter");
+        }
+        return cut && !got ? QString("%1: 목록을 받지 못했습니다 — 위의 오류를 본 뒤 다시 시작하십시오").arg(what) : QString();
+    };
     // 판이 끝나면 엑셀 줄 기억을 놓는다 — 수집기는 '새 트윗 확인' 때문에 다음 판까지 남아, 큰 계정이면 수백 MB 를 쥐고 있었다(검토)
     struct XlCacheRelease {
         TwitterCollector *c; bool on;
@@ -4208,6 +4376,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         // 새트윗 확인용 변수 초기화 (최상위 호출만)
         m_currentTarget = target;
         m_newestTweetId.clear();
+        setCheckSince(0);
         m_excelSaveFailed = false;
         m_xlCachePath.clear(); m_xlCacheRows.clear(); m_xlCacheSize = -1; m_xlCacheMtimeMs = 0;
         m_xlSinceSave.invalidate(); m_xlLastSaveCostMs = 0;
@@ -4255,7 +4424,15 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
     const int stopAfterKnown = qMax(0, config["stopAfterKnown"].toInt(0));
 
     if (accounts.isEmpty()) {
-        m_backend->log("Add account first", "error", "twitter");
+        endRun(0, 0, QStringLiteral("트위터 계정이 없습니다 — 계정을 먼저 추가하십시오"));
+        return;
+    }
+    if (config["type"].toString() == "thread" && threadFocalId.isEmpty()) {
+        endRun(0, 0, QStringLiteral("스레드의 글 주소(x.com/이름/status/번호)나 글 번호를 넣으십시오"));
+        return;
+    }
+    if (target.isEmpty() && !config["target"].toString().trimmed().isEmpty()) {
+        endRun(0, 0, QStringLiteral("대상 주소에 계정이 없습니다 — https://x.com/이름 이나 이름만 넣으십시오"));
         return;
     }
 
@@ -4323,8 +4500,10 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
     // 일부 타입은 유저 대신 트윗/리스트/커뮤니티 ID 기반이라 user lookup 생략
     QString _prelimType = config["type"].toString("tweets");
+    //   번호만 넣은 스레드도 — 이름을 모르므로 작성자는 첫 글에서 안다(예전엔 'thread_번호' 라는 계정을 찾다 끝났다)
     bool skipUserLookup = (_prelimType == "favoriters"|| _prelimType == "retweeters"||
-                           _prelimType == "list"|| _prelimType == "community");
+                           _prelimType == "list"|| _prelimType == "community"||
+                           (_prelimType == "thread" && target == "thread_"+ threadFocalId));
     // ★ 검색을 쓰는 종류면 데몬이 뜬 바로 뒤 이 계정의 X 상태를 묻는다(판마다 계정당 한 번 — 정지면 검색에서 뺀다, r56).
     //   다른 계정은 돌려 쓸 때 searchTweets 가 처음 묻는다.
     const bool wantAccountStatus = (_prelimType == "tweets" || _prelimType == "media" || _prelimType == "replies"
@@ -4333,25 +4512,31 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
     QJsonObject user;
     if (!skipUserLookup) {
         user = getUserByScreenName(target);
-        if (user.isEmpty() && !m_lastUserGone.isEmpty()) {
-            // ★ 없는 계정(r58) — 오류가 아니라 '없음' 으로 알린다. 대상 목록이 이 계정을 표시하고 다음 판부터 한동안 건너뛴다
-            //   (지워진 계정에 판마다 요청을 되풀이하지 않게). 계정이 돌아오면 다시 확인할 때 표시가 풀린다.
-            // ★ '전체' 의 하위 판은 표시하지 않는다(검토 r58) — 윗판이 이미 찾아 받은 계정을 하위 판의 한 번 빈 답으로 지우지 않게.
-            if (!isSubCall) m_backend->noteTrackGone(m_lastUserGone);
-            m_backend->log(QString("@%1 — %2 · 이 계정은 다음 판부터 한동안 건너뜁니다(대상 목록에 표시)")
-                               .arg(target, m_lastUserGone == "deleted" ? QStringLiteral("없는 계정") : QStringLiteral("볼 수 없는 계정(") + m_lastUserGone + ")"),
-                           "warning", "twitter");
-            m_backend->log("Complete.", "info", "twitter");
-            if (isSubCall) m_subUserMissing = true;
-            else stopDaemon();
-            return;
+        // 요청 한도 — 다른 단계처럼 계정을 돌리거나 풀릴 때까지 기다렸다 다시 묻는다(예전엔 '사용자를 찾을 수 없습니다' 로 끝났다)
+        for (int idx = 0; user.isEmpty() && m_lastUserHttp == 429 && isRunning; ) {
+            handleRateLimit(accounts, idx, isRunning);
+            if (isRunning) user = getUserByScreenName(target);
         }
         if (user.isEmpty()) {
-            m_backend->log("사용자를 찾을 수 없습니다: @"+ target, "error", "twitter");
-            m_backend->log("아이디를 확인해주세요.", "info", "twitter");
-            m_backend->log("Complete.", "info", "twitter");
-            if (isSubCall) m_subUserMissing = true;   // '전체' 가 다음 하위 판으로 가지 않게(예전 user2 확인)
-            else stopDaemon();
+            if (!isRunning) { endRun(0, 0); return; }   // 멈춘 판 — 찾지 못한 것이 아니다
+            const QString why = userLookupProblem(target);
+            if (isSubCall) {
+                // ★ '전체' 의 하위 판은 '없는 계정' 이라고 표시하지 않는다(검토 r58) — 윗판이 이미 찾아 받은 계정을 하위 판의 한 번 빈 답으로
+                //   지우지 않게. '전체' 는 다음 하위 판으로 가지 않고 끝낸다(예전 user2 확인).
+                m_subUserMissing = true;
+            } else if (!m_lastUserGone.isEmpty()) {
+                // ★ 없는 계정(r58) — 대상 목록이 이 계정을 표시하고 다음 판부터 한동안 건너뛴다(지워진 계정에 판마다 요청을 되풀이하지 않게).
+                //   계정이 돌아오면 다시 확인할 때 표시가 풀린다. 목록의 줄에서는 실패가 아니라 '없음' 이고, 한 대상만 시작한 판은 받은 것이
+                //   없으므로 '오류' 다.
+                m_backend->noteTrackGone(m_lastUserGone);
+                const RunTally *run = RunTally::here();
+                if (run && run->key.contains(QLatin1Char('#'))) {
+                    m_backend->log(why + QStringLiteral(" · 다음 판부터 한동안 건너뜁니다(대상 목록에 표시)"), "warning", "twitter");
+                    endRun(0, 0);
+                    return;
+                }
+            }
+            endRun(0, 0, why);
             return;
         }
     }
@@ -4359,7 +4544,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
     // 대상에 닿았다(r58) — 이 판으로 '없는 계정' 표시를 걷어도 된다는 확실한 표시
     if (!skipUserLookup && !user.isEmpty() && !isSubCall) m_backend->noteTrackReached();
     // ★ 우리 계정의 X 상태는 대상이 있는 것을 확인한 뒤에 묻는다(r58 — 없는 대상에 요청 하나를 덜 쓴다)
-    if (wantAccountStatus) checkAccountStatus(0);
+    if (wantAccountStatus) checkAccountStatus(m_activeAccountIdx);   // 위에서 한도로 계정을 돌렸으면 그 계정
 
     QJsonObject userLegacy = xUserLegacy(user);   // 2026-08 legacy 없는 모양도 채운다
     // 대상이 고정한 트윗 — 검색이 먼저 받아도 엑셀 종류 앞에 📌 가 붙게(standardTweetRow, r56)
@@ -4377,6 +4562,13 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         m_backend->log(QString("Tweets: %1 | Followers: %2 | Following: %3").arg(statusesCount).arg(followersCount).arg(followingCount), "info", "twitter");
     }
 
+    // 잠긴 계정의 글은 팔로우를 허락받은 로그인에만 보인다 — X 는 까닭 없이 빈 답만 준다. 받을 수 없는 것이 정상이므로 실패로 세지 않는다
+    auto lockedTarget = [&]() {
+        if (!isRunning || !userLegacy["protected"].toBool()) return false;
+        m_backend->log(QString("@%1 은(는) 잠긴 계정입니다 — 팔로우를 허락받은 계정으로만 글을 볼 수 있습니다").arg(target), "warning", "twitter");
+        return true;
+    };
+
     QString type = config["type"].toString("tweets");
 
     // ── ALL: 전체 수집 (트윗 + 답글 + 좋아요 + 리포스트 + 팔로워 + 팔로잉 + 프로필) ──
@@ -4384,9 +4576,14 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         m_backend->log("═══ 전체 수집 모드 ═══", "success", "twitter");
         m_spaceCardTweetUrls.clear();   // 이번 전체수집에서 발견할 스페이스 카드 트윗 누적용 초기화
 
+        // ★ 하위 판마다 NestedRun 으로 감싼다 — 그 끝('완료' · '오류')은 이 판의 끝이 아니다. 예전에는 트윗이 끝나자마자 '완료' 가 뜨고, 하나가
+        //   통째로 실패해도 '전체 수집 완료' 였다. 글 수는 장부가 같은 것끼리(트윗 · 답글 = _complete) 큰 쪽을, 다른 장부는 더해 보인다.
+        QStringList failedParts, cutParts;   // 통째로 실패한 것 · 도중에 끊긴 것 — 끝에 이름을 댄다
+
         // 1. Profile
-        m_backend->log("[1/7] 프로필 수집...", "info", "twitter");
+        m_backend->log("[1/8] 프로필 수집...", "info", "twitter");
         {
+            NestedRun part;
             QJsonObject subConfig = config;
             subConfig["type"] = QString("profile");
             // Inline profile save (skip daemon restart)
@@ -4443,7 +4640,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             QDir().mkpath(targetProfileDir);
 
             QString pProfilePath = targetProfileDir + "/"+ target + "_profile.xlsx";
-            writer.save(pProfilePath);
+            const bool saved = writer.save(pProfilePath);   // 실패한 까닭은 저장 쪽이 기록에 적는다
             FileHelper::setDownloadMeta(pProfilePath, QStringLiteral(APP_NAME_DISPLAY) + QStringLiteral(" Twitter"));
             // 프로필 사진(원본 먼저) · 배너 — 주소가 바뀌었을 때만 새로 받는다(saveProfileImage 설명)
             const auto dl = [this](const QString &u, const QString &f) { return downloadMedia(u, f); };
@@ -4452,14 +4649,10 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             QString bannerUrl = userLegacy["profile_banner_url"].toString();
             if (!bannerUrl.isEmpty())
                 saveProfileImage(targetProfileDir, QStringLiteral("banner"), bannerUrl, {bannerUrl + "/1500x500", bannerUrl}, dateTag, dl);
-            m_backend->log("프로필 완료 ", "success", "twitter");
+            if (saved) m_backend->log("프로필 완료 ", "success", "twitter");
+            else failedParts << QStringLiteral("프로필");
         }
         if (!isRunning) { stopDaemon(); return; }
-
-        // Helper lambda (unused — kept for reference)
-        auto runSubCollect = [&](const QString &subType, const QString &label, int step) {
-            m_backend->log(QString("[%1/8] %2 수집...").arg(step).arg(label), "info", "twitter");
-        };
 
         // Helper: "all"재귀 호출 시 _subCall=true → 상태 초기화 건너뜀
         // 하위 판(트윗 → 답글 …)이 같은 _complete 엑셀을 쓴다 — 답글 판이 방금 트윗 판이 받은 것을 '이미 받은' 으로 세어
@@ -4492,27 +4685,44 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         //   '전체' 가 어디서 돌아가든 마지막에 데몬을 끈다.
         m_subUserMissing = false;
         ScopeExit allDaemonStop{[this]() { stopDaemon(); }};
-        auto subAborted = [&]() { return !isRunning || m_subUserMissing; };
+        // 하위 판 하나 — false 면 더 갈 수 없다(중지했거나 대상을 다시 찾지 못했다)
+        auto runSub = [&](const QString &name, const QString &group, const QString &subType) {
+            NestedRun part(group);
+            m_runCut = false;
+            collect(makeSubConfig(subType), isRunning);
+            if (part.failed()) failedParts << name;
+            else if (m_runCut) cutParts << name;
+            return isRunning && !m_subUserMissing;
+        };
+        auto endAll = [&]() {
+            m_allKnownSnapshotSet = false;   // 이 '전체' 판의 찍어 둔 ID 는 여기까지만
+            if (failedParts.isEmpty()) {
+                if (isRunning && cutParts.isEmpty()) m_backend->log("═══ 전체 수집 완료! ═══", "success", "twitter");
+                else if (isRunning)
+                    m_backend->log(QString("전체 수집을 마쳤지만 끝까지 받지 못한 것이 있습니다: %1 — 다시 시작하면 나머지를 받습니다")
+                                       .arg(cutParts.join(QStringLiteral(" · "))), "warning", "twitter");
+                endRun(0, 0);
+                return;
+            }
+            if (m_subUserMissing) failedParts.last() += QStringLiteral("부터 그 뒤의 것 모두");
+            endRun(0, 0, QString("전체 수집에서 받지 못한 것: %1 — 위의 오류를 본 뒤 다시 시작하십시오").arg(failedParts.join(QStringLiteral(" · "))));
+        };
 
         // 2. Tweets
         m_backend->log("[2/8] 트윗 수집...", "info", "twitter");
-        collect(makeSubConfig("tweets"), isRunning);
-        if (subAborted()) return;
+        if (!runSub(QStringLiteral("트윗"), QStringLiteral("complete"), QStringLiteral("tweets"))) { endAll(); return; }
 
         // 3. Replies
         m_backend->log("[3/8] 답글 수집...", "info", "twitter");
-        collect(makeSubConfig("replies"), isRunning);
-        if (subAborted()) return;
+        if (!runSub(QStringLiteral("답글"), QStringLiteral("complete"), QStringLiteral("replies"))) { endAll(); return; }
 
         // 4. Likes
         m_backend->log("[4/8] 좋아요 수집...", "info", "twitter");
-        collect(makeSubConfig("likes"), isRunning);
-        if (subAborted()) return;
+        if (!runSub(QStringLiteral("좋아요"), QStringLiteral("likes"), QStringLiteral("likes"))) { endAll(); return; }
 
         // 5. Reposts
         m_backend->log("[5/8] 리포스트 수집...", "info", "twitter");
-        collect(makeSubConfig("reposts"), isRunning);
-        if (subAborted()) return;
+        if (!runSub(QStringLiteral("리포스트"), QStringLiteral("reposts"), QStringLiteral("reposts"))) { endAll(); return; }
 
         // ── 리포스트를 _complete.xlsx에도 추가 ──
         {
@@ -4552,6 +4762,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                     m_backend->log(QString("리포스트 %1개를 complete 파일에 추가...").arg(rpBuf.count()), "info", "twitter");
                     // 타임라인 표시를 적은 뒤에 넣는 리트윗이라도, 그 top 보다 새것은 다음 타임라인 걸음이 세지 않는다(top 아래는 이미 받아 둔 곳)
                     saveExcelStreaming(userDir, target, rpBuf, "tweets");
+                    if (rpBuf.count() > 0) failedParts << QStringLiteral("리포스트를 _complete 엑셀에 더하기");   // 저장에 실패하면 버퍼가 남는다
                 }
             }
         }
@@ -4559,36 +4770,42 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         // 6. Thread Comments (게시물 댓글)
         if (config["threadComments"].toBool(false)) {
             m_backend->log("[6/8] 게시물 댓글 수집...", "info", "twitter");
-            collect(makeSubConfig("thread_comments"), isRunning);
-            if (subAborted()) return;
+            if (!runSub(QStringLiteral("게시물 댓글"), QStringLiteral("comments"), QStringLiteral("thread_comments"))) { endAll(); return; }
         } else {
             m_backend->log("[6/8] 게시물 댓글 — 건너뜀 (체크박스 해제)", "info", "twitter");
         }
 
         // 7. Followers
         m_backend->log("[7/8] 팔로워 수집...", "info", "twitter");
-        collect(makeSubConfig("followers"), isRunning);
-        if (subAborted()) return;
+        if (!runSub(QStringLiteral("팔로워"), QString(), QStringLiteral("followers"))) { endAll(); return; }   // 사람 수는 글 수에 더하지 않는다
 
         // 8. Following
         m_backend->log("[8/8] 팔로잉 수집...", "info", "twitter");
-        collect(makeSubConfig("following"), isRunning);
+        if (!runSub(QStringLiteral("팔로잉"), QString(), QStringLiteral("following"))) { endAll(); return; }
 
         // 9. 🎙️ 스페이스 자동탐지 (타임라인에 공유된 스페이스 링크 → yt-dlp)
-        collectSpacesFromTimeline(config, target, userDir, isRunning);
+        //    녹화가 남은 것만 받아진다 — 못 받은 것은 그 줄에 적힐 뿐 판의 실패가 아니다
+        {
+            NestedRun part;
+            collectSpacesFromTimeline(config, target, userDir, isRunning);
+        }
 
         // 10. 🧵 스레드 자동탐지 (자기-답글 체인 루트 → thread 재구성)
-        collectThreadsAuto(config, target, userDir, isRunning);
+        {
+            NestedRun part;
+            collectThreadsAuto(config, target, userDir, isRunning);
+            if (part.failed()) failedParts << QStringLiteral("스레드");
+        }
+        if (!isRunning || m_subUserMissing) { endAll(); return; }
 
         // 11. 🔎 포스트 좁히기 자동 — '전체 시 좁히기 키워드'가 설정된 경우에만 실행.
         //     (키워드 없으면 step 2 의 from:user 전수 백필과 중복이므로 건너뜀)
         if (isRunning && !config["narrowQuery"].toString().trimmed().isEmpty()) {
             m_backend->log(QString("[자동] 🔎 포스트 좁히기: \"%1\"").arg(config["narrowQuery"].toString().trimmed()), "info", "twitter");
-            collect(makeSubConfig("narrow"), isRunning);
+            runSub(QStringLiteral("포스트 좁히기"), QStringLiteral("narrow"), QStringLiteral("narrow"));
         }
 
-        m_backend->log("═══ 전체 수집 완료! ═══", "success", "twitter");
-        m_allKnownSnapshotSet = false;   // 이 '전체' 판의 찍어 둔 ID 는 여기까지만
+        endAll();
         return;
     }
 
@@ -4779,6 +4996,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         const QString ffPath = userDir + "/"+ target + "_"+ type + ".xlsx";
         QList<QStringList> ffKeep;   // 합칠 기존 줄
         bool ffSkipSave = false;
+        bool ffSaved = false;
         if (allUsers.count() > 0 && ffPartial && QFile::exists(ffPath)) {
             QXlsx::Document old(ffPath);
             if (!old.isLoadPackage()) {
@@ -4845,14 +5063,15 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             writer.setColumnWidth(13, 50);  // Profile Image URL
             writer.setColumnWidth(14, 50);  // Banner URL
             for (const QStringList &cells : std::as_const(ffKeep)) writer.writeRow(row++, cells);   // 끊긴 판 — 기존 엑셀에만 있던 사람(위 설명)
-            writer.save(ffPath);
+            ffSaved = writer.save(ffPath);
             FileHelper::setDownloadMeta(ffPath, QStringLiteral(APP_NAME_DISPLAY) + QStringLiteral(" Twitter"));
-            m_backend->log("Excel 저장 완료", "success", "twitter");
+            if (ffSaved) m_backend->log("Excel 저장 완료", "success", "twitter");
         }
 
-        m_backend->log(QString("완료! %1: %2명").arg(type).arg(allUsers.count()), "success", "twitter");
-        m_backend->updateStats(allUsers.count(), 0, "완료", "twitter");
-        if (!isSubCall) stopDaemon();   // '전체' 의 하위 판은 데몬을 켜 둔 채 돌아간다(r56 — '전체' 설명)
+        const QString ffWhy = listWhy(type == "followers" ? QStringLiteral("팔로워") : QStringLiteral("팔로잉"), ffBroken, allUsers.count() > 0,
+                                      ffSaved ? 0 : allUsers.count());
+        if (ffWhy.isEmpty()) m_backend->log(QString("완료! %1: %2명").arg(type).arg(allUsers.count()), "success", "twitter");
+        endRun(allUsers.count(), 0, ffWhy);
         return;
     }
 
@@ -4903,16 +5122,17 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         writer.setColumnWidth(2, 60);
 
         // 날짜별 프로필 폴더에 저장 (덮어쓰기 방지)
+        bool profileSaved = false;
         {
             QString pdateStr = Common::jstToday().toString("yyyy-MM-dd");
             QString pDateDir = userDir + "/profiles/"+ pdateStr;
             QDir().mkpath(pDateDir);
             QString pPath2 = pDateDir + "/"+ target + "_profile.xlsx";
-            writer.save(pPath2);
+            profileSaved = writer.save(pPath2);
             FileHelper::setDownloadMeta(pPath2, QStringLiteral(APP_NAME_DISPLAY) + QStringLiteral(" Twitter"));
             // 프로필 Excel은 profiles/ 폴더 안에만 저장
         }
-        m_backend->log("프로필 저장 완료", "success", "twitter");
+        if (profileSaved) m_backend->log("프로필 저장 완료", "success", "twitter");
 
         // Download profile picture (날짜별 폴더)
         {
@@ -4936,8 +5156,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             }
         }
 
-        m_backend->updateStats(1, 0, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        endRun(1, 0, unsavedWhy(profileSaved ? 0 : 1));
         return;
     }
 
@@ -4955,8 +5174,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             && m_expectedUidTok == QString::fromLatin1(QCryptographicHash::hash(m_authToken.toUtf8(), QCryptographicHash::Sha256).toHex().left(16));
         if (uidTrusted && !userId.isEmpty() && userId != m_expectedUid) {
             m_backend->log(kLikesPrivate.arg(target) + " — 건너뜁니다", "warning", "twitter");
-            m_backend->updateStats(0, 0, "완료", "twitter");
-            if (!isSubCall) stopDaemon();
+            endRun(0, 0);   // 볼 수 없는 것이 정상이다 — 실패가 아니다
             return;
         }
 
@@ -5084,9 +5302,11 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             Common::putCleanWalkMark(userDir, walkKind);
         m_backend->noteTrackFresh(kr.fresh);
         if (kr.stopped) m_backend->noteTrackEarlyStop(kr.stopped);
-        m_backend->log(QString("완료! 좋아요: %1, 미디어: %2").arg(tweetCount).arg(mediaCount), "success", "twitter");
-        m_backend->updateStats(tweetCount, mediaCount, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        // 목록의 끝을 보기 전에 끊겼나(오류가 이어졌거나 빈 답만 왔다). 첫 쪽부터 빈 것은 남의 좋아요다 — 위에서 까닭을 적었다
+        const bool listCut = isRunning && hasMore && !kr.stopped && !capHit() && !(listPages == 0 && consecutiveEmptyLikes >= 5);
+        const QString why = listWhy(QStringLiteral("좋아요"), listCut, listPages > 0, collectedData.count());
+        if (why.isEmpty()) m_backend->log(QString("완료! 좋아요: %1, 미디어: %2").arg(tweetCount).arg(mediaCount), "success", "twitter");
+        endRun(tweetCount, mediaCount, why);
         return;
     }
 
@@ -5215,9 +5435,11 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             Common::putCleanWalkMark(userDir, walkKind);
         m_backend->noteTrackFresh(kr.fresh);
         if (kr.stopped) m_backend->noteTrackEarlyStop(kr.stopped);
-        m_backend->log(QString("완료! 북마크: %1, 미디어: %2").arg(tweetCount).arg(mediaCount), "success", "twitter");
-        m_backend->updateStats(tweetCount, mediaCount, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        // 첫 쪽부터 비었어도 제 모양이면 북마크가 정말 없는 것이다
+        const bool listCut = isRunning && hasMore && !kr.stopped && !capHit() && !(listPages == 0 && m_lastPageShaped);
+        const QString why = listWhy(QStringLiteral("북마크"), listCut, listPages > 0, collectedData.count());
+        if (why.isEmpty()) m_backend->log(QString("완료! 북마크: %1, 미디어: %2").arg(tweetCount).arg(mediaCount), "success", "twitter");
+        endRun(tweetCount, mediaCount, why);
         return;
     }
 
@@ -5400,7 +5622,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 collectedData.append(data);
             }
 
-            if (pastRange) break;
+            if (pastRange) { hasMore = false; break; }   // 고른 기간보다 오래된 글 — 볼 것은 다 봤다
             cursor = nextCursor;
             if (cursor.isEmpty()) hasMore = false;
             if (hasMore && !kr.stopped) { for (int w = 10; w > 0 && isRunning; --w) QThread::sleep(1); }
@@ -5435,9 +5657,11 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         m_backend->noteTrackFresh(kr.fresh);
         if (kr.stopped) m_backend->noteTrackEarlyStop(kr.stopped);
 
-        m_backend->log(QString("완료! 리포스트: %1, 미디어: %2").arg(tweetCount).arg(mediaCount), "success", "twitter");
-        m_backend->updateStats(tweetCount, mediaCount, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        const bool listCut = isRunning && hasMore && !kr.stopped && !capHit() && !(listPages == 0 && m_lastPageShaped);
+        if (listCut && listPages == 0 && consecutiveEmpty >= MAX_EMPTY && lockedTarget()) { endRun(0, 0); return; }
+        const QString why = listWhy(QStringLiteral("리포스트"), listCut, listPages > 0, collectedData.count());
+        if (why.isEmpty()) m_backend->log(QString("완료! 리포스트: %1, 미디어: %2").arg(tweetCount).arg(mediaCount), "success", "twitter");
+        endRun(tweetCount, mediaCount, why);
         return;
     }
 
@@ -5455,6 +5679,9 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         // Step 1: 유저의 모든 트윗 ID 수집 (reply_count > 0인 것만)
         m_backend->log("Phase 1: 댓글 있는 포스트 목록 수집...", "info", "twitter");
         QList<QPair<QString, int>> tweetIdsWithReplies;  // {tweetId, replyCount}
+        bool gotPosts = false, postsCut = false;   // 글 목록을 한 쪽이라도 받았나 · 끝을 보기 전에 끊겼나
+        bool postsHidden = false;                  // 오류도 없이 빈 답만 왔다(잠긴 계정)
+        bool commentsCut = false;                  // 댓글 단계를 오류로 멈췄나
         {
             QString cursor;
             bool hasMore = true;
@@ -5478,6 +5705,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                     continue;
                 }
                 consecutiveEmpty = 0;
+                gotPosts = true;
 
                 for (const auto &tweetVal : tweets) {
                     QJsonObject tweet = tweetVal.toObject();
@@ -5497,7 +5725,10 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 if (cursor.isEmpty()) hasMore = false;
                 if (hasMore) QThread::sleep(2);
             }
+            postsCut = isRunning && hasMore && !m_lastPageShaped;   // 제 모양으로 빈 쪽은 목록의 끝이다(X 는 끝에서 트윗 없는 쪽을 준다)
+            postsHidden = postsCut && !gotPosts && consecutiveEmpty >= 5;
         }
+        if (postsHidden && lockedTarget()) { endRun(0, 0); return; }
 
         int totalPosts = tweetIdsWithReplies.size();
         int expectedReplies = 0;
@@ -5582,7 +5813,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 if (hasMore) QThread::sleep(1);
             }
 
-            if (tcGaveUp) break;   // 같은 오류가 다음 글에서도 이어진다 — 받은 만큼 저장하고 다음 단계로
+            if (tcGaveUp) { commentsCut = true; break; }   // 같은 오류가 다음 글에서도 이어진다 — 받은 만큼 저장하고 다음 단계로
 
             // Progress log every 10 posts
             if ((postIdx + 1) % 10 == 0 || postIdx == totalPosts - 1) {
@@ -5600,12 +5831,13 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
         if (collectedData.count() > 0) {
             saveExcelStreaming(userDir, target, collectedData, "comments");
-            m_backend->log(QString("Excel 저장: %1_comments.xlsx").arg(target), "info", "twitter");
+            if (collectedData.count() == 0) m_backend->log(QString("Excel 저장: %1_comments.xlsx").arg(target), "info", "twitter");
         }
 
-        m_backend->log(QString("완료! 댓글: %1, 미디어: %2 (포스트 %3개 처리)").arg(commentCount).arg(mediaCount).arg(totalPosts), "success", "twitter");
-        m_backend->updateStats(commentCount, mediaCount, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        const QString why = listWhy(QStringLiteral("게시물 댓글"), postsCut || commentsCut, commentsCut ? commentCount > 0 : gotPosts, collectedData.count());
+        if (why.isEmpty())
+            m_backend->log(QString("완료! 댓글: %1, 미디어: %2 (포스트 %3개 처리)").arg(commentCount).arg(mediaCount).arg(totalPosts), "success", "twitter");
+        endRun(commentCount, mediaCount, why);
         return;
     }
 
@@ -5617,6 +5849,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
     // Period filter
     QDateTime sinceDate, untilDate;
+    const qint64 walkBegan = QDateTime::currentMSecsSinceEpoch();   // 기간 판 뒤의 '새 트윗 확인' 이 볼 자리(끝의 setCheckSince)
     if (mode == "period") {
         QString since = config["since"].toString();
         QString until = config["until"].toString();
@@ -5886,6 +6119,15 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
     //   그 뒤의 타임라인 단계가 지난번 가장 새 글을 만나도 마찬가지다 — 타임라인에는 답글이 없어, 검색이 놓친 새 답글을 메우지 못한다.
     bool newestLocked = false;
 
+    // ★ '새 트윗 확인' 이 볼 자리(끝의 setCheckSince) — 이번 판이 본 가장 새 글과, 이 판 앞에 이미 다 받아 둔 데(floor)로 정한다(검토 16회차 5).
+    //   예전엔 이번 판이 '새로 받은' 것 가운데 가장 새 글이었다: 위쪽이 다 받아 둔 글이고 최대 수만큼 옛 글만 받은 판 뒤에는 받아 둔 글을
+    //   새 트윗으로 세었고, 새로 받은 것이 없는 판 뒤에는 옛 자리로 돌아가거나 '아직 수집된 트윗이 없습니다' 였다.
+    qulonglong seenTop = 0;                                       // 이번 판에 본 가장 새 글(받아 둔 것도 · 고정 글은 빼고)
+    qulonglong floorId = prevNewestBoundary.toULongLong();        // 진행 기록 — '이보다 새 것은 다 받았다'
+    const bool floorByLedger = floorId == 0;                      // 기록이 없으면(검색에 안 보이는 계정) 엑셀의 가장 새 글
+    if (floorByLedger) for (const QString &id : std::as_const(collectedIds)) floorId = qMax(floorId, id.toULongLong());
+    bool metLedgerTop = floorId == 0;                             // 맨 위에서 내려오며 그 글(이하)을 만났나
+
     // Helper: progress 파일 저장 — oldest/newest 둘 다 누적
     //   기존 파일에 이미 newestDate가 있으면 그보다 새로운 것만 갱신 (newer wins)
     //   기존 oldestDate가 있으면 그보다 오래된 것만 갱신 (older wins)
@@ -6005,6 +6247,10 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             if (forwardScan && !reachedPrevNewest && !newestLocked && !pinnedItem && !tweetId.isEmpty()
                 && tweetId.toLongLong() <= prevNewestBoundary.toLongLong())
                 reachedPrevNewest = true;
+            if (const qulonglong id = pinnedItem ? 0 : tweetId.toULongLong()) {
+                seenTop = qMax(seenTop, id);
+                if (floorByLedger && forwardScan && !newestLocked && id <= floorId) metLedgerTop = true;
+            }
 
             // 가장 새 활동 — 받아 둔 것이든 새것이든(뜸한 계정 판정). 스노플레이크 ID: (id >> 22) + 1288834974657 ms
             if (const qint64 idNum = tweetId.toLongLong(); idNum > 0)
@@ -6100,10 +6346,8 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             m_backend->updateStats(tweetCount, mediaCount, "수집 중...", "twitter");
 
             // Download media (타입별 폴더 분리: tweets/replies/reposts)
-            QString tweetMediaDir;
-            if (isRetweet) tweetMediaDir = mediaDir + "/reposts";
-            else if (isReply) tweetMediaDir = mediaDir + "/replies";
-            else tweetMediaDir = mediaDir + "/tweets";
+            const QString mediaKind = tweetMediaKind(tweet);
+            const QString tweetMediaDir = mediaDir + "/" + mediaKind;
             QDir().mkpath(tweetMediaDir);
             const int mfBefore = m_mediaFailures;
             int newMedia = downloadTweetMedia(tweet, tweetMediaDir, tweetCount);
@@ -6112,8 +6356,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             if (m_mediaFailures > mfBefore) {
                 QString origId = xLegacy(rtResult)["id_str"].toString();
                 if (origId.isEmpty()) origId = rtResult["rest_id"].toString();
-                noteMediaFailure(tweetId, isRetweet ? origId : QString(),
-                                 isRetweet ? QStringLiteral("reposts") : isReply ? QStringLiteral("replies") : QStringLiteral("tweets"));
+                noteMediaFailure(tweetId, isRetweet ? origId : QString(), mediaKind);
             }
             if (isReply) m_runReplyIds << tweetId;   // Phase 4(대화 미디어)가 읽는다 — 저장이 버퍼를 비워도 남게(r56, F10)
 
@@ -6196,16 +6439,20 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                        fixed > 0 ? "success" : "info", "twitter");
     }
 
+    // 스레드 · 하이라이트 · 리스트 · 커뮤니티의 저장 — 이 갈래들만 '엑셀' 체크박스를 따른다
+    auto saveTypeLedger = [&]() {
+        if (!m_saveExcel || collectedData.count() == 0) return;
+        saveExcelStreaming(userDir, target, collectedData, excelSuffix);
+        if (collectedData.count() == 0)
+            m_backend->log(QString("Excel 저장: %1_%2.xlsx").arg(target, excelSuffix), "info", "twitter");
+    };
+    auto unsavedRows = [&]() { return m_saveExcel ? collectedData.count() : 0; };
+
     // ══════════════════════════════════════════════════════════════
     // 스레드 수집 모드 — 단일 트윗 URL에서 시작해서 동일 작성자의 연결된
     //  대화 전체를 수집 (선조 체인 + focal + 본인 답글 / 스레드)
     // ══════════════════════════════════════════════════════════════
     if (type == "thread") {
-        if (threadFocalId.isEmpty()) {
-            m_backend->log("스레드 URL 또는 트윗 ID를 입력해주세요", "error", "twitter");
-            if (!isSubCall) stopDaemon();
-            return;
-        }
         m_backend->log(QString("스레드 수집: focal=%1").arg(threadFocalId), "info", "twitter");
         m_lastThreadClean = false;
         bool threadClean = true;   // 오류 · 중지 없이 다 봤나(m_lastThreadClean)
@@ -6236,16 +6483,23 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             const bool otherAuthor = !wantAuthor.isEmpty() && !threadAuthorScreen.isEmpty()
                                      && threadAuthorScreen.compare(wantAuthor, Qt::CaseInsensitive) != 0;
             if (threadAuthorId.isEmpty() || otherAuthor) {
+                QString why;
                 if (otherAuthor) {
                     m_backend->log(QString("스레드 첫 글이 @%1 의 글이 아닙니다(@%2) — 건너뜁니다").arg(wantAuthor, threadAuthorScreen), "info", "twitter");
                     m_lastThreadClean = true;   // 다시 엮을 것이 없다
                 } else if (st == QLatin1String("GONE")) {
-                    m_backend->log(QString("스레드 첫 글(%1)이 지워졌거나 볼 수 없습니다 — 건너뜁니다").arg(threadFocalId), "warning", "twitter");
+                    why = QString("스레드 첫 글(%1)이 지워졌거나 볼 수 없습니다").arg(threadFocalId);
                     m_lastThreadClean = true;   // 다시 물어도 같다
-                } else if (isRunning) {
-                    m_backend->log(QString("스레드 첫 글(%1)을 읽지 못했습니다 — 잠시 뒤 다시 해 주세요").arg(threadFocalId), "warning", "twitter");
+                } else {
+                    why = QString("스레드 첫 글(%1)을 읽지 못했습니다 — 잠시 뒤 다시 시작하십시오").arg(threadFocalId);
                 }
-                if (!isSubCall) stopDaemon();
+                if (isSubCall && !why.isEmpty()) {
+                    // 자동탐지가 부른 것 — 지워진 글은 건너뛸 뿐이고, 읽지 못한 것은 부른 쪽이 몇 개인지 세어 말한다
+                    if (isRunning) m_backend->log(why, "warning", "twitter");
+                    m_backend->updateStats(0, 0, m_lastThreadClean ? "완료" : "오류", "twitter");
+                    return;
+                }
+                endRun(0, 0, why);
                 return;
             }
             threadTweets.append(focal);
@@ -6338,15 +6592,15 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         }
 
         // Excel 저장
-        if (m_saveExcel && collectedData.count() > 0) {
-            saveExcelStreaming(userDir, target, collectedData, excelSuffix);
-            m_backend->log(QString("Excel 저장: %1_%2.xlsx").arg(target, excelSuffix), "info", "twitter");
-        }
+        saveTypeLedger();
+        if (unsavedRows() > 0) m_lastThreadClean = false;   // 다 엮은 것으로 적으면 적지 못한 줄이 영영 빠진다
 
-        m_backend->log(QString("완료! 트윗: %1, 미디어: %2").arg(tweetCount).arg(mediaCount),
-                       "success", "twitter");
-        m_backend->updateStats(tweetCount, mediaCount, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        if (unsavedRows() == 0)
+            m_backend->log(QString("완료! 트윗: %1, 미디어: %2").arg(tweetCount).arg(mediaCount),
+                           "success", "twitter");
+        if (!threadClean && isRunning)
+            m_backend->log("스레드를 끝까지 읽지 못했습니다 — 다시 시작하면 나머지를 받습니다", "warning", "twitter");
+        endRun(tweetCount, mediaCount, unsavedWhy(unsavedRows()));
         return;
     }
 
@@ -6360,6 +6614,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
         QString hCursor;
         int hEmptyPages = 0;
+        bool gotPage = false, cut = false;   // 제 모양인 쪽을 받았나 · 오류로 끊겼나
         int listErr = 0;   // 이어진 API 오류(listErrorGiveUp)
         while (isRunning && !capReached()) {
             auto [batch, nextCursor] = getHighlights(userId, hCursor);
@@ -6368,10 +6623,11 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 continue;
             }
             if (nextCursor == "ERROR") {
-                if (listErrorGiveUp(m_backend, listErr, QStringLiteral("하이라이트"), isRunning)) break;
+                if (listErrorGiveUp(m_backend, listErr, QStringLiteral("하이라이트"), isRunning)) { cut = true; break; }
                 continue;
             }
             listErr = 0;
+            if (m_lastPageShaped) gotPage = true;
             if (batch.isEmpty()) {
                 if (++hEmptyPages >= 2) break;
             } else {
@@ -6383,14 +6639,14 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             QThread::sleep(1);
         }
 
-        if (m_saveExcel && collectedData.count() > 0) {
-            saveExcelStreaming(userDir, target, collectedData, excelSuffix);
-            m_backend->log(QString("Excel 저장: %1_%2.xlsx").arg(target, excelSuffix), "info", "twitter");
-        }
-        m_backend->log(QString("완료! 하이라이트: %1, 미디어: %2").arg(tweetCount).arg(mediaCount),
-                       "success", "twitter");
-        m_backend->updateStats(tweetCount, mediaCount, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        saveTypeLedger();
+        // 하이라이트를 쓰지 않는 계정은 목록 자체가 없다 — 오류가 아니다
+        if (!gotPage && !cut && isRunning && !lockedTarget())
+            m_backend->log(QString("@%1 의 하이라이트가 없습니다").arg(target), "info", "twitter");
+        const QString why = listWhy(QStringLiteral("하이라이트"), cut, gotPage, unsavedRows());
+        if (why.isEmpty()) m_backend->log(QString("완료! 하이라이트: %1, 미디어: %2").arg(tweetCount).arg(mediaCount),
+                                          "success", "twitter");
+        endRun(tweetCount, mediaCount, why);
         return;
     }
 
@@ -6409,8 +6665,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 focalId = config["target"].toString().trimmed();
         }
         if (focalId.isEmpty()) {
-            m_backend->log("트윗 URL 또는 ID를 입력하세요", "error", "twitter");
-            if (!isSubCall) stopDaemon();
+            endRun(0, 0, QStringLiteral("글 주소(x.com/이름/status/번호)나 글 번호를 넣으십시오"));
             return;
         }
 
@@ -6420,6 +6675,8 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
         QJsonArray users;
         QString uCursor;
+        bool gotPage = false, cut = false, unsaved = false;
+        int listErr = 0, uEmpty = 0;
         while (isRunning && !(maxCount > 0 && users.size() >= maxCount)) {
             auto [batch, nextCursor] =
                 (type == "favoriters") ? getFavoriters(focalId, uCursor)
@@ -6428,12 +6685,15 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 handleRateLimit(accounts, currentAccountIdx, isRunning);
                 continue;
             }
-            if (nextCursor == "ERROR") {
-                m_backend->log(action + "에러 — 5초 후 재시도", "warning", "twitter");
-                for (int s = 5; s > 0 && isRunning; --s) QThread::sleep(1);
+            if (nextCursor == "ERROR") {   // ★ 예전엔 몇 번이든 다시 물어, 지워진 글이면 중지할 때까지 끝나지 않았다
+                if (listErrorGiveUp(m_backend, listErr, action + QStringLiteral(" 유저"), isRunning)) { cut = true; break; }
                 continue;
             }
-            if (batch.isEmpty() && nextCursor.isEmpty()) break;
+            listErr = 0;
+            if (m_lastPageShaped) gotPage = true;
+            // ★ 빈 쪽에도 다음 자리(커서)가 온다 — 예전엔 그 커서를 따라 빈 쪽을 끝없이 돌았다
+            if (!batch.isEmpty()) uEmpty = 0;
+            else if (++uEmpty >= 2 || nextCursor.isEmpty()) break;
             for (const auto &u : batch) users.append(u);
             m_backend->log(QString("%1: %2명").arg(action).arg(users.size()), "info", "twitter");
             m_backend->updateStats(users.size(), 0, "수집 중...", "twitter");
@@ -6444,7 +6704,34 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         while (maxCount > 0 && users.size() > maxCount) users.removeLast();   // 페이지째 받아 넘친 만큼
 
         // 유저 리스트를 Excel 로 저장 (간단 포맷)
-        if (m_saveExcel && !users.isEmpty()) {
+        // ★ 끝까지 받지 못한 판(오류 · 중지 · 최대 수)은 팔로워처럼 기존 엑셀과 합친다 — 덮어쓰면 앞서 끝까지 받은 명단이 몇 쪽으로 줄었다(검토 18회차)
+        const QString outPath = userDir + "/"+ target + "_"+ excelSuffix + ".xlsx";
+        const bool partial = cut || !isRunning || (maxCount > 0 && users.size() >= maxCount);
+        QList<QStringList> keep;
+        bool unreadable = false;
+        if (m_saveExcel && !users.isEmpty() && partial && QFile::exists(outPath)) {
+            QXlsx::Document old(outPath);
+            if (!old.isLoadPackage()) {
+                unreadable = true;
+                m_backend->log(QString("%1 유저를 끝까지 받지 못했고 기존 엑셀도 읽지 못해 저장하지 않습니다(기존 파일은 그대로): %2").arg(action, outPath), "error", "twitter");
+            } else {
+                QSet<QString> now;
+                for (const QJsonValue &uv : std::as_const(users)) now.insert(uv.toObject()["rest_id"].toString());
+                const int lastRow = old.dimension().lastRow();
+                for (int r = 2; r <= lastRow; ++r) {
+                    const QString id = old.read(r, 1).toString().trimmed();
+                    if (id.isEmpty() || now.contains(id)) continue;
+                    QStringList cells;
+                    for (int c = 1; c <= 12; ++c) cells << old.read(r, c).toString();
+                    keep << cells;
+                }
+                if (!keep.isEmpty())
+                    m_backend->log(QString("%1 유저를 끝까지 받지 못했습니다 — 기존 엑셀의 %2명은 그대로 두고 새로 받은 %3명을 합칩니다")
+                                       .arg(action).arg(keep.size()).arg(users.size()), "warning", "twitter");
+            }
+        }
+        if (unreadable) unsaved = true;
+        else if (m_saveExcel && !users.isEmpty()) {
             ExcelWriter writer;
             QStringList headers = {"rest_id", "screen_name", "name", "followers",
                                    "following", "tweets", "verified", "description",
@@ -6469,15 +6756,18 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                   << l["profile_image_url_https"].toString();
                 writer.writeRow(row++, r);
             }
-            QString outPath = userDir + "/"+ target + "_"+ excelSuffix + ".xlsx";
-            writer.save(outPath);
-            m_backend->log(QString("Excel 저장: %1_%2.xlsx (%3명)")
-                .arg(target, excelSuffix).arg(users.size()), "info", "twitter");
+            for (const QStringList &cells : std::as_const(keep)) writer.writeRow(row++, cells);
+            unsaved = !writer.save(outPath);
+            if (!unsaved) m_backend->log(QString("Excel 저장: %1_%2.xlsx (%3명)")
+                .arg(target, excelSuffix).arg(users.size() + keep.size()), "info", "twitter");
         }
-        m_backend->log(QString("완료! %1: %2명").arg(action).arg(users.size()),
-                       "success", "twitter");
-        m_backend->updateStats(users.size(), 0, "완료", "twitter");
-        if (!isSubCall) stopDaemon();
+        QString why = listWhy(action + QStringLiteral(" 유저"), cut, gotPage, unsaved ? int(users.size()) : 0);
+        if (why.isEmpty() && isRunning && !gotPage)
+            why = type == "favoriters" ? QString("글 %1 의 좋아요한 유저를 볼 수 없습니다 — 글 번호를 확인하십시오. X 는 글쓴이 본인에게만 이 목록을 보여 줍니다").arg(focalId)
+                                       : QString("글 %1 의 리트윗한 유저를 볼 수 없습니다 — 글 번호를 확인하십시오(지워졌거나 잠긴 계정의 글일 수 있습니다)").arg(focalId);
+        if (why.isEmpty()) m_backend->log(QString("완료! %1: %2명").arg(action).arg(users.size()),
+                                          "success", "twitter");
+        endRun(users.size(), 0, why);
         return;
     }
 
@@ -6489,9 +6779,8 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         QRegularExpression rx(R"(/i/lists/(\d+))");
         auto mm = rx.match(listId);
         if (mm.hasMatch()) listId = mm.captured(1);
-        if (listId.isEmpty()) {
-            m_backend->log("리스트 ID 또는 URL을 입력하세요", "error", "twitter");
-            if (!isSubCall) stopDaemon();
+        if (!QRegularExpression("^\\d+$").match(listId).hasMatch()) {   // 번호가 아닌 것을 물으면 X 는 까닭 없는 오류만 준다
+            endRun(0, 0, QStringLiteral("리스트 주소(x.com/i/lists/번호)나 번호를 넣으십시오"));
             return;
         }
         excelSuffix = "list_"+ listId;
@@ -6499,25 +6788,29 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
         QString lCursor;
         int lEmpty = 0;
+        bool gotPage = false, cut = false;
         int listErr = 0;   // 이어진 API 오류(listErrorGiveUp)
         while (isRunning && !capReached()) {
             auto [batch, nextCursor] = getListTweets(listId, lCursor);
             if (nextCursor == "RATE_LIMITED") { handleRateLimit(accounts, currentAccountIdx, isRunning); continue; }
             if (nextCursor == "ERROR") {
-                if (listErrorGiveUp(m_backend, listErr, QStringLiteral("리스트"), isRunning)) break;
+                if (listErrorGiveUp(m_backend, listErr, QStringLiteral("리스트"), isRunning)) { cut = true; break; }
                 continue;
             }
             listErr = 0;
+            if (m_lastPageShaped) gotPage = true;
             if (batch.isEmpty()) { if (++lEmpty >= 2) break; } else { lEmpty = 0; }
             processTweetBatch(batch);
             if (nextCursor.isEmpty()) break;
             lCursor = nextCursor;
             QThread::sleep(1);
         }
-        if (m_saveExcel && collectedData.count() > 0)
-            saveExcelStreaming(userDir, target, collectedData, excelSuffix);
-        m_backend->log(QString("완료! 리스트 트윗: %1").arg(tweetCount), "success", "twitter");
-        if (!isSubCall) stopDaemon();
+        saveTypeLedger();
+        QString why = listWhy(QStringLiteral("리스트"), cut, gotPage, unsavedRows());
+        if (why.isEmpty() && isRunning && !gotPage)
+            why = QString("리스트 %1 을(를) 볼 수 없습니다 — 번호를 확인하십시오(비공개이거나 지워졌을 수 있습니다)").arg(listId);
+        if (why.isEmpty()) m_backend->log(QString("완료! 리스트 트윗: %1").arg(tweetCount), "success", "twitter");
+        endRun(tweetCount, mediaCount, why);
         return;
     }
 
@@ -6529,9 +6822,8 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
         QRegularExpression rx(R"(/i/communities/(\d+))");
         auto mm = rx.match(commId);
         if (mm.hasMatch()) commId = mm.captured(1);
-        if (commId.isEmpty()) {
-            m_backend->log("커뮤니티 ID 또는 URL을 입력하세요", "error", "twitter");
-            if (!isSubCall) stopDaemon();
+        if (!QRegularExpression("^\\d+$").match(commId).hasMatch()) {   // 리스트와 같다
+            endRun(0, 0, QStringLiteral("커뮤니티 주소(x.com/i/communities/번호)나 번호를 넣으십시오"));
             return;
         }
         excelSuffix = "community_"+ commId;
@@ -6539,26 +6831,33 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
 
         QString cCursor;
         int cEmpty = 0;
+        bool gotPage = false, cut = false, gone = false;
         int cErr = 0;   // ★ 오류가 끝없이 이어지면(서명·해시 문제는 기다려도 안 풀린다) 5번째에 멈춘다
         while (isRunning && !capReached()) {
             auto [batch, nextCursor] = getCommunityTweets(commId, cCursor);
             if (nextCursor == "RATE_LIMITED") { handleRateLimit(accounts, currentAccountIdx, isRunning); continue; }
+            if (nextCursor == "GONE") { gone = true; break; }
             if (nextCursor == "ERROR") {
-                if (++cErr >= 5) { m_backend->log("API 오류가 5번 이어졌습니다 — 커뮤니티 수집을 멈춥니다", "error", "twitter"); break; }
+                if (++cErr >= 5) { m_backend->log("API 오류가 5번 이어졌습니다 — 커뮤니티 수집을 멈춥니다", "error", "twitter"); cut = true; break; }
                 for (int s = 5; s > 0 && isRunning; --s) QThread::sleep(1);
                 continue;
             }
             cErr = 0;
+            if (m_lastPageShaped) gotPage = true;
             if (batch.isEmpty()) { if (++cEmpty >= 2) break; } else { cEmpty = 0; }
             processTweetBatch(batch);
             if (nextCursor.isEmpty()) break;
             cCursor = nextCursor;
             QThread::sleep(1);
         }
-        if (m_saveExcel && collectedData.count() > 0)
-            saveExcelStreaming(userDir, target, collectedData, excelSuffix);
-        m_backend->log(QString("완료! 커뮤니티 트윗: %1").arg(tweetCount), "success", "twitter");
-        if (!isSubCall) stopDaemon();
+        saveTypeLedger();
+        QString why = listWhy(QStringLiteral("커뮤니티"), cut, gotPage, unsavedRows());
+        if (gone && !gotPage)
+            why = QStringLiteral("X 가 커뮤니티를 닫아(2026년 5월) 글 목록을 더는 주지 않습니다 — 받을 수 없습니다");
+        if (why.isEmpty() && isRunning && !gotPage)
+            why = QString("커뮤니티 %1 을(를) 볼 수 없습니다 — 번호를 확인하십시오(비공개이거나 지워졌을 수 있습니다)").arg(commId);
+        if (why.isEmpty()) m_backend->log(QString("완료! 커뮤니티 트윗: %1").arg(tweetCount), "success", "twitter");
+        endRun(tweetCount, mediaCount, why);
         return;
     }
 
@@ -6595,6 +6894,9 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
     //   '계정이 바뀐 걸음' 가드는 보는 눈이 섞인 걸음만 막아야 한다. 첫 쪽을 받기도 전에 정지 계정을 건너뛴 것은 한 계정으로만 본 걸음이다
     //   (첫 계정이 정지면 판마다 첫 검색에서 바꾸게 되어, 비공개 대상은 공백을 못 건너고 바닥 표시도 영영 적지 못했다).
     bool searchGotShaped = false;
+    // 타임라인의 같은 셈 — 이 판의 결말을 정한다(끝의 설명). cut = 오류 · 모양 없는 답으로 끊겼다, hidden = 첫 쪽부터 오류도 없이 빈 답만 왔다(잠긴 계정)
+    bool timelineShaped = false, timelineCut = false, timelineHidden = false;
+    bool timelineWhole = false;      // 맨 위부터 목록의 끝(또는 받아 둔 데)까지 내려왔다 — '새 트윗 확인' 이 볼 자리를 정한다
     int suspendRotationsBeforeData = 0;
     bool periodRtEmpty = false;      // 기간 판의 리트윗 걸음이 하나도 못 찾았다 — 기간 타임라인이 타임라인으로 받아 본다(A9)
     auto searchSuspendedGiveUp = [&]() -> bool {
@@ -6658,7 +6960,10 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             if (nextCursor == "RATE_LIMITED") { handleRateLimit(accounts, currentAccountIdx, isRunning); continue; }
             if (nextCursor == "SUSPENDED") { if (searchSuspendedGiveUp()) break; continue; }
             if (nextCursor == "ERROR") { if (searchErrorGiveUp()) break; continue; }
+            // 모양 없는 빈 쪽(errors 만 든 200)은 '그런 글이 없다' 가 아니라 오류다(다른 검색 걸음과 같다 — 예전엔 0개 완료로 끝났다)
+            if (tweets.isEmpty() && !m_lastPageShaped) { if (searchErrorGiveUp()) break; continue; }
             searchErrStreak = 0;
+            searchGotShaped = true;
             if (tweets.isEmpty()) break;
             processTweetBatch(tweets);
             pages++;
@@ -7397,6 +7702,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             if (nextCursor == "ERROR") {
                 if (++tlErr >= 5) {
                     m_backend->log("API 오류가 5번 이어졌습니다 — 기간 타임라인을 멈춥니다", "error", "twitter");
+                    timelineCut = true;
                     break;
                 }
                 m_backend->log(QString("API 오류 — 5초 후 재시도 (%1/5)").arg(tlErr), "warning", "twitter");
@@ -7404,8 +7710,9 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 continue;
             }
             tlErr = 0;
+            if (m_lastPageShaped) timelineShaped = true;
             if (tweets.isEmpty()) {   // 목록 끝은 트윗 없이 커서만 든 쪽이다(Phase 2 와 같다)
-                if (++tlEmpty >= 5) break;
+                if (++tlEmpty >= 5) { timelineCut = !m_lastPageShaped; timelineHidden = timelineCut && tlPages == 0; break; }
                 QThread::sleep(3);
                 continue;
             }
@@ -7480,7 +7787,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             if (nextCursor == "ERROR") {
                 if (++phase2Err >= 5) {
                     m_backend->log("API 오류가 5번 이어졌습니다 — 타임라인 단계를 멈춥니다", "error", "twitter");
-                    p2Broken = true;
+                    p2Broken = timelineCut = true;
                     break;
                 }
                 m_backend->log(QString("API 오류 — 5초 후 재시도 (%1/5)").arg(phase2Err), "warning", "twitter");
@@ -7488,13 +7795,19 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                 continue;
             }
             phase2Err = 0;
+            if (m_lastPageShaped) timelineShaped = true;
 
             if (tweets.isEmpty()) {
                 emptyRetries++;
                 // ★ X 의 UserTweets 는 목록 끝에서 트윗 없이 커서만 든 쪽을 준다 — 그게 보통의 끝이다. 같은 커서로 5번 다시
                 //   물어도 비면 끝으로 본다(쪽을 받은 뒤라면 다 본 것). 첫 쪽부터 비면 막힌 것인지 알 수 없어 다 본 것으로 치지 않는다.
                 //   예전엔 이것도 '끊김' 으로 쳐 타임라인 표시가 한 번도 적히지 않았다(검토).
-                if (emptyRetries >= 5) { if (phase2Pages == 0 || !m_lastPageShaped) p2Broken = true; break; }   // errors 만 든 200 · 모양 없는 응답도 끝이 아니다
+                if (emptyRetries >= 5) {
+                    timelineCut = !m_lastPageShaped;   // errors 만 든 200 · 모양 없는 응답도 끝이 아니다
+                    timelineHidden = timelineCut && phase2Pages == 0;
+                    if (phase2Pages == 0 || timelineCut) p2Broken = true;
+                    break;
+                }
                 QThread::sleep(3);
                 continue;
             }
@@ -7505,6 +7818,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             bool pastRange = processTweetBatch(tweets);
             phase2New += (tweetCount - prevCount);
             if (pastRange) break;
+            if (nextCursor.isEmpty() && !m_lastPageShaped) p2Broken = timelineCut = true;   // 오류가 섞인 답 — 커서가 없는 것이 목록의 끝인지 알 수 없다
 
             if (phase2Pages % 10 == 0) {
                 m_backend->log(QString("UserTweets %1 페이지, +%2개 새 트윗 (총 %3개)")
@@ -7522,8 +7836,10 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
             m_backend->log(QString("Phase 2: 이미 받은 트윗이 %1개 이어져 여기서 멈춥니다").arg(knownStreak), "info", "twitter");
         m_backend->log(QString("Phase 2 완료: +%1개 보충 (총 %2개)").arg(phase2New).arg(tweetCount), "success", "twitter");
         if (collectedData.count() > 0) saveExcelStreaming(userDir, target, collectedData, excelSuffix);   // 저장한 뒤에 표시
-        if (isRunning && !capReached() && !p2Broken)   // 목록 끝 · 일찍 멈춤
+        if (isRunning && !capReached() && !p2Broken) {   // 목록 끝 · 일찍 멈춤
+            timelineWhole = true;
             putWalk("timeline");
+        }
     }
 
     // ══════════════════════════════════════════════════════════════
@@ -7585,6 +7901,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                     continue;
                 }
                 searchErrStreak = 0;
+                searchGotShaped = true;
                 if (tweets.isEmpty()) {
                     replyEmptyRetries++;
                     if (replyEmptyRetries >= 5) break;
@@ -7667,6 +7984,7 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
                         continue;
                     }
                     searchErrStreak = 0;
+                    searchGotShaped = true;
                     if (tweets.isEmpty()) break;
 
                     iterBatch += tweets.size();
@@ -7907,149 +8225,231 @@ void TwitterCollector::collect(const QJsonObject &config, const std::atomic<bool
     if (newestActivityMs > 0) m_backend->noteTrackNewest(newestActivityMs);
     if (knownStopMax > 0) m_backend->noteTrackEarlyStop(knownStopMax);
 
-    m_backend->log(QString("완료! %1: %2, 미디어: %3").arg(logLabel).arg(tweetCount).arg(mediaCount),
-                   "success", "twitter");
-    m_backend->updateStats(tweetCount, mediaCount, "완료", "twitter");
-
     // Save profile Excel (all encountered users: RT, quoted, etc.)
-    saveProfileExcel(userDir, target);
+    const bool profilesSaved = saveProfileExcel(userDir, target);
 
-    // 새트윗 확인용: userDir 저장
-    m_currentUserDir = userDir;
+    // 새트윗 확인용 — 맨 위(가장 새 글)부터 보는 판만(트윗 · 미디어 · '전체' 의 트윗 단계). 답글 · 좁히기의 가장 새 글은 타임라인의 자리가 아니다.
+    if (type != QLatin1String("replies") && type != QLatin1String("narrow")) {
+        m_currentUserDir = userDir;
+        qulonglong since;
+        if (mode == QLatin1String("period")) {
+            // ★ 기간 판은 그 기간의 가장 새 글이 아니라 이 판을 시작한 때(시계가 조금 어긋나도 되게 5분 앞) — 작년 한 달을 받은 뒤의 확인이 그 뒤의
+            //   글 수천 개를 '새 트윗' 으로 세지 않게(검토 15회차)
+            since = qulonglong(walkBegan - 5 * 60 * 1000 - 1288834974657LL) << 22;
+        } else {
+            // ★ 받아 둔 데까지 이어 내려왔으면 이번에 본 가장 새 글부터(새로 담은 것이 없어도 — 검토 16회차 5). 그 전에 끊겼으면(중지 · 오류 · 최대 수)
+            //   받아 둔 데로 되돌려 둔다 — 그 사이의 글을 확인이 찾게.
+            //   타임라인을 끝까지 내려온 판은 진행 기록의 글을 못 만났어도 이어진 것이다(확인이 보는 것이 그 타임라인이다). 검색이 늘 막힌
+            //   계정은 진행 기록이 몇 달 전에 멈춰 있어, 거기로 되돌리면 확인할 때마다 다섯 쪽을 걷고 '새 글이 많아' 라고 했다.
+            const bool joined = timelineWhole || (floorByLedger ? metLedgerTop : reachedPrevNewest);
+            since = floorId && !joined ? floorId : qMax(seenTop, floorId);
+        }
+        setCheckSince(since);
+    }
+    // 이미 받은 글은 마친 것으로 적어 '새 트윗' 으로 다시 세지 않는다 — 끊긴 판이 위쪽에서 받은 것 · 기간 판이 방금 올라온 글까지 받은 것 ·
+    //   '전체' 의 답글 판이 트윗 판 뒤에 올라온 글을 받은 것
+    if (m_checkSince)
+        for (const QString &id : std::as_const(collectedIds)) if (const qulonglong n = id.toULongLong(); n > m_checkSince) m_checkDone.insert(n);
 
-    // Clean up daemon
-    if (!isSubCall) stopDaemon();
+    // ── 이 판의 결말 ──
+    //   ★ X 가 오류나 모양 없는 답만 준 판은 '새 글이 없다' 가 아니라 아무것도 보지 못한 것이다 — '오류'. 예전엔 검색 · 타임라인이 모두 막혀도
+    //     '완료 0개' 였다. 한 쪽이라도 받았으면 받은 데까지는 남으므로 '완료' 이고, 끝까지 보지 못했다고 적는다.
+    QString why = unsavedWhy(collectedData.count());
+    if (why.isEmpty() && !profilesSaved)
+        why = QStringLiteral("프로필 엑셀을 저장하지 못했습니다 — 그 파일이 열려 있으면 닫고 디스크에 빈 곳이 있는지 본 뒤 다시 시작하십시오");
+    if (why.isEmpty() && isRunning && (searchErrored || timelineCut) && !(timelineHidden && !seenTop && lockedTarget())) {
+        if (searchGotShaped || timelineShaped) {
+            m_runCut = !searchAllBlocked || timelineCut;   // 검색이 모든 계정에서 막힌 것은 위에서 적었다 — 다시 시작해도 같다
+            if (m_runCut)
+                m_backend->log(QString("%1: 중간에 끊겨 끝까지 보지 못했습니다 — 받은 것은 저장했고, 다시 시작하면 나머지를 받습니다").arg(logLabel), "warning", "twitter");
+        } else if (isSubCall && searchAllBlocked && (type == "replies"|| type == "narrow")) {
+            // 검색으로만 받는 하위 판 — 정지된 계정에 검색이 막히는 것은 정해진 일이라 '전체' 를 실패로 만들지 않는다(트윗은 타임라인으로 받았다)
+            m_backend->log(QString("%1: 검색이 막힌 계정이라 이번 '전체' 에서는 받지 못합니다").arg(logLabel), "warning", "twitter");
+        } else {
+            why = searchAllBlocked ? QString("%1: 검색이 막혀 하나도 받지 못했습니다").arg(logLabel)
+                                   : QString("%1: X 가 답을 주지 않아 하나도 보지 못했습니다 — 위의 오류를 본 뒤 다시 시작하십시오").arg(logLabel);
+        }
+    }
+    if (why.isEmpty())
+        m_backend->log(QString("완료! %1: %2, 미디어: %3").arg(logLabel).arg(tweetCount).arg(mediaCount),
+                       "success", "twitter");
+    endRun(tweetCount, mediaCount, why);
 }
 
-void TwitterCollector::checkNewPosts(const QJsonObject &config, const std::atomic<bool> &isRunning)
+// ─────────────────────────────────────────────────────────────────────────
+// 새 트윗 확인 — 마지막으로 받은 대상의 타임라인을 맨 위부터, 그 판이 본 자리(m_checkSince)까지만 본다. 찾은 글을 적고 미디어를 미리 받는다.
+//   엑셀 · 이어받기 표시는 적지 않는다 — 다음 수집이 그 글들을 그대로 다시 보아 장부에 넣는다(미디어는 있는 파일을 쓴다).
+//   ★ 검토 15회차:
+//     · 옛 글부터 하나씩 마치고, 지난번 자리까지 닿아 찾은 글을 모두 마친 때에만 표시를 올린다. 예전엔 가장 새 글부터 표시를 올려, 도중에
+//       중지하거나 받지 못한 글과 한 쪽(40개) 밖의 글을 다음 확인이 '새 트윗 없음' 으로 건너뛰었다. 마친 글은 m_checkDone 에 적어 또 받지 않는다
+//     · X 가 거절했으면(429 · 오류 · 모양 없는 답 · 텅 빈 첫 쪽) '새 트윗 없음' 이 아니라 까닭을 적고 Failed 로 돌려준다
+// ─────────────────────────────────────────────────────────────────────────
+TwitterCollector::NewCheck TwitterCollector::checkNewPosts(const QJsonObject &config, const std::atomic<bool> &isRunning)
 {
-    m_runFlag = &isRunning;
+    NewCheck out;
     // ★ 여기가 문제의 자리다 — 이 함수는 collect() 를 돌린 워커와 '다른' 워커에서 온다
     //   (HanishikiBackend::checkNewPosts 의 QThread::create). 앞서 만든 것을 그대로 쓰면
-    //   죽은 스레드의 NAM 이다. 새로 만들었으니 중지 플래그도 다시 단다
+    //   죽은 스레드의 NAM 이다. 새로 만들었으니 이 확인의 중지 플래그도 다시 단다
     //   (안 달면 '새 트윗 확인' 중 중지를 눌러도 미디어 다운로드가 안 끊긴다).
     adoptHttpToCurrentThread();
-    if (m_http) m_http->setRunFlag(&isRunning);
+    const FlagLease flagLease(this, isRunning);
 
-    if (m_newestTweetId.isEmpty()) {
+    const QString target = checkTarget();
+    if (target.isEmpty()) {
         m_backend->log("아직 수집된 트윗이 없습니다", "warning", "twitter");
-        return;
-    }
-    if (m_currentTarget.isEmpty()) {
-        m_backend->log("타겟 사용자 정보가 없습니다", "warning", "twitter");
-        return;
+        return out;
     }
 
-    m_backend->log("════════════════════════════════", "info", "twitter");
-    m_backend->log("새 트윗 체크 중... (리트윗 포함)", "info", "twitter");
+    const QString bar = QStringLiteral("════════════════════════════════");
+    m_backend->log(bar, "info", "twitter");
+    m_backend->log(QString("새 트윗 체크 중 — @%1 (마지막으로 받은 대상 · 리트윗 포함)").arg(target), "info", "twitter");
 
-    QJsonArray accounts = config["accounts"].toArray();
+    const QJsonArray accounts = config["accounts"].toArray();
     if (accounts.isEmpty()) {
         m_backend->log("계정이 없습니다", "error", "twitter");
-        return;
+        return out;
     }
 
     // Use first account
-    QJsonObject acct = accounts[0].toObject();
-    setupClientFor(acct);
+    setupClientFor(accounts[0].toObject());
     m_accounts = QJsonArray();   // 계정을 돌리지 않는다(r56 — 정지 계정 · 남은 요청 0 의 자동 전환은 수집 판에서만)
     m_activeAccountIdx = 0;
+    m_rlRemaining = -1;          // 앞 판의 머리로 이번 요청을 가리지 않게
+    m_rlReset = 0;
+    m_rlAction.clear();
+    ScopeExit daemonStop{[this]() { stopDaemon(); }};
+
+    // 중지했으면 그렇게 적는다 — 중지가 끊은 요청의 오류를 '확인하지 못했다' 로 적지 않게
+    auto stopped = [&]() {
+        if (isRunning) return false;
+        out.state = NewCheck::Stopped;
+        m_backend->log(QString("새 트윗 확인을 멈췄습니다%1 — 다시 누르면 남은 글부터 봅니다")
+                           .arg(out.tweets > 0 ? QString(" (새 트윗 %1개까지 받음)").arg(out.tweets) : QString()), "warning", "twitter");
+        m_backend->log(bar, "info", "twitter");
+        return true;
+    };
+    // X 의 요청 한도 — 풀림 시각을 알면(그 동작의 머리) 그때까지, 모르면 15분
+    auto limitNote = [this]() {
+        const qint64 now = QDateTime::currentSecsSinceEpoch();
+        const bool known = m_rlAction == m_lastApiAction && m_rlReset > now && m_rlReset - now <= 3600;
+        return QString("X 의 요청 한도에 걸렸습니다 — 약 %1분 뒤에 다시 누르십시오").arg(known ? (m_rlReset - now + 59) / 60 : 15);
+    };
 
     if (!startDaemon()) {
-        m_backend->log("데몬 시작 실패", "error", "twitter");
-        return;
+        if (!stopped()) m_backend->log("데몬 시작 실패", "error", "twitter");
+        return out;
     }
+    if (stopped()) return out;
 
     // UserTweets API로 최신 트윗 가져오기 (리트윗 포함!)
     // SearchTimeline은 from:user 검색 시 리트윗을 빠뜨리므로 UserTweets 사용
     QString userId = config["userId"].toString();
     if (userId.isEmpty()) {
         // userId 없으면 먼저 조회
-        QJsonObject userObj = getUserByScreenName(m_currentTarget);
-        userId = userObj["rest_id"].toString();
+        userId = getUserByScreenName(target)["rest_id"].toString();
+        if (stopped()) return out;
     }
-
     if (userId.isEmpty()) {
-        m_backend->log("유저 ID 조회 실패", "error", "twitter");
-        stopDaemon();
-        return;
+        m_backend->log(QStringLiteral("새 트윗을 확인하지 못했습니다 — ") + (m_lastUserHttp == 429 ? limitNote() : userLookupProblem(target)), "error", "twitter");
+        return out;
     }
 
-    auto [tweets, nextCursor] = getUserTweets(userId);
-
-    // newest ID보다 큰 것만 필터
-    QJsonArray newTweets;
-    qlonglong newestIdNum = m_newestTweetId.toLongLong();
-    for (const auto &tweetVal : tweets) {
-        QJsonObject tweet = tweetVal.toObject();
-        QJsonObject legacy = xLegacy(tweet);
-        QString tweetId = legacy["id_str"].toString();
-        if (tweetId.isEmpty()) tweetId = tweet["rest_id"].toString();
-        if (tweetId.toLongLong() > newestIdNum) {
-            newTweets.append(tweet);
+    // 맨 위에서 지난번 자리까지 — 한 쪽 40개, 다섯 쪽까지(그보다 많이 쌓였으면 수집이 할 일이다)
+    constexpr int kMaxPages = 5;
+    QMap<qulonglong, QJsonObject> found;   // 글 번호(= 시간) 순
+    bool reached = false;
+    QString problem;                       // 끝까지 보지 못한 까닭
+    {
+        QString cursor;
+        for (int page = 0; page < kMaxPages && !reached; ++page) {
+            const auto [tweets, next] = getUserTweets(userId, cursor);
+            if (stopped()) return out;
+            if (next == QLatin1String("RATE_LIMITED")) { problem = limitNote(); break; }
+            if (next == QLatin1String("ERROR") || (tweets.isEmpty() && (page == 0 || !m_lastPageShaped))) {
+                problem = QStringLiteral("X 가 이 계정의 글을 돌려주지 않았습니다 — 잠시 뒤에 다시 누르십시오");
+                break;
+            }
+            qulonglong last = 0;           // 이 쪽의 맨 아래 — 고정 글은 시간 순서 밖이라 뺀다
+            for (const auto &v : tweets) {
+                const QJsonObject tweet = v.toObject();
+                QString idText = xLegacy(tweet)["id_str"].toString();
+                if (idText.isEmpty()) idText = tweet["rest_id"].toString();
+                const qulonglong id = idText.toULongLong();
+                if (!id) continue;
+                if (!tweet.value(QStringLiteral("pinned")).toBool()) last = id;
+                if (id > m_checkSince && !m_checkDone.contains(id)) found.insert(id, tweet);
+            }
+            // 맨 아래가 지난번 자리보다 옛 글이면 닿았다 · 다음 쪽이 없으면(같은 커서 포함) 목록의 끝이다. 커서가 빈 것은 답이 온전할 때만
+            //   끝이다 — 첫 쪽은 보낸 커서도 비어 있어 '같은 커서' 로 치면 오류가 섞인 답을 끝으로 읽는다
+            reached = (last && last <= m_checkSince) || tweets.isEmpty() || (next.isEmpty() ? m_lastPageShaped : next == cursor);
+            if (!reached && next.isEmpty()) {   // 오류가 섞인 답이라 이어 볼 자리를 모른다
+                problem = QStringLiteral("X 의 답이 도중에 끊겼습니다 — 잠시 뒤에 다시 누르십시오");
+                break;
+            }
+            cursor = next;
         }
     }
 
-    if (newTweets.isEmpty()) {
+    int unfinished = 0;
+    if (!found.isEmpty()) {
+        int again = 0;
+        for (auto it = found.constBegin(); it != found.constEnd(); ++it) if (m_checkTries.contains(it.key())) ++again;
+        m_backend->log(QString("새 트윗 %1개 발견!%2").arg(found.size())
+                           .arg(again ? QString(" (지난번에 미디어를 다 받지 못한 %1개 포함)").arg(again) : QString()), "success", "twitter");
+        // ★ 기억한 계정 폴더가 없어졌으면(합치기로 옮김 · 지움) 새로 만들어 받지 않는다(검토 10회차) — 수집을 다시 하면 새 자리로 정해진다
+        if (!QFileInfo(m_currentUserDir).isDir()) {
+            m_backend->log(QString("계정 폴더가 없습니다(%1) — 합치기 · 저장 경로 바꾸기 뒤에는 수집을 한 번 다시 시작하십시오").arg(m_currentUserDir),
+                           "warning", "twitter");
+            return out;
+        }
+        for (auto it = found.constBegin(); it != found.constEnd() && isRunning; ++it) {
+            const QJsonObject &tweet = it.value();
+            const QJsonObject rt = retweetedOf(tweet);
+            if (!rt.isEmpty()) {
+                const QString by = screenNameOf(rt["core"].toObject()["user_results"].toObject()["result"].toObject());
+                m_backend->log(QString("RT @%1: %2...").arg(by, fullTextOf(rt).left(40)), "info", "twitter");
+            } else {
+                m_backend->log(QString("%1...").arg(fullTextOf(tweet).left(50)), "info", "twitter");
+            }
+            const int mfBefore = m_mediaFailures;
+            int got = 0;
+            if (m_downloadMedia) {   // 갈래마다 수집과 같은 폴더(tweetMediaKind)
+                const QString dir = m_currentUserDir + "/media/" + tweetMediaKind(tweet);
+                QDir().mkpath(dir);
+                got = downloadTweetMedia(tweet, dir, out.tweets + 1);
+            }
+            if (!isRunning) break;   // 받는 도중의 중지 — 이 글은 마치지 못했다
+            ++out.tweets;
+            out.media += got;
+            // 받지 못한 미디어가 있으면 다음 확인이 다시 본다. 세 번이면 그만둔다(지워진 영상 등 — 보통 수집은 이 글을 어차피 다시 본다)
+            if (m_mediaFailures > mfBefore && ++m_checkTries[it.key()] < 3) ++unfinished;
+            else m_checkDone.insert(it.key());
+            m_backend->updateStats(out.tweets, out.media, "수집 중...", "twitter");
+        }
+        if (stopped()) return out;
+    }
+
+    // 지난번 자리까지 닿았고 찾은 글을 모두 마쳤다 — 이제 여기까지 봤다
+    if (reached && !unfinished && problem.isEmpty()) {
+        qulonglong top = m_checkSince;
+        for (qulonglong id : std::as_const(m_checkDone)) top = qMax(top, id);
+        setCheckSince(top);
+    }
+
+    if (!found.isEmpty())
+        m_backend->log(QString("새 트윗 %1개 (RT포함), 미디어 %2개").arg(out.tweets).arg(out.media), "success", "twitter");
+    else if (problem.isEmpty() && reached)
         m_backend->log("→ 새 트윗 없음", "info", "twitter");
-        m_backend->log("════════════════════════════════", "info", "twitter");
-        stopDaemon();
-        return;
-    }
-
-    m_backend->log(QString("새 트윗 %1개 발견!").arg(newTweets.size()), "success", "twitter");
-
-    int newCount = 0;
-    int newMedia = 0;
-    // ★ 기억한 계정 폴더가 없어졌으면(합치기로 옮김 · 지움) 새로 만들어 받지 않는다(검토 10회차) — 수집을 다시 하면 새 자리로 정해진다
-    if (m_currentUserDir.isEmpty() || !QFileInfo(m_currentUserDir).isDir()) {
-        m_backend->log(QString("계정 폴더가 없습니다(%1) — 합치기 · 저장 경로 바꾸기 뒤에는 수집을 한 번 다시 시작하십시오")
-                           .arg(m_currentUserDir.isEmpty() ? QStringLiteral("기억 없음") : m_currentUserDir), "warning", "twitter");
-        stopDaemon();
-        return;
-    }
-    QString mediaDir = m_currentUserDir + "/media";
-    QDir().mkpath(mediaDir);
-
-    for (const auto &tweetVal : newTweets) {
-        if (!isRunning) break;
-        QJsonObject tweet = tweetVal.toObject();
-        QJsonObject legacy = xLegacy(tweet);
-        QString tweetId = legacy["id_str"].toString();
-        if (tweetId.isEmpty()) tweetId = tweet["rest_id"].toString();
-
-        // Update newest ID
-        if (tweetId.toLongLong() > m_newestTweetId.toLongLong())
-            m_newestTweetId = tweetId;
-
-        // RT 여부 체크
-        bool isRT = legacy.contains("retweeted_status_result") || tweet.contains("retweeted_status_result");
-        QString text = legacy["full_text"].toString();
-        if (isRT) {
-            QJsonObject rtResult = legacy["retweeted_status_result"].toObject()["result"].toObject();
-            if (rtResult.isEmpty()) rtResult = tweet["retweeted_status_result"].toObject()["result"].toObject();
-            if (rtResult.contains("tweet")) rtResult = rtResult["tweet"].toObject();
-            QString rtAuthor = xLegacy(rtResult)["screen_name"].toString();
-            m_backend->log(QString("RT @%1: %2...").arg(rtAuthor, xLegacy(rtResult)["full_text"].toString().left(40)), "info", "twitter");
-        } else {
-            m_backend->log(QString("%1...").arg(text.left(50)), "info", "twitter");
-        }
-
-        // Download media (타입별 폴더 분리)
-        if (m_downloadMedia) {
-            QString newMediaDir = isRT ? (mediaDir + "/reposts") : (mediaDir + "/tweets");
-            QDir().mkpath(newMediaDir);
-            int dm = downloadTweetMedia(tweet, newMediaDir, newCount + 1);
-            newMedia += dm;
-        }
-
-        newCount++;
-    }
-
-    m_backend->log(QString("새 트윗 %1개 (RT포함), 미디어 %2개").arg(newCount).arg(newMedia), "success", "twitter");
-    m_backend->log("════════════════════════════════", "info", "twitter");
-
-    stopDaemon();
+    if (unfinished)
+        m_backend->log(QString("미디어를 다 받지 못한 글이 %1개 있습니다 — 다시 누르면 그 글을 다시 받습니다").arg(unfinished), "warning", "twitter");
+    if (!problem.isEmpty())
+        m_backend->log((found.isEmpty() ? QStringLiteral("새 트윗을 확인하지 못했습니다 — ") : QStringLiteral("더 옛 글은 확인하지 못했습니다 — ")) + problem,
+                       "error", "twitter");
+    else if (!reached)
+        m_backend->log(QString("새 글이 많아 맨 위 %1쪽까지만 봤습니다 — 그 아래의 새 글은 수집을 한 번 시작하면 받습니다").arg(kMaxPages), "warning", "twitter");
+    m_backend->log(bar, "info", "twitter");
+    out.state = problem.isEmpty() ? NewCheck::Done : NewCheck::Failed;
+    return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -8086,7 +8486,7 @@ QJsonArray TwitterCollector::listFollowing(const QJsonObject &config, const QStr
     if (!alive()) return finish();
     const QJsonObject user = getUserByScreenName(handle);
     if (user.isEmpty()) {
-        if (err && alive()) *err = QStringLiteral("사용자를 찾을 수 없습니다: @") + handle;
+        if (err && alive()) *err = userLookupProblem(handle);
         return finish();
     }
     const QString userId = user["rest_id"].toString();

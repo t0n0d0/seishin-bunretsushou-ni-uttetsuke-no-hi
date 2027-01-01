@@ -33,7 +33,25 @@
 #include <functional>
 #endif
 
+#ifdef Q_OS_LINUX
+#include "core/LinuxDesktop.h"
+#include <dirent.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <cerrno>
+#include <cstdio>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
+#endif
+
 namespace FileHelper {
+
+#ifdef Q_OS_LINUX
+// 이름을 NFC 로 바꾸고 나면 reuseExistingName 이 외워 둔 '디스크의 실제 이름'(NFD)이 틀린 것이 된다 — 다음에 물을 때 다시 읽게 한다.
+//   맥은 두 형태를 같은 이름으로 찾아 주어 걸리지 않지만, 리눅스에서는 그 이름으로 폴더가 하나 더 생긴다.
+static std::atomic<bool> s_forgetNames{false};
+#endif
 
 void setFileTimes(const QString &filePath, const QDateTime &timestamp)
 {
@@ -112,6 +130,10 @@ void setFinderComment(const QString &filePath, const QString &comment)
                       .arg(code).arg(err.simplified().right(120));
         finderCommentFailureHook()(msg);
     }
+#elif defined(Q_OS_LINUX)
+    // 우분투에는 Finder 메모가 없다 — 같은 글을 확장 속성(user.xdg.comment)에 적는다. 속성을 못 받는 디스크(exFAT · FAT)에는 남지 않는다 —
+    //   받은 곳 주소는 엑셀 · 기록 파일에 있으므로 파일마다 알리지 않는다.
+    LinuxDesktop::setFileOrigin(filePath, QString(), comment);
 #else
     Q_UNUSED(filePath);
     Q_UNUSED(comment);
@@ -125,7 +147,14 @@ void setFinderComment(const QString &filePath, const QString &comment)
 //   NAS 가 순수 유닉스(ext4/Btrfs)라 원문 그대로 두고 싶으면 setUnixFilenames(true).
 static bool g_unixFilenames = false;
 void setUnixFilenames(bool on) { g_unixFilenames = on; }
+#ifdef Q_OS_LINUX
+static thread_local int t_unixFilenames = -1;   // -1 = 앱의 규칙대로
+ThreadNameRule::ThreadNameRule(bool unixNames) { t_unixFilenames = unixNames ? 1 : 0; }
+ThreadNameRule::~ThreadNameRule() { t_unixFilenames = -1; }
+bool unixFilenames() { return t_unixFilenames >= 0 ? t_unixFilenames == 1 : g_unixFilenames; }
+#else
 bool unixFilenames() { return g_unixFilenames; }
+#endif
 
 // 파일명 정리 — 리눅스 NAS(ext4/btrfs/Samba)에 그대로 올려도 깨지지 않게 만든다.
 //   원칙: 유닉스에서 실제로 쓸 수 있는 문자는 100% 살린다. 못 쓰는 것만 바꾼다.
@@ -156,6 +185,9 @@ QString reuseExistingName(const QString &parentDir, const QString &name)
     static QHash<QString, QHash<QString, QString>> cache;   // 부모 → (접은 이름 → 실제 이름)
     QMutexLocker lock(&mtx);
     if (cache.size() > 64) cache.clear();
+#ifdef Q_OS_LINUX
+    if (s_forgetNames.exchange(false)) cache.clear();   // 위 설명 — 디스크의 이름이 바뀌었다
+#endif
     auto it = cache.find(parent);
     if (it == cache.end()) {
         QHash<QString, QString> m;
@@ -177,7 +209,7 @@ QString reuseExistingName(const QString &parentDir, const QString &name)
 
 int normalizeNamesToNfc(const QString &rootDir)
 {
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     if (rootDir.isEmpty()) return 0;
     int changed = 0;
     // NFD→NFC 한 칸 바꾸기 — 임시 이름을 거친다(FileHelper.h 설명). 실패하면 원래대로 되돌린다.
@@ -187,6 +219,16 @@ int normalizeNamesToNfc(const QString &rootDir)
         if (nfc == s) return;
         const QByteArray from = parent + '/' + name;
         const QByteArray to = parent + '/' + nfc.toUtf8();
+#ifdef Q_OS_LINUX
+        // UTF-8 이 아닌 이름은 건드리지 않는다 — 깨진 글자(�)로 바꿔 적으면 원래 이름을 잃는다
+        if (s.toUtf8() != name) return;
+        // ★ 두 형태가 나란히 있을 수 있다(맥에서는 없는 일이다) — 있는 파일을 덮지 않는다. 이 폴더는 이 앱만 쓰고, 덮어쓰기를
+        //   막는 것이 목적이라 '있는지 보고 바꾸기' 로 충분하다(이름 바꾸기 도중 다른 것이 끼어드는 자리가 아니다)
+        struct stat dst;
+        if (::lstat(to.constData(), &dst) == 0 || errno != ENOENT) return;
+        if (::rename(from.constData(), to.constData()) == 0) ++changed;
+        return;
+#endif
         const QByteArray tmp = parent + "/.nfc_tmp_" + QByteArray::number(qint64(::getpid()));
         if (::rename(from.constData(), tmp.constData()) != 0) return;
         if (::rename(tmp.constData(), to.constData()) != 0) { ::rename(tmp.constData(), from.constData()); return; }
@@ -216,10 +258,15 @@ int normalizeNamesToNfc(const QString &rootDir)
     // 시작 경로는 Qt 가 쓰는 바이트 그대로 — APFS 는 정규화를 가리지 않고 찾는다.
     const QByteArray root = QFile::encodeName(QDir::cleanPath(rootDir));
     walk(root);
+#ifdef Q_OS_LINUX
+    if (changed > 0) s_forgetNames.store(true);
+    return changed;   // 폴더 자신의 이름은 그대로 — FileHelper.h 설명
+#else
     // 폴더 자신의 이름(예: pixiv/12345_작가이름)도
     const int slash = root.lastIndexOf('/');
     if (slash > 0) fixOne(root.left(slash), root.mid(slash + 1));
     return changed;
+#endif
 #else
     Q_UNUSED(rootDir);
     return 0;
@@ -248,6 +295,58 @@ QString portableName(const QString &name, int maxBytes)
     return out;
 }
 
+QString fitFileName(const QString &dir, const QString &name, int maxBytes)
+{
+#ifdef Q_OS_LINUX
+    if (name.toUtf8().size() <= maxBytes) return name;
+    if (!dir.isEmpty() && QFileInfo::exists(dir + QLatin1Char('/') + name)) return name;
+    // 확장자(영문 · 숫자)는 살린다 — 잘리면 무슨 파일인지 모르게 된다
+    static const QRegularExpression kExt(QStringLiteral("\\.[A-Za-z0-9]{1,10}$"));
+    const QString ext = kExt.match(name).captured(0);
+    const QString tag = QLatin1Char('_') + QString::fromLatin1(
+        QCryptographicHash::hash(name.normalized(QString::NormalizationForm_C).toUtf8(), QCryptographicHash::Sha1).toHex().left(8));
+    const QString stem = portableName(name.left(name.size() - ext.size()), maxBytes - int(ext.size()) - int(tag.size()));
+    return stem + tag + ext;
+#else
+    Q_UNUSED(dir);
+    Q_UNUSED(maxBytes);
+    return name;
+#endif
+}
+
+bool diskNeedsWindowsNames(const QString &path)
+{
+#if defined(Q_OS_LINUX) && defined(__linux__)
+    // 아직 없는 폴더면 있는 데까지 올라가서 본다
+    QString p = QDir::cleanPath(path);
+    while (p.size() > 1 && !QFileInfo::exists(p)) p = QFileInfo(p).path();
+    if (p.isEmpty() || p == QLatin1String(".")) return false;
+    struct statfs st;
+    if (::statfs(QFile::encodeName(p).constData(), &st) != 0) return false;
+    switch (static_cast<quint32>(st.f_type)) {
+        case 0x4d44u:       // FAT
+        case 0x2011bab0u:   // exFAT
+        case 0x5346544eu:   // NTFS(옛 드라이버)
+        case 0x7366746eu:   // NTFS(ntfs3)
+        case 0xff534d42u:   // SMB(cifs)
+        case 0xfe534d42u:   // SMB2+
+            return true;
+        case 0x65735546u: { // FUSE — ntfs-3g(fuseblk)와 파일 앱이 붙인 서버(gvfs)
+            for (const LinuxDesktop::Mount &m : LinuxDesktop::mounts())
+                if ((p == m.path || p.startsWith(m.path + QLatin1Char('/')))
+                    && (m.fsType == QLatin1String("fuseblk") || m.path.contains(QLatin1String("smb-share:"))))
+                    return true;
+            return false;
+        }
+        default:
+            return false;
+    }
+#else
+    Q_UNUSED(path);
+    return false;
+#endif
+}
+
 QString sanitizeFilename(const QString &name, int maxLength)
 {
     // 1) 유니코드 NFC 정규화.
@@ -270,7 +369,7 @@ QString sanitizeFilename(const QString &name, int maxLength)
 #ifdef Q_OS_WIN
     const bool useUnixRule = false;   // Windows 파일시스템이 못 받는 문자라 설정과 무관하게 항상 호환 모드
 #else
-    const bool useUnixRule = g_unixFilenames;
+    const bool useUnixRule = unixFilenames();
 #endif
     if (useUnixRule) {
         // 유닉스 모드: '/' 와 제어문자만 치환(특수문자 100% 보존)
@@ -312,6 +411,24 @@ QString sanitizeFilename(const QString &name, int maxLength)
         result = "unnamed";
     }
     return result;
+}
+
+QString fitFilename(const QString &stem, const QString &tail, int maxLength)
+{
+    const QString end = sanitizeFilename(QLatin1Char('x') + tail, 0).mid(1);
+    for (QString body = stem;;) {
+        const QString name = sanitizeFilename(body + tail, maxLength);
+        if (body.isEmpty()) return name;
+        if (name.endsWith(end)) {
+            // 길이의 끝까지 찼으면 잘렸을 수 있다 — 몸통에 우연히 든 같은 글('a.jpg (1).jpg')이 아니라 꼬리인지 본다
+            const bool full = (maxLength > 0 && name.size() >= maxLength) || name.toUtf8().size() > 250;
+            if (!full || name.chopped(end.size()) + QLatin1Char('x') == sanitizeFilename(body + QLatin1Char('x'), 0)) return name;
+        }
+        if (maxLength > 0 && body.size() > maxLength) body.truncate(maxLength);
+        else body.chop(1);
+        if (!body.isEmpty() && body.back().isHighSurrogate()) body.chop(1);
+        while (body.endsWith(QLatin1Char(' '))) body.chop(1);
+    }
 }
 
 bool moveFileSafe(const QString &srcPath, const QString &dstPath, QString *err)
@@ -420,6 +537,8 @@ void setDownloadMeta(const QString &filePath, const QString &url)
     QByteArray dateData = datePlist.toUtf8();
     setxattr(pathUtf8.constData(), "com.apple.metadata:kMDItemDownloadedDate",
              dateData.constData(), dateData.size(), 0, 0);
+#elif defined(Q_OS_LINUX)
+    LinuxDesktop::setFileOrigin(filePath, url, QString());   // 받은 시각은 파일의 시각 · 엑셀에 있다 — 리눅스에는 따로 적는 자리가 없다
 #else
     Q_UNUSED(filePath);
     Q_UNUSED(url);
@@ -472,10 +591,20 @@ QString typeExcelPath(const QString &excelDir, const QString &target, const QStr
     QDir().mkpath(excelDir);
     QString clean = sanitizeFilename(target, 100);
     if (clean.isEmpty()) clean = "data";
+#ifdef Q_OS_LINUX
+    // 뒤에 붙는 '_complete.xlsx' 까지 255바이트 안에 — 한글 · 일본어 검색어 100자는 300바이트다(FileHelper.h fitFileName 설명)
+    const QString file = fitFileName(excelDir, clean + QLatin1Char('_')
+        + ((type == "all" || type == "complete") ? QStringLiteral("complete") : type) + QStringLiteral(".xlsx"));
+    // 리눅스의 디스크는 대소문자를 가른다 — 대상을 NASA 로도 nasa 로도 넣으면 폴더는 하나인데 장부가 둘로 갈린다. 있는 장부를 이어 쓴다.
+    //   (둘 다 이미 있으면 적힌 그대로 쓴다 — 어느 쪽도 멈추지 않게)
+    return excelDir + QLatin1Char('/')
+        + (QFileInfo::exists(excelDir + QLatin1Char('/') + file) ? file : reuseExistingName(excelDir, file));
+#else
     if (type == "all" || type == "complete") {
         return QString("%1/%2_complete.xlsx").arg(excelDir, clean);
     }
     return QString("%1/%2_%3.xlsx").arg(excelDir, clean, type);
+#endif
 }
 
 void applyPostMetadata(const QString &filePath,
@@ -515,7 +644,7 @@ QString capturePageHtml(const QString &saveDir,
     // 파일명 생성
     QString safeName = title.isEmpty() ? QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Md5).toHex().left(16)
                                        : sanitizeFilename(title, 80);
-    QString filePath = saveDir + "/" + safeName + ".html";
+    QString filePath = saveDir + "/" + fitFileName(saveDir, safeName + ".html");
     if (QFile::exists(filePath)) return filePath; // 이미 캡처됨
 
     // HTTP 클라이언트
@@ -674,7 +803,7 @@ QString capturePageHtmlFromContent(const QString &saveDir,
     QString safeName = title.isEmpty()
         ? QCryptographicHash::hash(url.toUtf8(), QCryptographicHash::Md5).toHex().left(16)
         : sanitizeFilename(title, 80);
-    QString filePath = saveDir + "/" + safeName + ".html";
+    QString filePath = saveDir + "/" + fitFileName(saveDir, safeName + ".html");
 
     QString html = renderedHtml;
     QUrl baseUrl(url);
@@ -823,7 +952,7 @@ QString generateTweetArchiveHtml(const QString &saveDir,
 {
     if (filename.isEmpty()) return QString();
     QDir().mkpath(saveDir);
-    const QString filePath = saveDir + "/" + filename + ".html";
+    const QString filePath = saveDir + "/" + fitFileName(saveDir, filename + ".html");
     // 덮어쓰기 허용 — JS 셸로 저장된 기존 파일을 교체하기 위함
 
     const QString authorName   = meta.value("authorName").toString();

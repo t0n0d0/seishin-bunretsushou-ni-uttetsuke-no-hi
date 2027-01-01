@@ -1,0 +1,28 @@
+[Desktop Entry]
+Type=Application
+Name=ハンイシキ
+Name[ko]=한이시키
+GenericName=Personal archive
+GenericName[ko]=개인 보관함
+Comment=Collect posts, pictures and videos from the web into your own folders
+Comment[ko]=X · 블루스카이 · 유튜브 등의 글과 사진 · 영상을 내 폴더에 모아 둡니다
+Exec=/usr/bin/hanishiki
+Icon=com.hanishiki.app
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=Hanishiki;archive;download;
+Keywords[ko]=ハンイシキ;한이시키;하니시키;Hanishiki;보관;수집;아카이브;
+StartupNotify=true
+StartupWMClass=Hanishiki
+SingleMainWindow=true
+Actions=stop;quit;
+
+[Desktop Action stop]
+Name=Stop collecting
+Name[ko]=수집 모두 중지
+Exec=/usr/bin/hanishiki --stop
+
+[Desktop Action quit]
+Name=Quit
+Name[ko]=끝내기
+Exec=/usr/bin/hanishiki --quit

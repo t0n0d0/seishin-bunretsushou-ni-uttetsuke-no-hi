@@ -29,6 +29,17 @@
 #include <windows.h>
 #endif
 
+#ifdef Q_OS_LINUX
+#include <QIcon>
+#include <QOffscreenSurface>
+#include <QOpenGLContext>
+#include <QOpenGLFunctions>
+#include <QSocketNotifier>
+#include <unistd.h>
+#include "core/LinuxDesktop.h"
+#include "core/LinuxInstance.h"
+#endif
+
 // ── macOS: Dock 클릭 시 창 다시 열기 ──
 #ifdef Q_OS_MACOS
 static MainWindow *g_mainWindow = nullptr;
@@ -84,6 +95,10 @@ int main(int argc, char *argv[])
     g_prevLogHandler = qInstallMessageHandler(hanishikiLogHandler);
 
     // ★ WebEngine — 메모리 절약 + Site isolation 유지 (보안)
+#ifdef Q_OS_LINUX
+    // 우분투판: 밖에서 정해 준 값이 있으면 그것을 쓴다 — 그래픽이 기계마다 달라, 다시 빌드하지 않고 견줘 볼 길을 둔다
+    if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS"))
+#endif
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
         "--disable-gpu "
         "--disable-gpu-compositing "
@@ -136,6 +151,17 @@ int main(int argc, char *argv[])
     }
 #endif
 
+#ifdef Q_OS_LINUX
+    // ★ Wayland 로 그린다(그 화면이 없으면 X11). 밖에서 정했으면 그대로 둔다. 플러그인 자리는 실행 파일 옆의 qt.conf 가 정한다 —
+    //   QT_PLUGIN_PATH 를 걸면 앱이 여는 다른 Qt 프로그램까지 우리 플러그인을 올리려다 죽는다.
+    //   띄우개(/usr/bin/hanishiki)도 같은 값을 미리 걸어 준다 — 그것도 '우리가 정한 것' 으로 친다(사용자가 정한 값은 이 모양이 아니다).
+    const QByteArray platformSet = qgetenv("QT_QPA_PLATFORM");
+    const bool platformByUs = platformSet == "wayland;xcb" || (platformSet.isEmpty() && qEnvironmentVariableIsSet("WAYLAND_DISPLAY"));
+    if (platformByUs) qputenv("QT_QPA_PLATFORM", "wayland;xcb");
+    // 데스크톱 파일 · Wayland app_id 의 이름 — 독(Dock)의 아이콘과 창이 이것으로 이어진다. 데스크톱과 처음 말하기 전(app 보다 먼저)에.
+    QGuiApplication::setDesktopFileName(QStringLiteral("com.hanishiki.app"));
+#endif
+
     // ★ Qt 를 다 치운 '뒤' 에 한 줄 — 이 지역 변수는 app 보다 먼저 만들어지므로 app 의 소멸자가 끝난 다음에 소멸한다.
     //   이 줄이 기록에 없으면 앱은 끝나는 도중에 죽은 것이다(충돌 보고서는 몇 분 늦게 써지기도 한다 — 2026-10-06 3분).
     //   공작함 tests/quit_during_hotfix.py 가 이것으로 '깨끗이 끝났는가' 를 잰다.
@@ -144,10 +170,22 @@ int main(int argc, char *argv[])
     //   켤 때마다 다시 서명하려 든다(인증서가 없거나 만료되면 그 서명은 ad-hoc 이 되어 macOS 권한이 초기화된다).
     //   예전엔 띄우는 곳마다 따로 넣어, 메일 감시 · 정리하기 · 끝까지 기록 · 압축 · 프록시 중계기가 빠져 있었다(2026-11-05 실제로 70개).
     qputenv("PYTHONDONTWRITEBYTECODE", "1");
+#ifdef Q_OS_LINUX
+    // ★ 데스크톱(독 · 앱 목록)이 앱을 띄우며 준 '앞으로 나와도 된다' 는 표 — QApplication 이 생기면서 GTK 테마가 두 변수를 지운다.
+    //   먼저 집어 두었다가 돌려놓는다: 첫 창이 이 표로 앞에 서고(쓰고 나면 Qt 가 지운다), 두 번째로 켠 쪽은 켜진 앱에 건넨다.
+    const QByteArray startToken = qEnvironmentVariableIsEmpty("XDG_ACTIVATION_TOKEN") ? qgetenv("DESKTOP_STARTUP_ID") : qgetenv("XDG_ACTIVATION_TOKEN");
+#endif
     QApplication app(argc, argv);
+#ifdef Q_OS_LINUX
+    if (!startToken.isEmpty()) qputenv("XDG_ACTIVATION_TOKEN", startToken);
+#endif
     // ★ 본 스레드에도 이름을 단다 — 스레드 경고에 '(이름없음)' 이 찍히면 본 스레드인지
     //   이름 안 단 작업 스레드인지 가를 수가 없다.
     app.thread()->setObjectName(QStringLiteral("main"));
+#ifdef Q_OS_LINUX
+    if (platformByUs) qunsetenv("QT_QPA_PLATFORM");   // 앱이 여는 다른 프로그램(동영상 재생기 …)까지 물려받지 않게
+    app.setWindowIcon(QIcon::fromTheme(QStringLiteral("com.hanishiki.app")));
+#endif
     // ★ 이름은 빌드에서 온다(APP_NAME_ASCII). 여기 박아 두면 CMake 의 이름과
     //   어긋나 데이터 폴더가 갈라진다 — 실제로 그렇게 갈라진 적이 있다.
     //   폴더 이름은 ASCII 로 둔다. 일본어 폴더는 NAS·백업 경로에서 NFC/NFD 로
@@ -234,8 +272,18 @@ int main(int argc, char *argv[])
 
     // Single instance lock — setStaleLockTime(0) ensures stale locks are auto-removed
     QString tmpDir = QStandardPaths::writableLocation(QStandardPaths::TempLocation);
+#ifdef Q_OS_LINUX
+    // /tmp 는 이 컴퓨터의 모든 사용자가 함께 쓴다 — 다른 사용자의 잠금 파일은 지울 수도 없어 영영 '이미 켜짐' 이 된다.
+    //   로그인한 사용자만의 자리(/run/user/<번호>)에 둔다.
+    if (const QString mine = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation); !mine.isEmpty()) tmpDir = mine;
+#endif
     QLockFile lockFile(tmpDir + "/ABIWA.lock");
     lockFile.setStaleLockTime(0);  // Instantly detect dead process locks
+#ifdef Q_OS_LINUX
+    // 독의 아이콘을 오른쪽 누른 메뉴(데스크톱 파일의 Actions)가 이렇게 부른다 — 켜진 앱에 전하고 끝난다
+    const QString askedAction = app.arguments().contains(QStringLiteral("--quit")) ? QStringLiteral("quit")
+                              : app.arguments().contains(QStringLiteral("--stop")) ? QStringLiteral("stop") : QString();
+#endif
     if (!lockFile.tryLock(100)) {
         // Already running — activate existing window
 #ifdef Q_OS_MACOS
@@ -264,9 +312,17 @@ int main(int argc, char *argv[])
             SetForegroundWindow(hwnd);
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
         }
+#elif defined(Q_OS_LINUX)
+        if (!LinuxInstance::raiseOther(askedAction)) {
+            LinuxDesktop::notify(QStringLiteral(APP_NAME_DISPLAY), QStringLiteral("이미 켜져 있습니다."));
+            QThread::msleep(300);   // 알림이 나갈 틈 — 바로 끝나면 보내던 말이 함께 사라진다
+        }
 #endif
         return 0;
     }
+#ifdef Q_OS_LINUX
+    if (!askedAction.isEmpty()) return 0;      // 켜진 앱이 없다 — 끝내거나 멈출 것도 없다
+#endif
 
     // ★ 종료 신호를 Qt 의 정상 종료로 바꾼다.
     //   SIGTERM 은 기본 동작이 '즉시 죽음' 이라 aboutToQuit 이 돌지 않는다.
@@ -274,6 +330,25 @@ int main(int argc, char *argv[])
     //   (실측: 재서명 시작 5초 뒤 SIGTERM → 2초 만에 프로세스가 끝나고 봉인은 깨진 채).
     //   사람이 ⌘Q 로 끄면 원래 정상 경로지만, 시스템이 재시동·로그아웃으로 보내는
     //   SIGTERM 도 같은 대접을 받아야 한다.
+#ifdef Q_OS_LINUX
+    // 우분투판은 관(pipe)으로 깨운다 — 처리기 안에서는 write 만 한다. 신호가 메모리를 잡던 순간에 오면 Qt 를 부르는 것만으로 멈출 수 있다.
+    static int wake[2] = {-1, -1};
+    if (::pipe(wake) == 0) {
+        auto *bell = new QSocketNotifier(wake[0], QSocketNotifier::Read, &app);
+        QObject::connect(bell, &QSocketNotifier::activated, &app, [bell]() {
+            bell->setEnabled(false);
+            QCoreApplication::quit();
+        });
+        auto onSignal = [](int) {
+            MainWindow::quitWithoutAsking();   // 로그아웃 · 재시동이 보낸 신호다 — '수집 중인데 끌까요' 를 물으면 로그아웃이 거기서 멈춘다
+            const char c = 1;
+            if (::write(wake[1], &c, 1) < 0) std::signal(SIGTERM, SIG_DFL);      // 깨우지 못했다 — 다음 신호에는 그냥 끝난다
+        };
+        std::signal(SIGTERM, onSignal);
+        std::signal(SIGINT,  onSignal);
+        std::signal(SIGHUP,  onSignal);
+    }
+#else
     {
         auto onSignal = [](int) {
             // 신호 처리기 안에서는 Qt 를 직접 부르면 안 된다 — 안전한 방법으로 깨운다.
@@ -282,6 +357,7 @@ int main(int argc, char *argv[])
         std::signal(SIGTERM, onSignal);
         std::signal(SIGINT,  onSignal);
     }
+#endif
 
     // ★ 끌 때 SOCKS5 중계기를 반드시 거둔다.
     //   stopProxyRelay() 는 사용자가 프록시를 '끌 때' 만 불리고 있었다. 켠 채로
@@ -303,11 +379,21 @@ int main(int argc, char *argv[])
         const QString be = QSslSocket::activeBackend();
         const bool ok = QSslSocket::supportsSsl();
         const int cas = ok ? QSslConfiguration::defaultConfiguration().caCertificates().size() : 0;
+        // 시험 전용(akashi/tests/fake_web.py) — 격리 사본이 이 맥 안의 가짜 서버와 TLS 로 말하게 인증서를 하나 더 믿는다.
+        //   사본에만 주는 HANISHIKI_CAPTURE_PORT 가 함께 있을 때만 듣는다
+        const QString testCa = qEnvironmentVariable("HANISHIKI_TEST_CA");
+        if (ok && !testCa.isEmpty() && qEnvironmentVariableIsSet("HANISHIKI_CAPTURE_PORT")) {
+            QSslConfiguration conf = QSslConfiguration::defaultConfiguration();
+            const bool added = conf.addCaCertificates(testCa);
+            if (added) QSslConfiguration::setDefaultConfiguration(conf);
+            qInfo().noquote() << (added ? "[TLS] 시험용 인증서를 더했습니다" : "[TLS] 시험용 인증서를 읽지 못했습니다");
+        }
         qInfo().noquote() << "[TLS] 주 스레드에서 미리 준비:" << (be.isEmpty() ? QStringLiteral("(없음)") : be)
                           << (ok ? QStringLiteral("· 인증서 %1개").arg(cas) : QStringLiteral("· 사용 불가"));
     });
 
-#if defined(Q_OS_MACOS) && defined(__x86_64__)
+#if (defined(Q_OS_MACOS) && defined(__x86_64__)) || defined(Q_OS_LINUX)
+    // ★ 우분투판도 쓴다 — 같은 옛 맥북(Haswell Iris)이 대상이다. 화면이 검으면 HANISHIKI_SOFTWARE_RENDER=1 hanishiki 로 켜 본다.
     // ★ 인텔판에만 둔다(검토 L4) — 애플 실리콘판은 켤 때 아무것도 더 읽지 않는다(동작 그대로).
     // ★ GPU 없이 그리기(선택) — OpenCore Legacy Patcher 로 Ventura 를 올린 옛 인텔 맥(2014 MacBook Pro · Haswell Iris)용.
     //   웹 내용은 이미 GPU 를 끄고 그린다(위 QTWEBENGINE_CHROMIUM_FLAGS · 캡처 Chrome 도 --disable-gpu 계열이 기본).
@@ -322,12 +408,41 @@ int main(int argc, char *argv[])
         if (qEnvironmentVariable("HANISHIKI_SOFTWARE_RENDER") == QLatin1String("1")) why = QStringLiteral("환경 변수");
         else if (app.arguments().contains(QStringLiteral("--software-render"))) why = QStringLiteral("실행 인자");
         else if (QFileInfo::exists(flagFile)) why = QStringLiteral("표시 파일");
+#ifdef Q_OS_LINUX
+        // ★ 흰 창 · 검은 창으로 남지 않게 스스로 물러선다.
+        //   ① 그래픽 드라이버가 OpenGL 자리를 못 만들면 이번 판은 GPU 없이.
+        //   ② 앞의 두 판이 잇달아 화면이 뜨기 전에 죽었으면(드라이버 안에서 죽으면 ①로는 모른다) 표시 파일을 만들어 계속 GPU 없이.
+        //      앱 메뉴의 '그래픽 카드 없이 그리기' 로 되돌릴 수 있다. 세는 파일은 화면이 뜨면 지운다(아래 startTries).
+        if (why.isEmpty()) {
+            QOpenGLContext gl;
+            QOffscreenSurface surface;
+            surface.create();
+            if (!gl.create() || !gl.makeCurrent(&surface)) {
+                why = QStringLiteral("OpenGL 을 쓸 수 없음");
+            } else {
+                qInfo().noquote() << "[gpu]" << reinterpret_cast<const char *>(gl.functions()->glGetString(GL_RENDERER));
+                gl.doneCurrent();
+            }
+        }
+        QFile tries(dataDir + QStringLiteral("/start_tries"));
+        const int before = tries.open(QIODevice::ReadOnly) ? tries.readAll().trimmed().toInt() : 0;
+        tries.close();
+        if (why.isEmpty() && before >= 2) {
+            why = QStringLiteral("앞의 두 판이 화면을 띄우지 못함");
+            QFile flag(flagFile);
+            if (flag.open(QIODevice::WriteOnly)) flag.close();
+            LinuxDesktop::notify(QStringLiteral(APP_NAME_DISPLAY), QStringLiteral("화면이 뜨지 않아 그래픽 카드 없이 그립니다. 앱 메뉴에서 되돌릴 수 있습니다."));
+        }
+        QDir().mkpath(dataDir);
+        if (tries.open(QIODevice::WriteOnly)) { tries.write(QByteArray::number(before + 1)); tries.close(); }
+#endif
         if (!why.isEmpty()) {
             if (qEnvironmentVariableIsEmpty("QT_QUICK_BACKEND")) qputenv("QT_QUICK_BACKEND", "software");
             // ★ 자식 프로세스에 표시 변수를 새로 걸지 않는다(검토 L3) — 읽는 곳이 없고, 캡처 Chrome 은 원래 --disable-gpu.
             qInfo().noquote() << QStringLiteral("[gpu] GPU 없이 그리기 켜짐(%1) — 본 창 합성 %2")
                                      .arg(why, QString::fromLocal8Bit(qgetenv("QT_QUICK_BACKEND")));
         }
+#ifdef Q_OS_MACOS
         // OCLP 맥이면 한 줄 알린다(무엇을 바꾸지는 않는다). 흔적: Dortania 폴더 · 루트 패치 기록 · NVRAM 의 OCLP-Version.
         QString oclp;
         for (const char *p : {"/Library/Application Support/Dortania",
@@ -346,11 +461,34 @@ int main(int argc, char *argv[])
         if (!oclp.isEmpty())
             qInfo().noquote() << QStringLiteral("[gpu] OpenCore Legacy Patcher 맥(%1) — 본 창이 검거나 깜빡이면 '%2' 를 만들고 다시 켜면 GPU 없이 그립니다%3")
                                      .arg(oclp, flagFile, why.isEmpty() ? QString() : QStringLiteral(" (지금 켜짐)"));
+#endif
     }
 #endif
 
+#ifdef Q_OS_LINUX
+    LinuxDesktop::settleStyle();      // 첫 창보다 먼저 — 웹 화면은 열리는 순간의 스타일로 그려진다
+#endif
     MainWindow window;
     window.show();
+#ifdef Q_OS_LINUX
+    // 두 번째로 켠 쪽이 부르면 이 창을 앞으로 — 창을 닫고 뒤에서 받는 중이어도 다시 나온다(맥의 Dock 클릭 몫)
+    LinuxInstance instance;
+    QObject::connect(&instance, &LinuxInstance::raiseAsked, &window, [&window]() {
+        window.bringToFront();
+    });
+    QObject::connect(&instance, &LinuxInstance::quitAsked, &window, [&window]() { window.askQuit(); });
+    QObject::connect(&instance, &LinuxInstance::stopAsked, &window, &MainWindow::stopEverything);
+    instance.publish();
+    // 화면이 뜨고 3초를 버텼으면 이 판은 무사하다 — 위의 '못 뜬 판' 세기를 지운다. 제대로 끝난 판도 센 것에서 뺀다: 켜자마자 두 번
+    //   끈 것을 '드라이버 안에서 두 번 죽었다' 로 읽으면 멀쩡한 컴퓨터가 그 뒤로 내내 그래픽 카드 없이 그린다
+    const auto startedFine = []() {
+        QFile::remove(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/start_tries"));
+    };
+    QObject::connect(window.webView(), &QWebEngineView::loadFinished, &window, [&window, startedFine](bool ok) {
+        if (ok) QTimer::singleShot(3000, &window, startedFine);
+    });
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &window, startedFine);
+#endif
 
     // ★ 자가진단·자가복구 (백그라운드) — 번들 도구 검증→복구, stale lock 정리,
     //   복구 실패 항목은 로컬 LLM(Ollama/LM Studio/llama.cpp/번들 llm/)이 원인 진단.
@@ -386,6 +524,7 @@ int main(int argc, char *argv[])
     }
 #endif
 
+#ifndef Q_OS_LINUX      // 우분투판은 LinuxInstance 가 한다. 여기 두면 창을 닫고 뒤에서 받는 중에 기록 창만 눌러도 본 창이 튀어나온다
     // Dock 클릭 시 창 다시 표시
     QObject::connect(&app, &QApplication::applicationStateChanged, [&window](Qt::ApplicationState state) {
         if (state == Qt::ApplicationActive) {
@@ -396,6 +535,7 @@ int main(int argc, char *argv[])
             }
         }
     });
+#endif
 
 #ifdef Q_OS_MACOS
     // macOS Dock 우클릭 메뉴 등록 via NSApplication setDockMenu:

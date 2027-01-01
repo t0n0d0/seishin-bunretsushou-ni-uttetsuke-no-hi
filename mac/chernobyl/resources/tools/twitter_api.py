@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """Twitter API proxy using twikit - delegates all HTTP to twikit for proper TID/headers."""
 import sys
 import json

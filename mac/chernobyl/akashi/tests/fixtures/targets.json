@@ -1,0 +1,23 @@
+[
+  ["twitter", "foo", "foo"], ["twitter", "@Foo", "Foo"], ["twitter", "https://x.com/foo", "foo"], ["twitter", "https://x.com/foo/", "foo"],
+  ["twitter", "x.com/foo", "foo"], ["twitter", "https://twitter.com/foo/status/123?s=20", "foo"], ["twitter", "https://mobile.twitter.com/@foo", "foo"],
+  ["twitter", "https://fxtwitter.com/foo/status/1", "foo"], ["twitter", "https://x.com/", ""], ["twitter", "https://x.com/i/lists/123", ""],
+  ["twitter", "https://x.com/search?q=foo", ""],
+  ["instagram", "foo.bar", "foo.bar"], ["instagram", "https://www.instagram.com/foo.bar/", "foo.bar"], ["instagram", "instagram.com/foo?igsh=x", "foo"],
+  ["instagram", "https://www.instagram.com/foo/reels/", "foo"], ["instagram", "https://www.instagram.com/stories/foo/123/", "foo"],
+  ["instagram", "https://www.instagram.com/p/XYZ/", ""],
+  ["bluesky", "foo.bsky.social", "foo.bsky.social"], ["bluesky", "@foo.bsky.social", "foo.bsky.social"], ["bluesky", "foo.example.com", "foo.example.com"],
+  ["bluesky", "bsky.app", "bsky.app"], ["bluesky", "@bsky.app", "bsky.app"], ["bluesky", "https://bsky.app/profile/bsky.app", "bsky.app"],
+  ["bluesky", "https://bsky.app/profile/foo.bsky.social/post/3kabc", "foo.bsky.social"], ["bluesky", "bsky.app/profile/did:plc:abc", "did:plc:abc"],
+  ["bluesky", "https://main.bsky.dev/profile/foo.com", "foo.com"], ["bluesky", "https://bsky.app/", ""],
+  ["fanbox", "foo", "foo"], ["fanbox", "@foo", "foo"], ["fanbox", "https://foo.fanbox.cc/", "foo"], ["fanbox", "https://foo.fanbox.cc", "foo"],
+  ["fanbox", "foo.fanbox.cc", "foo"], ["fanbox", "https://foo.fanbox.cc/posts/123", "foo"], ["fanbox", "https://www.fanbox.cc/@foo", "foo"],
+  ["fanbox", "https://www.fanbox.cc/@foo/posts/123", "foo"], ["fanbox", "https://www.fanbox.cc/%40foo?utm=1", "foo"], ["fanbox", "fanbox.cc/@foo", "foo"],
+  ["fanbox", "https://www.fanbox.cc/", ""],
+  ["tumblr", "foo", "foo"], ["tumblr", "foo.tumblr.com", "foo"], ["tumblr", "https://foo.tumblr.com/", "foo"], ["tumblr", "https://foo.tumblr.com/post/123/abc", "foo"],
+  ["tumblr", "https://www.tumblr.com/foo", "foo"], ["tumblr", "https://www.tumblr.com/foo/123/slug?source=share", "foo"], ["tumblr", "tumblr.com/foo", "foo"],
+  ["tumblr", "https://www.tumblr.com/blog/foo", "foo"], ["tumblr", "https://www.tumblr.com/blog/view/foo", "foo"], ["tumblr", "https://www.tumblr.com/dashboard/blog/foo/1", "foo"],
+  ["tumblr", "https://www.tumblr.com/", ""], ["tumblr", "https://blog.example.com/a", "https://blog.example.com/a"],
+  ["spinspin", "@foo", "foo"], ["spinspin", "https://spin-spin.com/@foo", "foo"], ["spinspin", "spin-spin.com/foo?x=1", "foo"],
+  ["asked", "foo", "foo"], ["asked", "https://asked.kr/foo", "foo"], ["asked", "asked.kr/foo/", "foo"], ["asked", "https://asked.kr", ""]
+]

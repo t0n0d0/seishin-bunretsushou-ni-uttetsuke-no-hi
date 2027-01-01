@@ -8,6 +8,8 @@
 #include <atomic>
 #include <type_traits>   // 인텔판 msg<> — 큰 구조체 반환은 objc_msgSend_stret
 #include "Config.h"
+#include "Common.h"
+#include <QColor>
 #include <QResizeEvent>
 #include "HanishikiBackend.h"
 #include "PenBackend.h"
@@ -60,6 +62,16 @@ protected:
 #elif defined(Q_OS_WIN)
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
+#elif defined(Q_OS_LINUX)
+#include "LinuxDesktop.h"
+#include "LinuxWindow.h"
+#include <QFile>
+#include <QMenu>
+#include <QPushButton>
+#include <QShortcut>
+#include <functional>
+#include <QStyleHints>
+#include <QWindow>
 #endif
 
 // ★ 화면(UI) 전용 프로필 — 화면이 적어 둔 설정이 켤 때마다 남는다.
@@ -81,6 +93,88 @@ static QWebEngineProfile *uiProfile()
     return p;
 }
 
+// ── 창 크기 바꾸기 ─────────────────────────────────────────────────────
+//   창을 지금 화면의 작업 영역 안으로 — 넘치면 줄이고, 밖으로 나간 쪽만 안으로 민다(계산은 Common::fitWindowRect)
+static void keepInsideScreen(QWidget *w)
+{
+#ifdef Q_OS_LINUX
+    // Wayland 의 앱은 자기 창이 어디 있는지 모르고, 화면에서 위 막대와 독이 차지한 몫도 모른다 — 크기만 화면 안으로 맞춘다.
+    //   위 막대 몫 32px 은 늘 뺀다. 그보다 작게 하는 것은 부르는 쪽이 정한다.
+    if (const QScreen *sc = w->screen() ? w->screen() : QGuiApplication::primaryScreen()) {
+        const QSize room = sc->geometry().size() - QSize(0, 32);
+        const QSize to = w->size().boundedTo(room).expandedTo(w->minimumSize());
+        if (to != w->size()) w->resize(to);
+    }
+    return;
+#else
+    QScreen *sc = QGuiApplication::screenAt(w->frameGeometry().center());
+    if (!sc) sc = w->screen() ? w->screen() : QGuiApplication::primaryScreen();
+    if (!sc) return;
+    const QRect f = w->frameGeometry();
+    const QSize frame = f.size() - w->size();   // 제목줄 몫(화면을 제목줄까지 올려 보통 0)
+    const QRect to = Common::fitWindowRect(f, sc->availableGeometry(), w->minimumSize() + frame);
+    if (to.size() != f.size()) w->resize(to.size() - frame);
+    if (to.topLeft() != f.topLeft()) w->move(to.topLeft());
+#endif
+}
+#ifdef Q_OS_LINUX
+//   핸드폰 크기 — 세로 812 는 배율 200% 인 13인치 화면(세로 800)보다 크다. 위 막대(32)와 아래 독(약 88)을 뺀 만큼만.
+static QSize phoneSize(const QWidget *w)
+{
+    const QScreen *sc = w->screen() ? w->screen() : QGuiApplication::primaryScreen();
+    return QSize(375, sc ? qBound(480, sc->geometry().height() - 120, 812) : 680);
+}
+#endif
+//   가로 가운데와 위쪽은 그 자리에 두고 크기만 — 왼쪽 위를 붙들고 키우면 핸드폰 크기에서 넓힐 때 오른쪽이 화면 밖으로 나갔다
+//   (1680 화면에서 152px — 검토)
+static void resizeInPlace(QWidget *w, const QSize &size)
+{
+    const QRect was = w->frameGeometry();
+    w->resize(size);
+#ifndef Q_OS_LINUX          // Wayland 의 창은 스스로 자리를 옮기지 못한다
+    w->move(was.center().x() - w->frameGeometry().width() / 2, was.top());
+#else
+    Q_UNUSED(was);
+#endif
+    keepInsideScreen(w);
+}
+
+#ifdef Q_OS_LINUX
+//   메뉴에서 고른 크기로. 최대화 · 전체 화면을 푸는 것은 창 관리자가 나중에 답하고, 그 답에는 예전 크기가 들어 있다 — 바로 바꾸면
+//   그 답이 덮어써 한 번 더 눌러야 했다. 답(크기가 바뀐 때)을 기다렸다가 바꾼다. 답이 없으면 0.5초 뒤에
+static void resizeFromMenu(QWidget *top, const QSize &size)
+{
+    if (!(top->windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))) { top->showNormal(); resizeInPlace(top, size); return; }
+    class After : public QObject {
+    public:
+        After(QWidget *w, const QSize &to) : QObject(w), m_w(w), m_to(to)
+        {
+            w->installEventFilter(this);
+            QTimer::singleShot(500, this, [this]() { go(); });
+        }
+        bool eventFilter(QObject *, QEvent *e) override
+        {
+            if (e->type() == QEvent::Resize) QTimer::singleShot(0, this, [this]() { go(); });
+            return false;
+        }
+    private:
+        void go()
+        {
+            if (m_done) return;
+            m_done = true;
+            m_w->removeEventFilter(this);
+            if (!(m_w->windowState() & (Qt::WindowMaximized | Qt::WindowFullScreen))) resizeInPlace(m_w, m_to);
+            deleteLater();
+        }
+        QWidget *m_w;
+        QSize m_to;
+        bool m_done = false;
+    };
+    new After(top, size);
+    top->showNormal();
+}
+#endif
+
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
@@ -99,7 +193,12 @@ MainWindow::MainWindow(QWidget *parent)
     //   창을 핸드폰 폭까지 줄일 수 있게 낮춘다. 그 폭에서 어떻게 보이는지는
     //   실제로 390x844 로 재서 사이드바·툴바·입력칸을 고쳤다.
     setMinimumSize(360, 480);
-    resize(1180, 820);   // 저장된 것이 없을 때의 기본. 아래에서 있으면 덮어쓴다.
+    // ★ 기본은 핸드폰 크기(375×812) — 사용자 2026-12-11 "핸드폰 사이즈 창 크기로 조작".
+    //   화면(index.html #warm-editorial)이 560px 이하에서 엄지 조작 배치로 바뀐다.
+    resize(375, 812);   // 저장된 것이 없을 때의 기본. 아래에서 있으면 덮어쓴다.
+#ifdef Q_OS_LINUX
+    resize(phoneSize(this));
+#endif
 
     // QMainWindow 배경 — HTML 페이지 배경(--bg)과 반드시 같아야 한다.
     //   이 색이 신호등 주변 타이틀바 띠로 그대로 보이기 때문에, 다르면 창 위쪽에
@@ -107,7 +206,7 @@ MainWindow::MainWindow(QWidget *parent)
     //   본문은 흰데 타이틀바만 베이지로 남아 있었다).
     setStyleSheet(R"(
         QMainWindow {
-            background-color: #FFFFFF;
+            background-color: #F7F5F0;
         }
         QDockWidget {
             background-color: #1A1A1A;
@@ -151,6 +250,12 @@ MainWindow::MainWindow(QWidget *parent)
     setAttribute(Qt::WA_ContentsMarginsRespectsSafeArea, false);
     central->setAttribute(Qt::WA_ContentsMarginsRespectsSafeArea, false);
 #endif
+#ifdef Q_OS_LINUX
+    const bool darkNow = QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark;      // 화면이 뜨면 화면의 테마가 정한다(setChromeTheme)
+    m_pageBg = darkNow ? QStringLiteral("#1F1E1D") : QStringLiteral("#F7F5F0");
+    LinuxWindow::instance()->setDark(darkNow);
+    setStyleSheet(QStringLiteral("QMainWindow { background-color: %1; }").arg(m_pageBg));
+#endif
 
     // WebEngineView (main UI)
     m_webView = new QWebEngineView(this);
@@ -175,6 +280,17 @@ MainWindow::MainWindow(QWidget *parent)
     //   클래스(PenBackend.cpp/.h)는 남겨 둔다. 나중에 미러 UI 를 붙일 생각이면
     //   여기서 다시 등록하고 위 콜백 9종을 화면에 정의하면 된다.
     m_webView->page()->setWebChannel(m_channel);
+#ifdef Q_OS_LINUX
+    // ★ 창은 LinuxWindow 가 맡는다 — 제목 줄 없는 창 · 끌기 · 크기 바꾸기. 화면이 그린 단추 셋은 채널의 "win" 으로 온다.
+    m_channel->registerObject(QStringLiteral("win"), LinuxWindow::instance());
+    LinuxWindow::instance()->adopt(this, QStringLiteral("main"), central, m_webView);
+    LinuxWindow::instance()->onMenu = [this](QWidget *top, const QPoint &at) { showAppMenu(top, at); };
+    // 앱의 다른 곳(업데이트 뒤 다시 켜기 …)이 끝내기를 부르면 창을 닫으며 '뒤에서 계속' 으로 새지 않게 — 받는 중일 때만 묻는다
+    LinuxWindow::instance()->onQuit = [this]() { if (!m_backend || !m_backend->isAnyRunning()) quitWithoutAsking(); };
+    m_webView->page()->setBackgroundColor(QColor(m_pageBg));      // 화면이 뜨기 전에 흰 창이 번쩍이지 않게
+    watchPage(m_webView);
+    connect(qApp, &QGuiApplication::lastWindowClosed, this, &MainWindow::quitIfIdleBehind);
+#endif
 
     // ★ file:// 페이지에서 qrc:// 리소스 (qwebchannel.js, 폰트 등) 접근 허용 — CORS 우회
     m_webView->settings()->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, true);
@@ -185,7 +301,7 @@ MainWindow::MainWindow(QWidget *parent)
     //   먼저 app 번들 옆 (또는 resources 폴더) 의 index.html 시도, 없으면 qrc.
     QString externalHtml;
     QStringList candidates;
-#ifdef Q_OS_MACOS
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
     // .app/Contents/Resources/html/index.html (옆 외부 파일 — codesign 후에도 OK)
     candidates << QCoreApplication::applicationDirPath() + "/../Resources/html/index.html";
 #endif
@@ -240,6 +356,13 @@ MainWindow::MainWindow(QWidget *parent)
 
     // Menu bar
     setupMenu();
+#ifdef Q_OS_LINUX
+    // 메뉴 막대는 두지 않는다 — 창 위쪽은 화면의 머리 띠다. 같은 일은 화면이 여는 앱 메뉴(showAppMenu)와 창마다 다는 단축키가 한다.
+    menuBar()->setNativeMenuBar(false);
+    menuBar()->hide();
+    for (QAction *a : findChildren<QAction *>()) a->setShortcut(QKeySequence());     // 숨은 메뉴의 단축키가 창의 것과 겹치지 않게
+    addWindowKeys(this);
+#endif
 
     // Apply titlebar styling after show. 0ms 는 너무 일러 Qt 가 styleMask 를 되돌릴 수
     // 있어(FullSizeContentView 풀림 → 흰 띠) 창이 완전히 realize 된 뒤 한 번 더 적용.
@@ -253,26 +376,49 @@ MainWindow::MainWindow(QWidget *parent)
     //   화면 구성이 바뀌어 창이 화면 밖으로 나가는 일이 없도록, 복원한 창이
     //   지금 화면들과 겹치지 않으면 기본 크기로 되돌린다.
     if (m_backend && m_backend->config()) {
-        // ★ 설정은 원래 화면이 다 뜬 뒤에 JS 가 backend.loadConfig() 를 불러야 읽혔다.
+        // ★ 설정은 원래 화면이 다 뜬 뒤에 JS 가 backend.loadConfigFor() 를 불러야 읽혔다.
         //   창을 만드는 이 시점엔 아직 비어 있어서, 복원할 값이 없어 늘 기본 크기로
         //   열렸다(저장은 되는데 복원만 안 되던 원인). 여기서 먼저 읽는다.
         //   뒤에 JS 가 다시 읽어도 같은 파일이라 문제되지 않는다.
         m_backend->config()->load();
         const QByteArray geo = QByteArray::fromBase64(
             m_backend->config()->windowGeometry().toLatin1());
-        if (!geo.isEmpty() && restoreGeometry(geo)) {
+        // 핸드폰 크기 배치로 바뀐 뒤 처음 켤 때 한 번은 저장된 넓은 창 대신 375×812 로 연다.
+        //   그 뒤로는 사용자가 정한 크기를 그대로 기억한다(창 › 넓게 로 언제든 돌아갈 수 있다).
+        //   표시는 설정 파일에 — 창을 닫을 때 크기와 같이 저장된다.
+        const bool phoneOnce = !m_backend->config()->phoneLayoutSeen();
+        if (phoneOnce) {
+            m_backend->config()->setPhoneLayoutSeen(true);
+            // ★ 옛 넓은 창의 크기를 바로 지워 저장한다(검토) — 크기는 창을 닫을 때에만 새로 적히는데, 그 사이의 저장(입력값이 바뀔 때마다)이
+            //   '이미 열었다' 와 옛 크기를 함께 적었다. 그 판이 강제 종료로 끝나면 다음엔 넓은 창으로 열리고 핸드폰 크기는 다시 오지 않았다.
+            //   (메모리에서만 지우면 화면이 설정을 다시 읽을 때 되살아난다)
+            if (!geo.isEmpty()) {
+                m_backend->config()->setWindowGeometry(QString());
+                m_backend->config()->save();
+            }
+        } else if (!geo.isEmpty()) {
             bool onScreen = false;
-            const QRect mine = frameGeometry();
-            for (QScreen *sc : QGuiApplication::screens())
-                if (sc->availableGeometry().intersects(mine)) { onScreen = true; break; }
+            if (restoreGeometry(geo)) {
+                const QRect mine = frameGeometry();
+                for (QScreen *sc : QGuiApplication::screens())
+                    if (sc->availableGeometry().intersects(mine)) { onScreen = true; break; }
+            }
+            // ★ 되살리지 못했으면(화면 폭이 저장할 때와 크게 다르면 Qt 가 통째로 거절한다 · 화면 밖) 크기만은 되살려 가운데에 둔다(검토).
+            //   거절을 '저장된 것 없음' 으로 치면 외장 화면에서 넓게 쓰던 창이 맥북 화면에서 핸드폰 크기로 열리고, 닫을 때 그 크기가 저장됐다.
             if (!onScreen) {
-                resize(1180, 820);
-                move(QGuiApplication::primaryScreen()->availableGeometry().center()
-                     - rect().center());
+                const QSize was = m_backend->config()->windowSize();
+                resize(was.isValid() ? was.expandedTo(minimumSize()) : QSize(375, 812));
+#ifndef Q_OS_LINUX
+                if (QScreen *sc = QGuiApplication::primaryScreen()) move(sc->availableGeometry().center() - rect().center());
+#endif
+                keepInsideScreen(this);
             }
         }
     }
 
+#ifdef Q_OS_LINUX
+    if (!isMaximized() && !isFullScreen()) keepInsideScreen(this);     // 더 큰 화면에서 쓰던 크기로 열리지 않게
+#endif
     m_dockMenu = createDockMenu();
 
     // ★ 앱을 켜자마자 잠 방지를 걸지 않는다. 예전엔 0.5초 뒤 수집이 없어도 걸었고, 첫 수집이
@@ -319,7 +465,11 @@ void MainWindow::populatePlatformMenu()
                     windowOnly ? (label + "  (별도 창)") : label);
                 connect(a, &QAction::triggered, this, [this, id, label, windowOnly]() {
                     if (windowOnly) { openFeatureWindow(id, label); return; }
+#ifdef Q_OS_LINUX
+                    bringToFront();
+#else
                     show(); raise(); activateWindow();
+#endif
                     m_webView->page()->runJavaScript(
                         QString("if(window.switchTab) switchTab('%1')").arg(id));
                 });
@@ -330,7 +480,11 @@ void MainWindow::populatePlatformMenu()
             m_platformMenu->addSeparator();
             QAction *batch = m_platformMenu->addAction(QStringLiteral("일괄 다운로드…"));
             connect(batch, &QAction::triggered, this, [this]() {
+#ifdef Q_OS_LINUX
+                bringToFront();
+#else
                 show(); raise(); activateWindow();
+#endif
                 m_webView->page()->runJavaScript(
                     QStringLiteral("if(window.openBatchModal) openBatchModal();"
                                    "else appendLog('이 판에는 일괄 다운로드가 없습니다','error','settings');"));
@@ -354,7 +508,11 @@ void MainWindow::populatePlatformMenu()
 void MainWindow::openFeatureWindow(const QString &tabId, const QString &title)
 {
     if (QWidget *w = m_featureWindows.value(tabId).data()) {
+#ifdef Q_OS_LINUX
+        LinuxWindow::instance()->bring(w);
+#else
         w->show(); w->raise(); w->activateWindow();
+#endif
         return;
     }
 
@@ -374,6 +532,16 @@ void MainWindow::openFeatureWindow(const QString &tabId, const QString &title)
     auto *lay = new QVBoxLayout(win);
     lay->setContentsMargins(0, 0, 0, 0);
     lay->addWidget(view);
+#ifdef Q_OS_LINUX
+    // 본 창과 같은 모양으로 — 보이기 전에 맡긴다(제목 줄 없는 창은 처음 뜰 때 정해진다)
+    win->setObjectName(QStringLiteral("featureWindow"));
+    win->setStyleSheet(QStringLiteral("#featureWindow { background-color: %1; }").arg(m_pageBg));
+    view->page()->setBackgroundColor(QColor(m_pageBg));
+    LinuxWindow::instance()->adopt(win, tabId, win, view);
+    addWindowKeys(win);
+    watchPage(view);
+    keepInsideScreen(win);
+#endif
 
     QUrl url = m_webView ? m_webView->url() : QUrl("qrc:/html/index.html");
     url.setFragment("window=" + tabId);
@@ -428,15 +596,7 @@ QMenu *MainWindow::createDockMenu()
     stopAction->setObjectName("dockStop");
     stopAction->setEnabled(false);
     connect(stopAction, &QAction::triggered, this, [this]() {
-        if (m_backend) {
-            // 모든 실행 중인 플랫폼 중지
-            // ★ tumblr 가 빠져 있었다 — 内閣会는 tumblr 도 돌리는데 이 경로로는
-            //   영영 안 멈췄다. 목록에 없는 플랫폼은 중지 버튼이 없는 것과 같다.
-            for (const auto &p : {"twitter", "bluesky", "tumblr", "youtube",
-                                  "discord", "instagram", "crawl"}) {
-                m_backend->stopCollection(p);
-            }
-        }
+        if (m_backend) m_backend->stopAllCollections();
     });
 
     m_dockMenu = menu;
@@ -451,7 +611,7 @@ void MainWindow::updateDockMenu()
     auto *statsAction = m_dockMenu->findChild<QAction*>("dockStats");
     auto *stopAction = m_dockMenu->findChild<QAction*>("dockStop");
 
-    bool running = m_backend && m_backend->isAnyRunning();
+    bool running = m_backend && m_backend->somethingToStop();
 
     if (statusAction) {
         statusAction->setText(running ? "상태: 수집 중..." : "상태: 대기");
@@ -580,12 +740,19 @@ void MainWindow::setupMenu()
     });
     winMenu->addAction(fitAction);
 
-    auto *resetAction = new QAction("기본 크기로", this);
+    auto *resetAction = new QAction("핸드폰 크기로 (375×812)", this);
     connect(resetAction, &QAction::triggered, this, [this]() {
         showNormal();
-        resize(1180, 820);
+        resizeInPlace(this, QSize(375, 812));
     });
     winMenu->addAction(resetAction);
+
+    auto *wideAction = new QAction("넓게 (1180×820)", this);
+    connect(wideAction, &QAction::triggered, this, [this]() {
+        showNormal();
+        resizeInPlace(this, QSize(1180, 820));
+    });
+    winMenu->addAction(wideAction);
 
     // ★ Tools menu (anipo / AINU) 제거 — companion apps 미사용 + 번들에 포함 안 됨.
     //   소스 폴더 (485MB) 도 삭제됨. openExternalApp 함수도 같이 제거.
@@ -593,12 +760,20 @@ void MainWindow::setupMenu()
 
 void MainWindow::openFolderDialog()
 {
+#ifdef Q_OS_LINUX
+    QWidget *over = QApplication::activeWindow() ? QApplication::activeWindow() : this;
+    QString folder = QFileDialog::getExistingDirectory(over, QStringLiteral("폴더 열기"),
+                                                       QStandardPaths::writableLocation(QStandardPaths::DownloadLocation));
+#else
     QString folder = QFileDialog::getExistingDirectory(this, "Open Folder");
+#endif
     if (!folder.isEmpty()) {
 #ifdef Q_OS_MACOS
         QProcess::startDetached("open", {folder});
 #elif defined(Q_OS_WIN)
         QProcess::startDetached("explorer", {folder});
+#elif defined(Q_OS_LINUX)
+        LinuxDesktop::openPath(folder);
 #else
         QProcess::startDetached("xdg-open", {folder});
 #endif
@@ -608,16 +783,22 @@ void MainWindow::openFolderDialog()
 
 // 화면 배율 — 창 크기를 바꿀 때 어떻게 할지 설정에서 고른다(2026-09-15·18).
 //   둘 다(기본) — 창 폭에 비례해 커지고 작아지다가(기준 1180px), 80% 에 닿으면 거기서 멈추고
-//     그보다 좁으면 배치가 바뀐다(칸이 세로로 쌓이고 560px 아래에선 사이드바가 접힌다).
+//     그보다 좁으면 배치가 바뀐다(칸이 세로로 쌓이고, 화면 안쪽 560px = 창 448px 아래에선
+//     핸드폰 배치가 되며 배율이 100% 로 돌아온다).
 //     사용자: "A·B 둘 다" → 고르는 것이 아니라 두 가지가 같이 일어나게.
 //   배치 바꾸기 — 배율 100%. 좁아지면 배치만 바뀐다(index.html 의 @media).
-//   통째로 크기 조절 — 0.5~1.6배. 배치는 그대로 두고 화면 전체가 커지고 작아진다.
+//   통째로 크기 조절 — 0.5~1.6배. 배치는 그대로 두고 화면 전체가 커지고 작아진다(창 448px 아래는 핸드폰 배치 100%).
 //   고른 값은 화면(localStorage 'uiScaleMode')이 기억해, 켤 때마다 setUiScaleMode 로 알려 준다.
 static MainWindow::ScaleMode g_scaleMode = MainWindow::ScaleBoth;
 
 qreal MainWindow::zoomForWidth(int w)
 {
     if (g_scaleMode == ScaleLayout) return 1.0;
+    // ★ 핸드폰 폭 — 어느 방식이든 100%. 80% 로 두면 375px 창의 화면 안쪽이 469px 이 되어, 엄지 크기로 그린 단추(52px)가
+    //   42px 로 줄고 맨 위 28px 상태 띠가 신호등 단추를 다 못 피한다. 448 = 560(화면이 핸드폰 배치로 바뀌는
+    //   폭) × 0.8 — 80% 배율에서 핸드폰 배치가 시작되던 바로 그 창 폭이라, 배치와 배율이 같이 바뀐다.
+    //   '통째로 크기 조절' 도 여기서는 핸드폰 배치다 — 반으로 줄이면 넓은 배치가 6.5px 글씨로 나와 읽을 수 없었다(검토).
+    if (w <= 448) return 1.0;
     const qreal floor = (g_scaleMode == ScaleBoth) ? 0.80 : 0.50;
     qreal z = w / 1180.0;
     if (z < floor) z = floor;
@@ -797,6 +978,9 @@ void MainWindow::setDragHover(bool on)
 
 void MainWindow::setDragRegions(const QString &key, const QString &json)
 {
+#ifdef Q_OS_LINUX
+    LinuxWindow::instance()->setRegions(key, json);
+#else
     DragRegions r;
     const QJsonObject o = QJsonDocument::fromJson(json.toUtf8()).object();
     auto read = [](const QJsonArray &a, QList<QRectF> &out) {
@@ -815,6 +999,7 @@ void MainWindow::setDragRegions(const QString &key, const QString &json)
                                  .arg(r.zones.size()).arg(r.holes.size()).arg(k);
     }
     g_dragRegions.insert(k, r);
+#endif
 }
 
 qint64 MainWindow::s_nativeDragAt = 0;
@@ -835,6 +1020,9 @@ void MainWindow::installWindowDragFilter()
 
 void MainWindow::armWindowMove()
 {
+#ifdef Q_OS_LINUX
+    LinuxWindow::instance()->moveNow();      // 커서를 따라 옮기는 아래 길은 Wayland 에 없다 — 데스크톱에 맡긴다
+#else
     // 창 서버가 방금 이 누름을 가져갔다면 옛 방식이 끼어들 까닭이 없다(둘이 싸운다).
     if (QDateTime::currentMSecsSinceEpoch() - s_nativeDragAt < 1500) return;
     if (!leftMouseDown()) return;                  // 이미 뗐다 — 늦게 온 요청은 버린다
@@ -845,6 +1033,7 @@ void MainWindow::armWindowMove()
     m_dragWin = w;
     m_dragOffset = QCursor::pos() - w->pos();
     startDragTimer();
+#endif
 }
 
 void MainWindow::startDragTimer()
@@ -876,8 +1065,201 @@ QList<QWebEngineView *> MainWindow::allWebViews() const
     return views;
 }
 
+#ifdef Q_OS_LINUX
+// ── 우분투판의 끝내기 ──────────────────────────────────────────────────────
+//   맥은 창을 닫아도 앱이 Dock 에 남고 메뉴 막대로 끝낸다. 우분투에는 그 자리가 없어, 창이 없는 앱은 켜져 있는지도 알 수 없다.
+//   그래서 창을 닫을 때 — 받는 중이면 묻고, 内閣会 · 정리 · 백업이 돌면 알리고 뒤에 남고(다 끝나면 저절로 끝난다), 아니면 끝낸다.
+static std::atomic<bool> s_noAsk{false};
+void MainWindow::quitWithoutAsking() { s_noAsk.store(true); }
+
+void MainWindow::quitNow()
+{
+    quitWithoutAsking();
+    QCoreApplication::quit();
+}
+
+// 물음을 이 창에 딸려 띄울까 — ★ 최소화했거나 가려진 창에 딸린 물음은 데스크톱이 그리지 않는다. 보이지 않는 물음을 기다리느라 앱이 멎은 듯 된다
+//   (독의 '끝내기' · '모든 창 닫기'). 본 창이 화면에 보일 때만 딸려 띄우고, 아니면 따로 띄운다
+static QWidget *questionOver(QWidget *w)
+{
+    return LinuxWindow::instance()->onScreen(w) ? w : nullptr;
+}
+
+// 떠 있는 물음 — 하나만. ★ 독의 '끝내기' 를 두 번 고르거나, 창을 닫는 물음이 뜬 채로 고르면 물음이 두 겹이 되었다(검토 19회차)
+static QPointer<QMessageBox> s_question;
+static bool questionOpen()
+{
+    if (!s_question || !s_question->isVisible()) return false;
+    s_question->raise();
+    s_question->activateWindow();
+    return true;
+}
+
+void MainWindow::askQuit(QWidget *over)
+{
+    if (questionOpen()) return;
+    // ★ 깃발(isAnyRunning)만 보면 안 된다 — 중지 뒤 곧바로 누른 시작은 앞 판이 정리를 마칠 때까지 '차례 기다리는 중' 이고 아직 깃발이 없다.
+    //   그 사이에 창을 닫으면 묻지도 않고 앱이 끝나, 방금 누른 시작이 사라졌다(검토 19회차)
+    const bool collecting = m_backend && m_backend->somethingToStop();
+    if (collecting || (m_backend && m_backend->isAfterWorkRunning())) {
+        QMessageBox box(QMessageBox::Question, QStringLiteral(APP_NAME_DISPLAY),
+                        collecting ? QStringLiteral("수집이 진행 중입니다. 끝낼까요?") : QStringLiteral("정리 · 백업이 진행 중입니다. 끝낼까요?"),
+                        QMessageBox::NoButton, over && over->isVisible() ? over : questionOver(this));
+        box.setInformativeText(QStringLiteral("끝내면 하던 일이 멈춥니다. 이미 받은 것은 그대로 남습니다."));
+        QPushButton *quit = box.addButton(QStringLiteral("끝내기"), QMessageBox::AcceptRole);
+        box.setDefaultButton(box.addButton(QStringLiteral("취소"), QMessageBox::RejectRole));
+        s_question = &box;
+        box.exec();
+        if (box.clickedButton() != quit) return;
+    }
+    quitNow();
+}
+
+void MainWindow::quitIfIdleBehind()
+{
+    if (!m_behind || isVisible() || !m_backend) return;
+    if (m_backend->somethingToStop() || m_backend->isNaikakukaiRunning() || m_backend->isAfterWorkRunning()) return;
+    for (const QWidget *w : QApplication::topLevelWidgets())
+        if (w->isVisible() && w->isWindow()) return;      // 기록 창 · 물음이 떠 있다 — 그것이 닫히면 다시 본다(lastWindowClosed)
+    qInfo() << "[끝내기] 뒤에서 하던 일이 모두 끝났다 — 앱도 끝낸다";
+    quitNow();
+}
+
+void MainWindow::stopEverything()
+{
+    if (m_backend) m_backend->stopAllCollections();
+}
+
+void MainWindow::bringToFront()
+{
+    // 물음이 이미 화면에 있으면 그것만 앞으로 청한다 — 본 창을 새로 올리면 물음을 덮고, 덮인 물음이 창을 막아 앱이 멎은 것처럼 보인다
+    QWidget *ask = QApplication::activeModalWidget();
+    if (ask && LinuxWindow::instance()->onScreen(ask)) { ask->raise(); ask->activateWindow(); return; }
+    m_behind = false;      // 다시 나왔다 — 창을 새로 올리느라 잠깐 내리는 사이를 '할 일이 끝난 뒤' 로 보지 않게
+    LinuxWindow::instance()->bring(this);
+}
+
+void MainWindow::addWindowKeys(QWidget *top)
+{
+    auto key = [top](const char *seq, std::function<void()> f) {
+        auto *s = new QShortcut(QKeySequence(QString::fromLatin1(seq)), top);
+        s->setAutoRepeat(false);
+        connect(s, &QShortcut::activated, top, std::move(f));
+    };
+    key("Ctrl+Q", [this, top]() { askQuit(top); });
+    key("Ctrl+W", [top]() { QTimer::singleShot(0, top, &QWidget::close); });
+    key("Ctrl+O", [this]() { openFolderDialog(); });
+    key("Ctrl+Shift+Z", [top]() { LinuxWindow::instance()->toggleMaximized(top); });
+    const auto full = [top]() { if (top->isFullScreen()) top->setWindowState(top->windowState() & ~Qt::WindowFullScreen); else top->showFullScreen(); };
+    key("Ctrl+Shift+F", full);
+    key("F11", full);
+}
+
+// 앱 메뉴 — 맥의 메뉴 막대(기능 · 창)와 Dock 메뉴(상태 · 수집 중지)를 한 곳에. 화면의 ⋯ 단추나 머리 띠를 오른쪽 누르면 열린다.
+void MainWindow::showAppMenu(QWidget *top, const QPoint &at)
+{
+    auto *m = new QMenu(top);        // ★ 누른 그 창의 것으로 — Wayland 는 메뉴를 부모 창에서 잰 자리에 띄운다
+    m->setAttribute(Qt::WA_DeleteOnClose);
+    LinuxWindow::instance()->dressMenu(m);
+    if (m_platformMenu) { LinuxWindow::instance()->dressMenu(m_platformMenu); m->addMenu(m_platformMenu); }
+    // 단축키는 글로만 보인다 — 진짜 단축키는 창에 달려 있다(addWindowKeys). 여기에도 걸면 둘이 겹쳐 아무것도 안 된다
+    auto item = [top](QMenu *to, const QString &text, const char *keys, std::function<void()> f) {
+        QAction *a = to->addAction(keys ? text + QLatin1Char('\t') + QString::fromLatin1(keys) : text);
+        connect(a, &QAction::triggered, top, std::move(f), Qt::QueuedConnection);
+        return a;
+    };
+    QMenu *w = m->addMenu(QStringLiteral("창"));
+    LinuxWindow::instance()->dressMenu(w);
+    item(w, QStringLiteral("최소화"), nullptr, [top]() { LinuxWindow::instance()->minimize(top); });
+    item(w, top->isMaximized() ? QStringLiteral("원래 크기로") : QStringLiteral("최대화"), "Ctrl+Shift+Z",
+         [top]() { LinuxWindow::instance()->toggleMaximized(top); });
+    item(w, top->isFullScreen() ? QStringLiteral("전체 화면 끝내기") : QStringLiteral("전체 화면"), "F11",
+         [top]() { if (top->isFullScreen()) top->setWindowState(top->windowState() & ~Qt::WindowFullScreen); else top->showFullScreen(); });
+    w->addSeparator();
+    item(w, QStringLiteral("핸드폰 크기로"), nullptr, [top]() { resizeFromMenu(top, phoneSize(top)); });
+    item(w, QStringLiteral("넓게"), nullptr, [top]() { resizeFromMenu(top, QSize(1180, 680)); });
+    m->addSeparator();
+    item(m, QStringLiteral("폴더 열기…"), "Ctrl+O", [this]() { openFolderDialog(); });
+    if (m_backend && m_backend->somethingToStop()) item(m, QStringLiteral("수집 모두 중지"), nullptr, [this]() { stopEverything(); });
+    // 화면이 검거나 깨질 때의 길 — main.cpp 가 켤 때 이 표시 파일을 본다
+    const QString flag = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/software_render");
+    QAction *soft = item(m, QStringLiteral("그래픽 카드 없이 그리기"), nullptr, [top, flag]() {
+        const bool on = !QFileInfo::exists(flag);
+        bool ok = true;
+        if (on) { QFile f(flag); ok = f.open(QIODevice::WriteOnly); }
+        else ok = QFile::remove(flag);
+        QMessageBox::information(top, QStringLiteral(APP_NAME_DISPLAY),
+            !ok ? QStringLiteral("설정을 저장하지 못했습니다.")
+                : on ? QStringLiteral("다음에 켤 때부터 그래픽 카드 없이 그립니다. 창이 검거나 깨져 보일 때 쓰는 설정입니다.")
+                     : QStringLiteral("다음에 켤 때부터 그래픽 카드로 그립니다."));
+    });
+    soft->setCheckable(true);
+    soft->setChecked(QFileInfo::exists(flag));
+    m->addSeparator();
+    item(m, QStringLiteral("창 닫기"), "Ctrl+W", [top]() { top->close(); });
+    item(m, QStringLiteral("끝내기"), "Ctrl+Q", [this, top]() { askQuit(top); });
+    m->popup(at);
+}
+
+void MainWindow::watchPage(QWebEngineView *view)
+{
+    connect(view->page(), &QWebEnginePage::renderProcessTerminated, view,
+            [this, view](QWebEnginePage::RenderProcessTerminationStatus status, int code) {
+        if (status == QWebEnginePage::NormalTerminationStatus) return;
+        qWarning() << "[UI] 화면 프로세스가 끝났다 — 상태" << int(status) << "코드" << code;
+        if (view == m_webView) m_uiReady = false;        // 그 사이의 JS 는 담아 두었다가 다시 뜬 뒤에
+        // 1분에 세 번까지만 다시 읽는다 — 읽자마자 죽는 것을 끝없이 되풀이하지 않게
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        QVariantList past = view->property("hxReloads").toList();
+        while (!past.isEmpty() && now - past.first().toLongLong() > 60000) past.removeFirst();
+        if (past.size() >= 3) {
+            LinuxDesktop::notify(QStringLiteral(APP_NAME_DISPLAY), QStringLiteral("화면을 그리지 못하고 있습니다. 앱을 끝냈다가 다시 켜 주세요."));
+            return;
+        }
+        past << now;
+        view->setProperty("hxReloads", past);
+        QTimer::singleShot(500, view, [view]() { view->reload(); });
+    });
+}
+#endif
+
 void MainWindow::closeEvent(QCloseEvent *event)
 {
+#ifdef Q_OS_LINUX
+    bool behind = false;        // 창만 닫고 뒤에서 계속한다
+    if (!s_noAsk.load()) {
+        if (questionOpen()) { event->ignore(); return; }
+        const bool collecting = m_backend && m_backend->somethingToStop();
+        const bool watching = m_backend && m_backend->isNaikakukaiRunning();
+        if (collecting) {
+            QMessageBox box(QMessageBox::Question, QStringLiteral(APP_NAME_DISPLAY), QStringLiteral("수집이 진행 중입니다."), QMessageBox::NoButton, questionOver(this));
+            box.setInformativeText(QStringLiteral("창만 닫으면 수집은 뒤에서 계속합니다."));
+            QPushButton *only = box.addButton(QStringLiteral("창만 닫기"), QMessageBox::AcceptRole);
+            QPushButton *quit = box.addButton(QStringLiteral("끝내기"), QMessageBox::DestructiveRole);
+            QPushButton *no = box.addButton(QStringLiteral("취소"), QMessageBox::RejectRole);
+            box.setDefaultButton(only);
+            box.setEscapeButton(no);
+            s_question = &box;
+            box.exec();
+            if (box.clickedButton() == quit) {
+                event->ignore();
+                QTimer::singleShot(0, this, &MainWindow::quitNow);
+                return;
+            }
+            if (box.clickedButton() != only) { event->ignore(); return; }
+            behind = true;
+        } else if (watching || (m_backend && m_backend->isAfterWorkRunning())) {
+            behind = true;
+        } else {
+            event->ignore();    // 할 일이 없다 — 창이 아니라 앱을 끝낸다(다시 이 함수로 와서 아래를 지난다)
+            QTimer::singleShot(0, this, &MainWindow::quitNow);
+            return;
+        }
+        LinuxDesktop::notify(QStringLiteral("뒤에서 계속합니다"),
+            (watching ? QStringLiteral("内閣会가 켜져 있어 계속 지켜봅니다. ") : QStringLiteral("하던 일이 끝나면 앱도 끝납니다. "))
+            + QStringLiteral("창을 다시 보려면 독의 아이콘을 누르세요."));
+    }
+#else
     if (m_backend && m_backend->isAnyRunning()) {
         auto reply = QMessageBox::question(
             this,
@@ -891,11 +1273,13 @@ void MainWindow::closeEvent(QCloseEvent *event)
             return;
         }
     }
+#endif
 
     // ★ 창 크기·위치를 남긴다. 다음에 켤 때 그대로 열린다.
     if (m_backend && m_backend->config()) {
         m_backend->config()->setWindowGeometry(
             QString::fromLatin1(saveGeometry().toBase64()));
+        m_backend->config()->setWindowSize(isMaximized() || isFullScreen() ? normalGeometry().size() : size());
         m_backend->config()->save();
     }
 
@@ -922,6 +1306,18 @@ void MainWindow::closeEvent(QCloseEvent *event)
     //   허락을 물었고, 앱 이름이 바뀔 때마다 찾을 제목 목록이 낡았다. 이제 터미널 앱을 쓰지 않는다.
     if (m_backend) m_backend->closeAllTerminalWindows();
 
+#ifdef Q_OS_LINUX
+    if (behind) {
+        // 받아들이지 않고 숨기기만 한다 — 이 닫기가 '앱 끝내기' 의 한 걸음이었다면 받아들이는 순간 앱까지 끝난다
+        m_behind = true;
+        event->ignore();
+        hide();
+        releaseAwake();   // 묻는 창이 떠 있는 사이 하던 일이 끝났을 수 있다 — 그때는 몇 초 뒤 앱도 끝난다(quitIfIdleBehind)
+        return;
+    }
+    // 끝내기가 다른 창의 물음에 막혔던 뒤라도, 창만 사라지고 앱이 보이지 않게 남는 일이 없게 한 번 더 부른다
+    QTimer::singleShot(0, qApp, []() { QCoreApplication::quit(); });
+#endif
     event->accept();
 }
 
@@ -974,6 +1370,16 @@ void MainWindow::holdAwake(bool display)
     if (m_sleepAssertionHeld) return;
     SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
     m_sleepAssertionHeld = true;
+#elif defined(Q_OS_LINUX)
+    // 이미 붙들었으면 화면 몫은 올리기만 한다(맥과 같다 — 内閣会 대기가 수집의 화면을 끄지 않게)
+    if (m_awakeHeld && (m_awakeDisplay || !display)) return;
+    if (LinuxDesktop::holdAwake(QStringLiteral("받거나 정리하는 중"), display)) {
+        m_awakeHeld = true;
+        m_awakeDisplay = display;
+    } else if (!m_awakeFailTold && m_backend) {
+        m_awakeFailTold = true;
+        m_backend->log(QStringLiteral("잠자기 막기를 걸지 못했습니다 — 수집 중에 컴퓨터가 잠들 수 있습니다"), "warning", "settings");
+    }
 #endif
 }
 
@@ -1034,6 +1440,8 @@ void MainWindow::releaseAwake()
     if (m_backend && (m_backend->isNaikakukaiRunning() || m_backend->isAfterWorkRunning())) {
 #ifdef Q_OS_MACOS
         if (m_caffeinate && m_awakeDisplay) startCaffeinate(false);
+#elif defined(Q_OS_LINUX)
+        if (m_awakeHeld && m_awakeDisplay && LinuxDesktop::holdAwake(QStringLiteral("받거나 정리하는 중"), false)) m_awakeDisplay = false;
 #endif
         return;
     }
@@ -1046,6 +1454,9 @@ void MainWindow::releaseAwake()
     if (m_caffeinate && m_awakeDisplay) startCaffeinate(false);
 #elif defined(Q_OS_WIN)
     if (!m_sleepAssertionHeld) return;
+#elif defined(Q_OS_LINUX)
+    if (!m_awakeHeld && !m_behind) return;      // 창을 닫고 뒤에 있으면 끝낼 때를 재야 하므로 붙든 것이 없어도 센다
+    if (m_awakeHeld && m_awakeDisplay && LinuxDesktop::holdAwake(QStringLiteral("받거나 정리하는 중"), false)) m_awakeDisplay = false;
 #endif
     if (!m_releaseTimer) {
         m_releaseTimer = new QTimer(this);
@@ -1058,6 +1469,9 @@ void MainWindow::releaseAwake()
                 return;
             }
             dropAwake();
+#ifdef Q_OS_LINUX
+            quitIfIdleBehind();
+#endif
         });
     }
     m_releaseTimer->start();
@@ -1082,6 +1496,9 @@ void MainWindow::dropAwake()
     if (!m_sleepAssertionHeld) return;
     SetThreadExecutionState(ES_CONTINUOUS);
     m_sleepAssertionHeld = false;
+#elif defined(Q_OS_LINUX)
+    if (m_awakeHeld) LinuxDesktop::releaseAwake();
+    m_awakeHeld = m_awakeDisplay = false;
 #endif
 }
 
@@ -1109,6 +1526,7 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
     //     (예전엔 기능 창 위쪽을 더블클릭하면 본 창이 커졌다).
     //   · 띠 높이는 화면 배율을 따른다 — 배율 0.7 이면 36px. 고정 52px 이면
     //     툴바 바로 아래 본문을 더블클릭해도 창이 커졌다.
+#ifndef Q_OS_LINUX      // 우분투판은 LinuxWindow 가 끌 자리에서만 한다 — 여기서 또 하면 띠 안의 단추를 빨리 두 번 눌러도 창이 커진다
     if (event->type() == QEvent::MouseButtonDblClick
         && obj->isWidgetType() && static_cast<QWidget *>(obj)->window() == this) {
         auto *me = static_cast<QMouseEvent *>(event);
@@ -1122,7 +1540,15 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *event)
             }
         }
     }
+#endif
 
+#ifdef Q_OS_LINUX
+    // 끌고 지나가는 동안에도 받겠다고 답한다 — Wayland 는 마지막 답이 '아니오' 면 놓아도 파일을 건네지 않는다(웹 화면은 '아니오' 라 한다)
+    if (event->type() == QEvent::DragMove) {
+        auto *e = static_cast<QDragMoveEvent *>(event);
+        if (e->mimeData()->hasUrls()) { e->acceptProposedAction(); return true; }
+    }
+#endif
     if (event->type() == QEvent::DragEnter) {
         auto *e = static_cast<QDragEnterEvent *>(event);
         if (e->mimeData()->hasUrls()) {
@@ -1235,11 +1661,19 @@ void MainWindow::applyDarkTitlebar()
 void MainWindow::setChromeTheme(bool dark)
 {
     // ★ HTML 의 --bg 와 같은 값이어야 타이틀바 띠가 본문과 이어져 보인다.
-    //   (라이트 #FFFFFF / 다크 #16181C — index.html 의 darkroom-graft 토큰과 일치)
+    //   (라이트 #F7F5F0 / 다크 #1F1E1D — index.html 의 darkroom-graft 토큰과 일치)
     //   예전 값(라이트 창 배경 #EDE9E1 베이지, 다크 #101114·#0F1115)은 토큰이 바뀐 뒤
     //   따라오지 않아, 창을 키우거나 처음 뜰 때 위쪽에 다른 색 띠가 잠깐씩 비쳤다.
-    const QString bg = dark ? QStringLiteral("#16181C") : QStringLiteral("#FFFFFF");
+    const QString bg = dark ? QStringLiteral("#1F1E1D") : QStringLiteral("#F7F5F0");
     setStyleSheet(QStringLiteral("QMainWindow { background-color: %1; }").arg(bg));
+#ifdef Q_OS_LINUX
+    m_pageBg = bg;
+    LinuxWindow::instance()->setDark(dark);
+    for (QWebEngineView *v : allWebViews()) {
+        v->page()->setBackgroundColor(QColor(bg));
+        if (v != m_webView && v->window()) v->window()->setStyleSheet(QStringLiteral("#featureWindow { background-color: %1; }").arg(bg));
+    }
+#endif
 #ifdef Q_OS_MACOS
     id nsView = reinterpret_cast<id>(winId());
     if (!nsView) return;
@@ -1252,10 +1686,9 @@ void MainWindow::setChromeTheme(bool dark)
     id appr = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSAppearance")), sel_registerName("appearanceNamed:"), nm);
     reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(win, sel_registerName("setAppearance:"), appr);
-    // 창 배경색 = 앱 상단색 → 투명 타이틀바 영역이 앱과 같은 색
-    const double r = (dark ? 0x16 : 0xFF) / 255.0;
-    const double g = (dark ? 0x18 : 0xFF) / 255.0;
-    const double b = (dark ? 0x1C : 0xFF) / 255.0;
+    // 창 배경색 = 앱 상단색 → 투명 타이틀바 영역이 앱과 같은 색(위의 bg 그대로 — 따로 적으면 색을 바꿀 때 하나가 남는다)
+    const QColor bgc(bg);
+    const double r = bgc.redF(), g = bgc.greenF(), b = bgc.blueF();
     id color = reinterpret_cast<id (*)(id, SEL, double, double, double, double)>(objc_msgSend)(
         reinterpret_cast<id>(objc_getClass("NSColor")),
         sel_registerName("colorWithSRGBRed:green:blue:alpha:"), r, g, b, 1.0);

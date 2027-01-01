@@ -162,7 +162,7 @@ def main() -> int:
     try:
         if not C.iso_start():
             return 2
-        out = C.ISO / 'tmp' / 'record-out'
+        out = C.saves() / 'record-out'
         out.mkdir(parents=True, exist_ok=True)
         with C.page() as p:
             time.sleep(1.5)

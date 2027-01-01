@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """옛 트위터 보기 — 받아 둔 트위터 계정을 '예전 트위터 사이트' 모양으로 다시 연다.
 
     python3 twitter_viewer.py <트위터 보관 폴더>/twitter/<계정>      # 그 계정의 view/ 를 만든다

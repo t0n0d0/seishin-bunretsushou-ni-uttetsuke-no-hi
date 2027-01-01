@@ -68,7 +68,7 @@ def main() -> int:
         if not C.iso_start():
             return 2
         home = C.ISO / "home"
-        data = home / "Library" / "Application Support" / "Hanishiki"
+        data = C.paths.data_dir(home)
         ov = data / "script_overrides"
         ov.mkdir(parents=True, exist_ok=True)
         shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")
@@ -88,7 +88,7 @@ def main() -> int:
         yt.chmod(yt.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         srv, port = FX.serve_media(fail_once=("/media/flaky1",), log_path=str(medialog))
 
-        save = C.ISO / "tmp" / "tw-media"
+        save = C.saves() / "tw-media"
         shutil.rmtree(save, ignore_errors=True)
         save.mkdir(parents=True)
         udir = save / "twitter" / "tgt"

@@ -114,7 +114,7 @@ def main() -> int:
     try:
         if not C.iso_start():
             return 2
-        tmp = C.ISO / 'tmp'
+        tmp = C.saves()
         dl = tmp / 'organize-dl'
         dest = tmp / 'organize-out' / 'gaekkin'
         dest.parent.mkdir(parents=True, exist_ok=True)   # 최상위 폴더(gaekkin)는 정리가 만든다 — 바로 위가 있으니
@@ -206,7 +206,7 @@ def main() -> int:
             check('수집 시작에 고리가 걸렸다(어느 계정을 받는지 적음)', p.eval("backend._orgHooked === true") is True)
             p.eval("document.getElementById('organize-auto').checked = true; document.getElementById('organize-meta').textContent = '기다림';"
                    "backend.startCollection(JSON.stringify({platform:'twitter', target:'akashi_demo', accounts:[], path:%s}))"
-                   % json.dumps(str(C.ISO / 'tmp' / 'org_run')))   # 경로가 없으면 앱이 시작 전에 멈춘다(받은 것이 없으니 정리도 없다)
+                   % json.dumps(str(C.saves() / 'org_run')))   # 경로가 없으면 앱이 시작 전에 멈춘다(받은 것이 없으니 정리도 없다)
             time.sleep(1.0)
             meta, _ = wait_done(p, 90)
             ran = p.eval("_orgRunIds.slice()")

@@ -11,6 +11,7 @@
 #include <QSet>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QRect>
 #include <functional>
 
 namespace Common {
@@ -85,6 +86,7 @@ QList<HotfixRule> remoteRepairRules();                              // 수리 �
 QString hotfixDir();                                                // 받은 꾸러미를 두는 곳(앱 데이터 폴더/hotfix)
 // 2단계 — 서명이 맞은 파이썬 도우미. 이 폴더에는 검증을 통과한 파일만 둔다(다른 것은 지운다).
 QString hotfixToolsDir();
+//   ★ 우분투판은 머리에 HANISHIKI-LINUX 표시가 있는(우분투 갈래가 든) 도우미만 담고 나머지는 파일째 치운다 — 담긴 것은 hotfixTools() 로 본다
 void setHotfixTools(const QHash<QString, QString> &nameToSha256);    // 쓸 도우미(이름 → sha256)
 QHash<QString, QString> hotfixTools();
 
@@ -169,6 +171,7 @@ QString resolveTempBase(const QString &userConfigTempDir);
 QString checkFileIntegrity(const QString &filePath);
 
 // macOS: Contents/Resources/
+// 우분투: /opt/hanishiki/Resources/ (실행 파일은 /opt/hanishiki/bin — 맥과 같은 모양). 앱은 여기에 쓸 수 없다
 // Windows: <exe_dir>/
 QString bundledResourcesDir();
 // requirements.txt 의 패키지 목록.
@@ -212,10 +215,11 @@ QDateTime jstNow();
 struct MountInfo { QString from, on, fstype; bool local = true; bool readOnly = false; };
 QList<MountInfo> systemMounts();
 bool isNetworkFs(const MountInfo &m);          // 로컬이 아니거나(커널 표시) 알려진 네트워크 · FUSE 종류
-QSet<QString> networkVolumeNames();            // /Volumes/<이름> 가운데 네트워크 마운트의 이름
+QSet<QString> networkVolumeNames();            // /Volumes/<이름>(우분투: /media/<사용자> · /mnt · gvfs 의 폴더) 가운데 네트워크 마운트의 이름
 QDate jstToday();
 // ★ UA 와 짝이 맞는 클라이언트 힌트(sec-ch-ua 계열). UA 만 Chrome 이라 적고 이것들이 없으면
 //   Meta 쪽이 XHR 로 보지 않아 JSON 대신 HTML 한 판을 준다(인스타 429 실측 2026-09-20).
+//   ★ 우분투판은 언어(Accept-Language)만 준다(까닭은 Common.cpp) — 열쇠가 있는지 보고 쓴다
 QMap<QString, QString> browserClientHints();
 
 // ── 프록시(VPN) ────────────────────────────────────────────────────────────
@@ -247,6 +251,7 @@ QString userPyOverlayDir();
 // 이 판에서 그 실행 파일을 띄울 수 있나(아키텍처만 본다). 인텔판(x86_64)에서 x86_64 조각이 없는 Mach-O 면 false —
 //   애플 실리콘 맥에서 '데이터 백업·복원' 으로 옮겨 온 arm64 AI 엔진(llm/llama-server)이 그렇다. Mach-O 가 아니거나
 //   읽지 못하면 true(모르는 것은 막지 않는다). 애플 실리콘판은 늘 true(x86_64 엔진도 Rosetta 로 돈다).
+//   우분투판은 x86-64 ELF 가 아니면(Mach-O · 다른 아키텍처의 ELF) false.
 bool machoRunsOnThisBuild(const QString &path);
 
 // 이 스레드에만 적용되는 프록시(계정별 지정). 지우면 전역 설정으로 돌아간다.
@@ -359,7 +364,13 @@ QString maskSecret(const QString &value, const QString &who = QString());
 QString consRootOfSource(const QString &source, const QString &platform = QString());
 // 경로의 정체 — 'dev:ino'(링크를 따라). 없거나 못 보면 빈 것. 대소문자 · 정규화 · 링크가 달라도 같은 폴더면 같다 —
 //   외장(대소문자 구분)에선 'Save' 와 'save' 가 다른 폴더라 글자를 작게 맞춰 견주면 안 된다(검토 5회차)
+//   ★ 지금 이 순간의 것끼리만 견준다 — dev 는 붙인 차례로 매겨, 디스크를 뺀 자리에 꽂은 다른 디스크가 같은 번호를 받는다(검토 15회차)
 QString pathIdentity(const QString &path);
+// 적어 두었다 나중에 견줄 정체 — '볼륨의 고유 번호:ino'(디스크를 뺐다 꽂아도 · 맥을 다시 켜도 같다). 네트워크 디스크는 서버의 공유 이름의 요약값으로.
+//   그런 번호가 없는 볼륨이면 빈 것
+QString pathStableId(const QString &path);
+// 두 정체를 함께 — 'dev:ino 볼륨:ino'(없는 경로면 빈 것). 합치기 보류의 판정(consHoldState 의 idOf)이 쓴다
+QString pathHoldId(const QString &path);
 // 그 경로와 위 폴더들의 정체(자기부터 '/' 까지) — 한쪽이 다른 쪽 안인가를 inode 로 본다
 QStringList pathIdentityChain(const QString &path);
 // 앱이 아는 저장 뿌리 가운데 같은 폴더(정체 ids — 빈 것은 저마다 따로)끼리 묶는다 — first: 대표(먼저 온 이름), aliases: 같은 폴더의
@@ -392,7 +403,7 @@ private:
 
 // ── 합치기 뒤 '보류'(검토 10회차) — 옮기기가 끝난 뒤(또는 되돌린 뒤) 그 판의 받은 곳(되돌리기는 모을 곳)을 쓰는 内閣会 감시를
 //   사용자가 저장 경로를 바꾸거나 · 그대로 다시 켜거나 · 보류를 거둘 때까지 받지 않는다. 예전엔 끝난 뒤 첫 틱(15초)에 옛 받은 곳을 폴링해
-//   진행 표시 · 장부가 옮겨 간 빈 자리에 처음부터 다시 받았다. 보류 하나 = {runId, kind: 'move'|'undo', roots: [경로], ids: [정체],
+//   진행 표시 · 장부가 옮겨 간 빈 자리에 처음부터 다시 받았다. 보류 하나 = {runId, kind: 'move'|'undo', roots: [경로], ids: [pathStableId],
 //   platforms: [twitter …] (비면 모두), released: [감시 열쇠 — 그 감시만 다시 켬], at}.
 // 플랫폼 이름을 합치기의 이름으로(x → twitter · bsky → bluesky · 'twitter#2' → twitter)
 QString consCanonPlatform(const QString &platform);
@@ -402,8 +413,15 @@ QString consCanonPlatform(const QString &platform);
 //   곁에 단다(검토 11회차). 그 밖(미리 보기 · 복사 · 한 일 없음)은 그대로.
 //   mode — 그 판의 방식(done 에 없을 때 · 앱이 보낸 요청의 값), target — 요청의 모을 곳(done 에 없을 때)
 QJsonArray consHoldsAfterDone(const QJsonArray &holds, const QJsonObject &done, const QString &mode, const QString &target);
-// 이 감시(플랫폼 · 실제로 받는 경로 — '~' 를 편 것 · 열쇠)가 보류인가. 경로는 정체(dev:ino — 다른 철자 · 링크)로, 못 보면 글자로 견준다
+// 이 감시(플랫폼 · 실제로 받는 경로 — '~' 를 편 것 · 열쇠)가 보류인가. 경로는 글자로, 다르면 정체(pathHoldId — 다른 철자 · 링크)로 견준다
+//   ★ 그 자리에서 stat 한다 — 화면 스레드에서는 부르지 않는다(응답 없는 네트워크 디스크면 거기서 멈춘다). 화면 스레드는 consHoldState 로
 bool consHoldMatches(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey = QString());
+// 같은 판정을 디스크를 건드리지 않고(검토 14회차) — 글자가 같으면 바로 Yes, 정체를 견줘야 할 때만 idOf 에게 묻는다.
+//   idOf(편 경로, 보류의 뿌리인가, &known): 잰 정체(pathHoldId)를 준다(없는 경로면 빈 것). 아직 재지 못했으면 known=false — 그러면 Unknown 이고,
+//   부른 쪽은 이번엔 받지 않고 답이 온 뒤 다시 묻는다.
+enum class ConsHold { No, Yes, Unknown };
+using ConsIdOf = std::function<QString(const QString &path, bool isRoot, bool *known)>;
+ConsHold consHoldState(const QJsonArray &holds, const QString &platform, const QString &path, const QString &watchKey, const ConsIdOf &idOf);
 // 못 옮긴 캡쳐의 배달 자리(dest)가 보류 중인 옮기기의 받은 곳 <플랫폼>/… 안인가 — 그 자리는 합치기가 비웠다(다시 만들지 않는다)
 bool consDeliveryHeld(const QJsonArray &holds, const QString &dest);
 // 캡쳐 자리의 주인 폴더(…/<계정>/captures/… 의 <계정> — captures 가 없으면 두 단계 위 · owner 에 그 경로)가 없고, 합치기가 그 주인을
@@ -411,10 +429,18 @@ bool consDeliveryHeld(const QJsonArray &holds, const QString &dest);
 //   기록의 cons_run). 그러면 배달은 폴더를 새로 만들지 않는다(검토 10회차). 합치기와 상관없이 없던 폴더(처음 받는 계정 · 크롤 폴더)는
 //   false — 예전처럼 만들어 배달한다(검토 11회차)
 bool consCaptureOwnerMissing(const QString &dest, const QJsonArray &holds, bool retargeted, QString *owner = nullptr);
-// '새 트윗 확인' 이 기억한 계정 폴더(userDir)가 지금 설정의 트위터 저장 경로(twitterPath — '~' 그대로 받는다) 안(<경로>/twitter/…)에
+// '새 트윗 확인' 이 기억한 계정 폴더(userDir)가 트위터 저장 경로(twitterPath — '~' 그대로 받는다) 안(<경로>/twitter/…)에
 //   있고 지금도 있는가 — 정체(dev:ino)로 견준다(다른 철자 · 링크). 아니면 받지 않는다(검토 10회차: 합친 뒤 옛 받은 곳에 다시 받았다)
 bool consTwitterDirCurrent(const QString &userDir, const QString &twitterPath);
+// 그때 견줄 저장 경로 — 마지막 수집이 '실제로' 저장한 경로(lastConfig 의 path), 없으면 지금 설정(formPath). 둘은 다를 수 있다: 1번 디스크가
+//   모자라 보조 경로로 저장한 판 · 제 경로로 받는 内閣会 감시. 설정과만 견주면 그때마다 거절했다(검토 14회차). 저장 경로를 바꾸거나 합치면
+//   HanishikiBackend::forgetTwitterSequential 이 lastConfig 의 path 를 지금 설정으로 고치므로, 그 뒤의 옛 폴더는 여전히 막힌다
+QString consTwitterCheckRoot(const QJsonObject &lastConfig, const QString &formPath);
 // 보류 하나를 거둔다 — runId 가 맞는 것(빈 runId 면 모두). watchKey 가 있으면 그 감시만 다시 켠다(released 에 더함)
 QJsonArray consHoldsRelease(const QJsonArray &holds, const QString &runId, const QString &watchKey = QString());
+
+// 창(frame)을 화면의 작업 영역(avail) 안에 — 넘치는 크기는 줄이고(minSize 아래로는 줄이지 않는다), 밖으로 나간 쪽만 안으로 민다.
+//   줄여도 작업 영역보다 크면 왼쪽 위를 맞춘다(신호등과 끌 자리가 화면 안에 남게)
+QRect fitWindowRect(const QRect &frame, const QRect &avail, const QSize &minSize);
 
 } // namespace Common

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """인스타 GraphQL 질의 번호(doc_id)와 제공자 깃발 이름을 다시 떠 온다.
 
 메타는 제 판을 올릴 때마다 doc_id 를 바꾼다. 그러면 앱은 200/400 에 "execution error" 만 받고
@@ -25,6 +26,8 @@ REELS = "PolarisProfileReelsTabContentQuery"
 PROFILE_URL = "https://www.instagram.com/instagram/"      # 공개 계정이면 무엇이든 된다
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
+if sys.platform == "linux":      # 우분투판은 이 컴퓨터를 맥이라고 적지 않는다(앱의 Common::browserUserAgent 와 같은 모양)
+    UA = UA.replace("Macintosh; Intel Mac OS X 10_15_7", "X11; Linux x86_64")
 DEADLINE = 75.0        # 앱은 90초를 기다린다 — 모든 요청을 이 안에 끝내고 찾은 것까지 낸다(요청마다 남은 시간만큼)
 RAW = re.compile(r'https://static\.cdninstagram\.com/rsrc\.php/[^"\'\s\\]+?\.js')
 ESC = re.compile(r'https:\\/\\/static\.cdninstagram\.com\\/rsrc\.php\\/[^"\'\s]+?\.js')

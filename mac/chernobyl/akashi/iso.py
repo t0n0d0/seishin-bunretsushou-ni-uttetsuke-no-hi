@@ -19,10 +19,13 @@
   · 인텔판(x86_64 전용 번들)은 이 맥(애플 실리콘)에선 로제타로 돈다. 사용자 앱과 번들 ID 가 같아 설치하면 덮으므로
     격리 사본으로만 띄운다. 기본 포트를 9354 로 달리해(캡처 Chrome 19623~) 애플 실리콘판 시험(9334)과 겹치지 않게 한다.
     로제타 아래에서도 arm64 를 담은 자식은 네이티브로 뜬다 — 그래서 사본이 돈다고 Ventura 에서 돈다는 뜻은 아니다(arch_gate.py).
+  · 우분투판은 번들을 복제하지 않는다 — 앱은 root 의 것(/opt/hanishiki)이라 스스로 고치지 못하고, 크로미움 샌드박스를 여는
+    AppArmor 프로필이 그 자리에만 듣는다. 대신 홈 · XDG 폴더 · TMPDIR 을 떼어 낸다. 화면 세션 안에서 부른다(linux/ci-session.sh).
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -94,7 +97,7 @@ def cmd_start(a) -> int:
     src_app = Path(pick).resolve() if pick else paths.find_build_app("x86_64" if a.intel else "arm64")
     if not src_app or not paths.is_our_app(src_app):
         print("띄울 앱이 없습니다. mac/chernobyl 에서 %s 로 빌드하거나 --app 으로 번들을 주십시오."
-              % ("./build-x86_64.sh" if a.intel else "./build.sh"))
+              % ("./build-x86_64.sh" if a.intel else "../../linux/build-deb.sh" if paths.LINUX else "./build.sh"))
         return 2
     edition = arch.edition(src_app)
     if edition == "x86_64" and not arch.rosetta_ok():
@@ -122,7 +125,8 @@ def cmd_start(a) -> int:
         return 2
     # ★ --env 로 격리 변수를 덮으면 사본이 진짜 홈·자료 폴더를 쓴다. 위의 홈 검사를 돌아가는 길을 막는다.
     bad_env = [kv.partition("=")[0] for kv in (a.env or [])
-               if kv.partition("=")[0] in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "QTWEBENGINE_REMOTE_DEBUGGING")]
+               if kv.partition("=")[0] in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "QTWEBENGINE_REMOTE_DEBUGGING",
+                                           "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")]
     if bad_env:
         print("--env 로 격리 변수(%s)는 바꿀 수 없습니다 — 홈은 --home, 포트는 --port 로" % ", ".join(bad_env))
         return 2
@@ -145,7 +149,7 @@ def cmd_start(a) -> int:
     #   보고 권한을 초기화한다(2026-09-26 실제로 겪음). 복제본을 띄우면 무슨 일을 해도 빌드본은 그대로다.
     #   같은 APFS 볼륨이면 복제는 순간이고 자리도 거의 안 먹는다. 안 되면(다른 볼륨) 그 자리에서 띄우고 알린다.
     app = src_app
-    if not a.in_place:
+    if not a.in_place and not paths.LINUX:
         dst = bd / "app" / src_app.name
         r = None
         if not (a.keep_app and paths.is_our_app(dst)):     # --keep-app: 시험이 사본 번들에 만들어 둔 자리를 그대로 두고 다시 켠다
@@ -198,10 +202,21 @@ def cmd_start(a) -> int:
     env["HANISHIKI_CAPTURE_PORT"] = str(cap_port)
     # 격리 사본은 홈이 달라 로그인 키체인이 안 보인다 — 사본의 재서명은 ad-hoc 이어도 된다(버릴 사본, 빌드본은 건드리지 않는다)
     env["ALLOW_ADHOC"] = "1"
+    # 시험 사본이 사용자의 화면에 소리 나는 알림을 띄우지 않게(앱의 Common::showSystemNotification 이 본다)
+    env["HANISHIKI_NO_NOTIFICATION"] = "1"
     env.update({
         "HOME": str(home), "CFFIXED_USER_HOME": str(home), "TMPDIR": str(tmp) + "/",
         "QTWEBENGINE_REMOTE_DEBUGGING": "127.0.0.1:%d" % port,
     })
+    cmd = [str(exe)]
+    if paths.LINUX:
+        # XDG 폴더를 물려받으면 HOME 을 바꿔도 진짜 자료 폴더를 쓴다. XDG_RUNTIME_DIR 은 그대로 — 화면(Wayland)과 D-Bus 의 소켓이 거기 있다
+        env.update({"XDG_CONFIG_HOME": str(home / ".config"), "XDG_DATA_HOME": str(home / ".local" / "share"),
+                    "XDG_CACHE_HOME": str(home / ".cache"), "XDG_STATE_HOME": str(home / ".local" / "state")})
+        if app == paths.LINUX_INSTALLED and os.access("/usr/bin/hanishiki", os.X_OK):
+            cmd = ["/usr/bin/hanishiki"]        # Dock 이 부르는 바로 그 스크립트 — exec 로 넘어가므로 PID 는 그대로다
+        elif not env.get("QT_QPA_PLATFORM") and env.get("WAYLAND_DISPLAY"):
+            env["QT_QPA_PLATFORM"] = "wayland;xcb"
     if a.hotfix_base:
         env["HANISHIKI_HOTFIX_BASE"] = a.hotfix_base
     for kv in a.env or []:
@@ -210,7 +225,7 @@ def cmd_start(a) -> int:
     log = bd / "app.log"
     with open(log, "ab") as lf:
         lf.write(("\n═══ akashi iso start %s ═══\n" % time.strftime("%Y-%m-%d %H:%M:%S")).encode())
-        p = subprocess.Popen([str(exe)], env=env, stdout=lf, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL, start_new_session=True)
     time.sleep(0.5)
     st = {"pid": p.pid, "port": port, "app": str(app), "source": str(src_app), "exe": str(exe), "home": str(home),
@@ -227,6 +242,8 @@ def cmd_start(a) -> int:
         return 1
     # ★ 앱의 자가 진단(SelfRepair)이 끝날 때까지 기다린다. 봉인을 다시 서명하는 동안(1분쯤) 화면이 굳어,
     #   그 사이에 점검을 시작하면 '화면이 답하지 않는다' 로 멈췄다. 진단 보고는 끝에 한꺼번에 찍힌다.
+    if paths.LINUX:
+        a.selfrepair_wait = min(a.selfrepair_wait, 40)      # 봉인을 다시 서명하는 일이 없다
     if a.selfrepair_wait > 0:
         end = time.time() + a.selfrepair_wait
         said = False
@@ -244,6 +261,29 @@ def cmd_start(a) -> int:
         time.sleep(a.settle)
     print("준비됨 — 점검 공구를 돌리십시오 (예: python3 akashi/check_console.py)")
     return 0
+
+
+def wipe_dir(bd: Path) -> bool:
+    """사본 폴더를 지운다 — 표식은 맨 나중에. ★ 지우는 사이 아직 끝나지 않은 도우미가 무엇을 쓰면 폴더가 남는데, 표식까지 지워진 뒤면
+    다음 시작이 '우리 것이 아닌 폴더' 라며 막혔다(우분투 시험 8). 남으면 몇 초 더 해 보고, 그래도 남으면 표식을 남겨 다음에 마저 지운다."""
+    for _ in range(12):
+        for x in list(bd.iterdir()):
+            if x.name == MARK:
+                continue
+            if x.is_dir() and not x.is_symlink():
+                shutil.rmtree(x, ignore_errors=True)
+            else:
+                with contextlib.suppress(OSError):
+                    x.unlink()
+        if all(x.name == MARK for x in bd.iterdir()):
+            (bd / MARK).unlink(missing_ok=True)
+            try:
+                bd.rmdir()
+                return True
+            except OSError:      # 그 사이에 또 생겼다
+                (bd / MARK).write_text("akashi iso — 지우다 남은 사본입니다\n", "utf-8")
+        time.sleep(0.5)
+    return False
 
 
 def cmd_stop(a) -> int:
@@ -269,8 +309,10 @@ def cmd_stop(a) -> int:
         print("주의: 포트 %d 가 아직 열려 있습니다(PID %s). 우리 것이 아니면 그대로 둡니다." % (port, proc.listening_pids(port)))
     wipe = a.wipe or (st.get("seeded") and not a.keep)
     if wipe and (bd / MARK).exists():
-        shutil.rmtree(bd, ignore_errors=True)
-        print("사본 폴더를 지웠습니다" + (" (복사한 설정 포함)" if st.get("seeded") else ""))
+        if wipe_dir(bd):
+            print("사본 폴더를 지웠습니다" + (" (복사한 설정 포함)" if st.get("seeded") else ""))
+        else:
+            print("주의: 사본 폴더를 다 지우지 못했습니다(아직 쓰고 있는 프로그램이 있습니다) — " + paths.short(bd))
     return 0
 
 

@@ -252,6 +252,29 @@ void Config::setFormData(const QJsonObject &data) { m_formData = data; }
 QJsonObject Config::platformTargets() const { return m_platformTargets; }
 void Config::setPlatformTargets(const QJsonObject &data) { m_platformTargets = data; }
 
+bool Config::clearResumeForStart()
+{
+    bool changed = false;
+    if (m_formData.value(QStringLiteral("twitter-progress")).toBool(false)) {
+        m_formData.insert(QStringLiteral("twitter-progress"), false);
+        changed = true;
+    }
+    QJsonArray tw = m_platformTargets.value(QStringLiteral("twitter")).toArray();
+    bool any = false;
+    for (int i = 0; i < tw.size(); ++i) {
+        if (!tw.at(i).isObject()) continue;   // 옛 모양(글자만)에는 옵션이 없다
+        QJsonObject e = tw.at(i).toObject();
+        QJsonObject o = e.value(QStringLiteral("options")).toObject();
+        if (!o.contains(QStringLiteral("saveProgress"))) continue;
+        o.remove(QStringLiteral("saveProgress"));
+        e.insert(QStringLiteral("options"), o);
+        tw[i] = e;
+        any = true;
+    }
+    if (any) m_platformTargets.insert(QStringLiteral("twitter"), tw);
+    return changed || any;
+}
+
 QJsonObject Config::toJson() const
 {
     QJsonObject accounts;
@@ -300,6 +323,10 @@ QJsonObject Config::toJson() const
     root["knownStop"] = m_knownStop;
     root["quietSkip"] = m_quietSkip;
     root["windowGeometry"] = m_windowGeometry;
+    if (m_windowSize.isValid()) root["windowSize"] = QJsonArray{m_windowSize.width(), m_windowSize.height()};
+    // 켜진 것만 적고, 읽을 때도 켜기만 한다 — 창을 연 뒤 화면이 설정을 다시 읽어도(저장 전 옛 파일)
+    // '이미 열었다' 가 풀려 다음에 또 핸드폰 크기로 열리지 않게.
+    if (m_phoneLayoutSeen) root["phoneLayoutV1"] = true;
     // ★ 이름 붙은 프록시 프로필(윈도우와 같은 키). 비어 있어도 적는다 — 이 키가 있으면
     //   '새 모양으로 쓴 파일' 이라는 표시가 되어, 아래 옛 키를 다시 옮기지 않는다(fromJson).
     root["proxyProfiles"] = proxyProfiles();   // 잠금을 쥐고 베낀다
@@ -361,6 +388,8 @@ void Config::fromJson(const QJsonObject &obj)
     if (obj.contains("knownStop"))     m_knownStop = qBound(0, obj["knownStop"].toInt(0), 100000);
     if (obj.contains("quietSkip"))     m_quietSkip = obj["quietSkip"].toBool(false);
     if (obj.contains("windowGeometry")) m_windowGeometry = obj["windowGeometry"].toString();
+    if (const QJsonArray ws = obj.value("windowSize").toArray(); ws.size() == 2) m_windowSize = QSize(ws.at(0).toInt(-1), ws.at(1).toInt(-1));
+    if (obj.value("phoneLayoutV1").toBool(false)) m_phoneLayoutSeen = true;
     if (obj.contains("proxyEnabled")) m_proxyEnabled = obj["proxyEnabled"].toBool(false);
     if (obj.contains("proxyHost"))    m_proxyHost    = obj["proxyHost"].toString();
     if (obj.contains("proxyPort"))    m_proxyPort    = obj["proxyPort"].toInt(1080);

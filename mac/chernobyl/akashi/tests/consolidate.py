@@ -33,6 +33,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -152,7 +153,7 @@ def main() -> int:
     try:
         if not C.iso_start():
             return 2
-        base = C.ISO / 'tmp' / 'cons'
+        base = C.saves() / 'cons'
         R = build(base, py)
         A, B, Cc, T = R['A'], R['B'], R['C'], R['T']
         before = {k: snapshot(R[k]) for k in ('A', 'B', 'C')}
@@ -354,13 +355,22 @@ def main() -> int:
             p.eval("window.confirm = function(){ return true };")
 
             # 5) 옮기기 — 새 묶음
-            mv = C.ISO / 'tmp' / 'cons2'
+            mv = C.saves() / 'cons2'
             M, T2 = mv / 'oldA', mv / 'main2'
             mk(M / 'twitter/dave/media/tweets/dave/20261107_1200_d (7).jpg', b'D1' * 33)
             mk(M / 'twitter/dave/media/tweets/dave/20261108_1200_e (8).jpg', b'D2' * 22)
             mk(T2 / 'twitter/dave/media/tweets/dave/20261108_1200_e (8).jpg', b'D2' * 22)
             m_before = snapshot(M)
-            trash = C.ISO / 'home' / '.Trash'
+            ino = lambda f: (lambda st: (st.st_dev, st.st_ino))(os.lstat(f))
+            m_new = ino(M / 'twitter/dave/media/tweets/dave/20261107_1200_d (7).jpg')
+            m_same = ino(M / 'twitter/dave/media/tweets/dave/20261108_1200_e (8).jpg')
+            trash = C.ISO / 'home' / ('.local/share/Trash/files' if C.paths.LINUX else '.Trash')
+            far = os.stat(mv).st_dev != os.stat(C.ISO / 'home').st_dev      # 받는 자리가 꽂은 디스크 위다 — 휴지통은 그 디스크의 것
+            if far:
+                top = mv
+                while os.stat(top.parent).st_dev == os.stat(mv).st_dev:
+                    top = top.parent
+                trash = top / '.Trash-%d' % os.getuid() / 'files'
             p.eval("consConf.sources = [{path:%s, label:'옛 디스크', on:true}]; consolidateSetTarget(%s); consolidateSetMode('move');"
                    "document.getElementById('twitter-path').value=%s; document.getElementById('twitter-path').dispatchEvent(new Event('change'));"
                    "naikakukaiWatches.push({platform:'twitter', target:'dave', path:%s}); saveConfig();"
@@ -376,6 +386,10 @@ def main() -> int:
                   meta3 == '끝' and (T2 / dv / '20261107_1200_d (7).jpg').read_bytes() == b'D1' * 33
                   and (trash / '20261108_1200_e (8).jpg').read_bytes() == b'D2' * 22 and k3.get('trashed') == '1'
                   and not (M / 'twitter').exists(), (meta3, k3, sorted(os.listdir(trash)) if trash.exists() else '휴지통 없음'))
+            # 바이트만 견주면 '복사하고 지움' 도 통과한다(검토 14회차) — 같은 디스크의 이름 바꾸기면 파일 번호(inode)가 그대로다
+            check('옮기기 — 정말 이름만 바꿨다(새것 · 휴지통으로 간 것 모두 같은 inode · 복사가 아님)',
+                  far or (ino(T2 / dv / '20261107_1200_d (7).jpg') == m_new and ino(trash / '20261108_1200_e (8).jpg') == m_same),      # exFAT 의 파일 번호는 그때그때 붙인 것이다
+                  (m_new, ino(T2 / dv / '20261107_1200_d (7).jpg'), m_same, ino(trash / '20261108_1200_e (8).jpg')))
             # 회귀 3-4 — 저장 경로 바꾸기(트위터 탭 · 内閣会 감시 dave 가 받은 곳 M) → 되돌리면 예전 경로로 되돌릴지 묻는다
             p.eval('consolidateRepath()')
             time.sleep(1.0)
@@ -462,11 +476,11 @@ def main() -> int:
                   (hs, disk, log_text(p)[-300:]))
 
             # 7) 수집이 돌고 있으면 거절 — 진짜 수집 시작(계정 없음이라 곧 끝남) 바로 뒤에. 바쁨이 아니어도 받은 곳이 없어 아무것도 안 한다
-            (C.ISO / 'tmp' / 'cons_run').mkdir(parents=True, exist_ok=True)
+            (C.saves() / 'cons_run').mkdir(parents=True, exist_ok=True)
             p.eval("clearLog('consolidate');"
                    "backend.startCollection(JSON.stringify({platform:'twitter', target:'nobody_demo', accounts:[], path:%s}));"
                    "_consStart('run', {sources:[], target:%s, platforms:['twitter'], mode:'copy'})"
-                   % (json.dumps(str(C.ISO / 'tmp' / 'cons_run')), json.dumps(str(T2))))
+                   % (json.dumps(str(C.saves() / 'cons_run')), json.dumps(str(T2))))
             meta5, _ = wait_idle(p, 30)
             lt = log_text(p)
             check('수집이 돌고 있으면 합치기를 거절(까닭: 수집 · twitter)', '수집이 돌고 있습니다(twitter' in lt and meta5 == '대기 중', (meta5, lt[-200:]))
@@ -483,7 +497,7 @@ def main() -> int:
             mk(dl / 'YouTube' / 'youtube' / 'Chan' / 'v.mp4', b'YT-V')
             mk(dl / 'YouTube' / 'youtube' / '.yt_archive.txt', b'youtube vvv\n')
             mk(dl / 'Pixiv' / 'pixiv' / '123_n' / 'x.jpg', b'PX-X')
-            T4 = C.ISO / 'tmp' / 'cons4' / 'main4'
+            T4 = C.saves() / 'cons4' / 'main4'
             T4.mkdir(parents=True, exist_ok=True)
             p.eval("['twitter-path','youtube-path','pixiv-path'].forEach(function(i){var e=document.getElementById(i); e.value=e.defaultValue;"
                    " e.dispatchEvent(new Event('change'))});"
@@ -517,6 +531,23 @@ def main() -> int:
             check('회귀 4-2 저장 경로 바꾸기 — Twitter(~/Downloads) · YouTube · Pixiv 탭 모두 모을 곳으로',
                   val('twitter-path') == str(T4) and val('youtube-path') == str(T4) and val('pixiv-path') == str(T4),
                   (val('twitter-path'), val('youtube-path'), val('pixiv-path')))
+            # 회귀 15-9 — 옮기기로 비워진 ~/Downloads/YouTube(안에 플랫폼 폴더가 더는 없다). 받은 곳 목록에 있는 한 따로 된 받은 곳이다 —
+            #   도우미는 함께 받는데 화면만 ~/Downloads 의 플랫폼 폴더로 바꿔 읽어 '겹칩니다' 로 껐다(앱 쪽 consPlatformChild)
+            shutil.rmtree(dl / 'YouTube' / 'youtube')
+            p.eval("consConf.sources = consConf.sources.filter(function(s){return s.path===%s || s.path===%s});"
+                   " consConf.sources.forEach(function(s){s.on = true; delete s.note}); consolidateSave(); _consStale(); _consProbe(false);"
+                   % (json.dumps(str(dl)), json.dumps(str(dl / 'YouTube'))))
+            asked = p.eval('_consReqSeq')
+            t0 = time.time()
+            while time.time() - t0 < 15 and p.eval('_consInfoReq') < asked:
+                time.sleep(0.2)
+            nested = p.eval("(_consInfo[_consKeyOf(%s)]||{}).nested" % json.dumps(str(dl))) or []
+            clash = p.eval("_consClash(%s, %s)" % (json.dumps(str(dl)), json.dumps(str(dl / 'YouTube'))))
+            p.eval('consolidatePlanNow()')
+            meta9, _ = wait_idle(p)
+            check('회귀 15-9 비워진 받은 곳(~/Downloads/YouTube)은 여전히 따로 된 곳 — 화면도 겹침으로 보지 않고 미리 보기가 돈다',
+                  len(p.eval('consConf.sources')) == 2 and 'YouTube' in nested and clash is False and meta9 == '미리 봄' and p.eval('_consPlan && _consPlan.ok') is True,
+                  (nested, clash, meta9, p.eval('_consPlan && _consPlan.why')))
             errs = C.page_errors(p)
             check('화면 JS 오류 없음', not errs, errs[:2])
     except Exception as e:  # noqa: BLE001 — 시험 도중의 어떤 실패도 판정 한 줄로

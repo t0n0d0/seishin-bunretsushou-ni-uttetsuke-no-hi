@@ -170,6 +170,7 @@ HttpResponse HttpClient::postJson(const QString &url, const QJsonObject &json,
 bool HttpClient::downloadFile(const QString &url, const QString &filePath,
                                const QMap<QString, QString> &headers)
 {
+    m_lastDownloadStatus = 0;
     // ★ 핸드오프 F: 이어받기 — 이미 받은(존재 + size>0) 파일은 스킵. (실패/빈 파일은 항상 지워지므로 안전)
     { QFileInfo fi(filePath); if (fi.exists() && fi.size() > 0) return true; }
     if (Common::appQuitting()) return false;
@@ -200,6 +201,7 @@ bool HttpClient::downloadFile(const QString &url, const QString &filePath,
     if (!file.open(QIODevice::WriteOnly)) {
         reply->abort();
         reply->deleteLater();
+        m_lastDownloadStatus = -1;
         return false;
     }
 
@@ -252,6 +254,7 @@ bool HttpClient::downloadFile(const QString &url, const QString &filePath,
 
         int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         success = (reply->error() == QNetworkReply::NoError) && (statusCode >= 200 && statusCode < 300);
+        if (statusCode < 200 || statusCode >= 300) m_lastDownloadStatus = statusCode;   // 200 인데 실패한 것은 도중에 끊긴 것이다(0)
 
         // ★ 서버가 알려준 크기와 실제로 받은 크기를 대조한다.
         //   서버나 중간 장비가 연결을 일찍 끊어도 상태 코드는 200 이고 error 도
@@ -271,7 +274,7 @@ bool HttpClient::downloadFile(const QString &url, const QString &filePath,
 
     if (!file.flush()) writeFailed = true;
     file.close();
-    if (writeFailed) success = false;
+    if (writeFailed) { success = false; m_lastDownloadStatus = -1; }
 
     // Remove empty/failed files
     if (!success || file.size() == 0) {
@@ -284,10 +287,11 @@ bool HttpClient::downloadFile(const QString &url, const QString &filePath,
         if (!QFile::rename(partPath, filePath)) {
             QFile::remove(partPath);
             success = false;
+            m_lastDownloadStatus = -1;
         }
     }
 
-    // macOS 다운로드 메타데이터 (setxattr syscall — 프로세스 스폰 없음)
+    // 다운로드 메타데이터 — 받은 곳 주소를 확장 속성에 (setxattr syscall — 프로세스 스폰 없음)
     if (success) {
         FileHelper::setDownloadMeta(filePath, url);
     }
@@ -301,6 +305,7 @@ HttpClient::DownloadResult HttpClient::downloadFileEx(const QString &url, const 
                                                       const QMap<QString, QString> &headers)
 {
     DownloadResult result;
+    m_lastDownloadStatus = 0;
     // ★ 핸드오프 F: 이어받기 — 이미 받은(존재 + size>0) 파일은 스킵하되,
     //   호출부(중복제거/보안스캔)가 쓰는 sha256/headBytes/contentLength 를 기존 파일에서 재계산해 채운 뒤 return.
     {
@@ -341,6 +346,7 @@ HttpClient::DownloadResult HttpClient::downloadFileEx(const QString &url, const 
     if (!file.open(QIODevice::WriteOnly)) {
         reply->abort();
         reply->deleteLater();
+        m_lastDownloadStatus = -1;
         return result;
     }
 
@@ -406,6 +412,7 @@ HttpClient::DownloadResult HttpClient::downloadFileEx(const QString &url, const 
             totalWritten += remaining.size();
         }
         result.statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (result.statusCode < 200 || result.statusCode >= 300) m_lastDownloadStatus = result.statusCode;
         result.contentType = reply->header(QNetworkRequest::ContentTypeHeader).toString();
         result.contentLength = totalWritten;
         result.sha256 = hash.result();
@@ -422,7 +429,7 @@ HttpClient::DownloadResult HttpClient::downloadFileEx(const QString &url, const 
 
     if (!file.flush()) writeFailed = true;
     file.close();
-    if (writeFailed) result.success = false;
+    if (writeFailed) { result.success = false; m_lastDownloadStatus = -1; }
 
     if (!result.success || totalWritten == 0) {
         QFile::remove(partPath);
@@ -431,6 +438,7 @@ HttpClient::DownloadResult HttpClient::downloadFileEx(const QString &url, const 
         QFile::remove(filePath);   // 0 바이트 잔재 — downloadFile 의 같은 자리 설명
         if (!QFile::rename(partPath, filePath)) {
             QFile::remove(partPath);
+            m_lastDownloadStatus = -1;
             result.success = false;
         }
     }
@@ -577,6 +585,9 @@ void HttpClient::applyHeaders(QNetworkRequest &request, const QMap<QString, QStr
             const QMap<QString, QString> hints = Common::browserClientHints();
             for (const char *k : {"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}) {
                 const QString key = QString::fromLatin1(k);
+#ifdef Q_OS_LINUX
+                if (!hints.contains(key)) continue;   // 우분투에서는 힌트를 만들지 않는다(Common::browserClientHints) — 빈 값을 보내지 않게
+#endif
                 if (!headers.contains(key)) request.setRawHeader(k, hints.value(key).toUtf8());
             }
         }

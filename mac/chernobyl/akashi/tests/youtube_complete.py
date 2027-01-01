@@ -22,12 +22,14 @@
   E  같은 주소를 썸네일만으로 다시 — 다시 받지 않는다(이번 판 장부에 정리 장부가 더해진다 · 정리 줄도 엑셀 줄도 없음)
   H  동영상 + '썸네일' 로 같은 채널 · 날 · 제목 — 그 썸네일(곁 파일)이 썸네일만 받은 판의 하나뿐인 그림을 덮지 않고 '[번호]' 로
   S  시작하자마자 중지 — 띄우기 전에 누른 중지로 스크립트를 띄우지 않고, 곧바로 다시 누른 시작은 막히지 않는다
+  N  없는 주소만 넣은 판은 '완료' 가 아니라 '오류' · 하나라도 받았으면 '완료' 이고 받지 못한 수를 말한다
   F  니코동 탭 — 폴더 없이 바로 + 옵션이면 niconico/video 가 비고 _complete 바로 아래에 영상
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -52,8 +54,7 @@ def files_in(d: Path, suffixes=None):
 
 
 def where_from(p: Path) -> str:
-    out = subprocess.run(['/usr/bin/xattr', '-p', 'com.apple.metadata:kMDItemWhereFroms', str(p)], capture_output=True, text=True)
-    return out.stdout if out.returncode == 0 else ''
+    return C.source_url(p)
 
 
 def poke(p: Path, offset: int) -> None:
@@ -68,8 +69,8 @@ def poke(p: Path, offset: int) -> None:
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    ffmpeg = (app / 'Contents' / 'MacOS' / 'ffmpeg') if app else None
-    py = (app / 'Contents' / 'Resources' / 'python_env' / 'bin' / 'python3') if app else None
+    ffmpeg = (C.paths.programs(app) / 'ffmpeg') if app else None
+    py = (C.paths.resources(app) / 'python_env' / 'bin' / 'python3') if app else None
     if not ffmpeg or not ffmpeg.exists() or not py or not py.exists():
         print('번들 ffmpeg · 파이썬이 없습니다 — 빌드부터')
         return 2
@@ -118,11 +119,23 @@ def main() -> int:
     page_with('coll2.html', 'same', 'Coll Ch', 'clip4.mp4')
     page_with('thumbpage2.html', 't1', 'Thumb Ch', 'clip5.mp4', thumb='thumb.jpg')   # 썸네일만 받은 t1 과 같은 채널 · 날 · 제목의 동영상
 
-    base = C.ISO / 'tmp' / 'yt_complete'
+    base = C.saves() / 'yt_complete'
+    # 받은 곳(확장 속성)은 그것을 받는 디스크에서만 묻는다 — 리눅스의 exFAT 에는 적을 자리가 없다(주소는 엑셀에 있다). 덮지 않았는지는 바이트로 본다
+    keeps = C.keeps_source(C.saves())
+    if not keeps:
+        print('   이 디스크는 확장 속성을 받지 않는다 — 사본의 받은 곳은 묻지 않는다', flush=True)
+
+    def from_url(p: Path, u: str) -> bool:
+        return not keeps or u in where_from(p)
+
     yt = base / 'youtube'
     xv_path, xc_path = yt / 'excel' / 'youtube_video.xlsx', yt / 'excel' / 'youtube_complete.xlsx'
     try:
-        if not C.iso_start():
+        # 받지 못한 주소는 1 · 2 · 3분을 쉬며 세 번 더 해 본다 — 스크립트가 부르는 sleep 을 짧은 것으로 바꿔 두어 기다리지 않는다
+        quick = C.work_dir('bin_youtube_complete')
+        (quick / 'sleep').write_text('#!/bin/sh\nexec /bin/sleep 0.02\n', encoding='utf-8')
+        (quick / 'sleep').chmod(0o755)
+        if not C.iso_start('--env', 'PATH=%s:%s' % (quick, os.environ.get('PATH', '/usr/bin:/bin'))):
             return 2
         with C.page() as p:
             time.sleep(1.5)
@@ -171,7 +184,7 @@ def main() -> int:
                     time.sleep(0.3)
                 return last or ''
 
-            def run_yt(label, names, layout, typ, complete_only, double_start=False, thumb=False, pace='fast', stop_now=False):
+            def run_yt(label, names, layout, typ, complete_only, double_start=False, thumb=False, pace='fast', stop_now=False, want=None):
                 p.eval("""(function(){var g=function(i){return document.getElementById(i)};
                   g('youtube-url').value=%s; g('youtube-path').value=%s; g('youtube-type').value=%s;
                   g('youtube-pace').value=%s; g('youtube-save-layout').value=%s;
@@ -191,7 +204,7 @@ def main() -> int:
                 while not p.eval("!!window.__akashiEnded.youtube", retry=True) and time.time() - t0 < 240:
                     time.sleep(0.5)
                 st = C.platform_stats(p, 'youtube')
-                want = ('중지됨', 'Done', '완료') if stop_now else ('Done', '완료')
+                want = want or (('중지됨', 'Done', '완료') if stop_now else ('Done', '완료'))
                 check('%s 판이 끝났다(끝 신호)' % label, bool(p.eval("!!window.__akashiEnded.youtube", retry=True))
                       and str(st.get('status')) in want, '%s · %.0fs' % (st.get('status'), time.time() - t0))
                 return settle_log('youtube')
@@ -214,7 +227,7 @@ def main() -> int:
             v6, m6 = orig['clip6']
             d1, stem = v6.parent, v6.stem          # 곁 파일은 사본이 원본과 같은 clip6 에 심는다
             check('A — info.json 이 원본 곁에 · 사본에 받은 곳(이 영상의 주소)', (v1.parent / (v1.stem + '.info.json')).exists()
-                  and url('clip1.mp4') in where_from(m1), where_from(m1)[:160])
+                  and from_url(m1, url('clip1.mp4')), where_from(m1)[:160])
             check('A — big 은 3MB 를 넘는다(앞 1MB · 뒤 1MB 비교가 따로 돈다)', big_size > 3_000_000, big_size)
             sha_orig = {n: sha(v) for n, (v, _) in orig.items()}
             # B 앞에 심는다 — 크기는 같고 바이트가 다른 사본(앞: clip1 · 뒤 1MB 안: big)
@@ -257,6 +270,16 @@ def main() -> int:
             (v4.parent / (v4.stem + '.info.json')).unlink()
             v5, _ = orig['clip5']
             v5.unlink()
+            # ghost — 장부에 있고 info.json · 자막만 남았지만 _complete 의 같은 이름 파일은 크기가 다른 것(다른 영상) — 손대면 안 된다
+            (d1 / '20270101_ghost.info.json').write_text(json.dumps({"id": "ghost", "extractor_key": "Generic", "title": "ghost",
+                                                                     "webpage_url": url('ghost')}), encoding='utf-8')
+            (d1 / '20270101_ghost.en.vtt').write_text('WEBVTT\n\n', encoding='utf-8')
+            ghost = m6.parent / '20270101_ghost.mp4'
+            ghost.write_bytes(b'another video')
+            with open(ledger, 'a', encoding='utf-8') as f:
+                f.write('generic ghost\n')
+            with open(yt / 'video' / '.yt_postprocessed.txt', 'a', encoding='utf-8') as f:
+                f.write('%s/20270101_ghost.mp4\t999:1\n' % d1.name)
 
             # ── B 옵션을 켜고 다른 영상
             run_yt('B(옵션 켬)', ['studio.html'], 'channel', 'video', True)
@@ -281,6 +304,9 @@ def main() -> int:
             check('B — 끊긴 정리(clip3, 정리 장부에 있음)를 마저 치웠다: info.json 은 지우고 썸네일 · 자막은 옮김',
                   not (v3.parent / (s3 + '.info.json')).exists() and (m3.parent / (s3 + '.jpg')).exists()
                   and (m3.parent / (s3 + '.en.vtt')).exists() and not (v3.parent / (s3 + '.jpg')).exists())
+            check('B — 장부에 있어도 _complete 의 파일이 크기가 다르면(ghost) 손대지 않았다', (d1 / '20270101_ghost.info.json').exists()
+                  and (d1 / '20270101_ghost.en.vtt').exists() and ghost.read_bytes() == b'another video'
+                  and not (m6.parent / '20270101_ghost.en.vtt').exists())
             check('B — 정리 장부에 없는 것(clip5, 사용자가 원본만 지움)은 손대지 않았다', (v5.parent / (v5.stem + '.info.json')).exists())
             check("B — 비게 된 채널 폴더('Studio Inc#')는 걷혔다", not (yt / 'video' / 'Studio Inc#').exists(),
                   sorted(x.name for x in (yt / 'video').iterdir()) if (yt / 'video').exists() else [])
@@ -382,8 +408,15 @@ def main() -> int:
             check('S — 중지 뒤 곧바로 다시 누른 시작이 막히지 않고 받았다', '이미 받는 중입니다' not in slog
                   and any(v.stem.endswith('_clip7') for v in files_in(yt / 'video', MEDIA)), (rel(s7), slog[-300:]))
 
+            # ── N 받지 못한 주소
+            nolog = run_yt('N(없는 주소)', ['gone1.mp4'], 'channel', 'video', False, want=('오류',))
+            check("N — 하나도 받지 못한 판은 그렇게 말한다", '하나도 받지 못했습니다(주소 1개)' in nolog and 'Complete!' not in nolog, nolog[-300:])
+            nolog = run_yt('N2(하나만 없는 주소)', ['gone1.mp4', 'clip8.mp4'], 'channel', 'video', False)
+            check("N — 하나라도 받았으면 '완료' 이고 받지 못한 수를 말한다", '1개는 받지 못한 것이 있습니다' in nolog
+                  and any(v.stem.endswith('_clip8') for v in files_in(yt / 'video', MEDIA)), nolog[-300:])
+
             # ── F 니코동 탭
-            nbase = C.ISO / 'tmp' / 'nico_complete'
+            nbase = C.saves() / 'nico_complete'
             p.eval("switchTab('niconico')")
             time.sleep(0.6)
             p.eval("""(function(){var g=function(i){return document.getElementById(i)};

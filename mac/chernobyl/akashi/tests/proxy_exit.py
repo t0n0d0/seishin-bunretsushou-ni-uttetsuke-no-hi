@@ -198,8 +198,8 @@ class TlsOk:
 
 def run_daemon(app: Path, work: Path, proxy: str | None, wait: float = 40.0):
     """진짜 데몬을 막힌 소켓 안에서 띄우고, 프록시 쪽 첫 줄이나 막힌 바깥 연결이 보일 때까지 기다린다."""
-    py = app / "Contents" / "Resources" / "python_env" / "bin" / "python3"
-    tools = app / "Contents" / "Resources" / "tools"
+    py = C.paths.resources(app) / "python_env" / "bin" / "python3"
+    tools = C.paths.resources(app) / "tools"
     wrap = work / "wrap_daemon.py"
     wrap.write_text(WRAP, encoding="utf-8")
     log = work / ("blocked_%s.jsonl" % ("proxy" if proxy else "direct"))
@@ -248,7 +248,7 @@ def run_daemon(app: Path, work: Path, proxy: str | None, wait: float = 40.0):
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    if not app or not (app / "Contents" / "Resources" / "python_env" / "bin" / "python3").exists():
+    if not app or not (C.paths.resources(app) / "python_env" / "bin" / "python3").exists():
         print("번들 파이썬이 없습니다 — 빌드부터")
         return 2
     work = C.work_dir("proxy_exit")
@@ -272,7 +272,7 @@ def main() -> int:
         if not C.iso_start():
             return 2
         home = C.ISO / "home"
-        data = home / "Library" / "Application Support" / "Hanishiki"
+        data = C.paths.data_dir(home)
         ov = data / "script_overrides"
         ov.mkdir(parents=True, exist_ok=True)
         shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")

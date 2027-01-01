@@ -1,0 +1,405 @@
+# 우분투판(.deb) — 짓고, 깨끗한 우분투에서 깔아 보고, GNOME 세션 안에서 띄워 본다.
+#
+#   · ubuntu-* 가지에 올리거나 손으로 돌릴 때만 돈다. 릴리스에는 스스로 아무것도 올리지 않는다(권한도 읽기뿐) — 결과는 아티팩트로만 남는다.
+#   · 순서: Qt 만 받아 컴파일부터(고칠 것이 몇 분 안에 보이게) → 큰 부품(Chrome · ffmpeg · 파이썬) → 묶기 → 깔아 보기.
+#   · 남의 액션은 커밋으로 박는다. 판을 올릴 때는 뒤의 주석과 함께 고친다.
+name: Ubuntu (.deb)
+
+on:
+  push:
+    branches: ['ubuntu-*']
+  workflow_dispatch:
+    inputs:
+      tests:
+        description: 'akashi 시험 — all(전부) · smoke(켜 보고 사진만) · 또는 이름을 쉼표로(crawl,viewer …)'
+        default: 'all'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ubuntu-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  build:
+    name: 빌드 · 묶기 · 설치
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    outputs:
+      deb: ${{ steps.deb.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 판 번호 · 캐시 열쇠
+        id: v
+        run: |
+          mkdir -p linux/out/logs
+          # 판 번호는 맥판의 릴리스 태그에서 센다 — 얕게 받은 저장소에는 태그가 없다
+          git fetch -q --no-tags --depth=1 --filter=blob:none origin "+refs/tags/mac-$(tr -d '[:space:]' < VERSION)-r*:refs/tags/mac-$(tr -d '[:space:]' < VERSION)-r*"
+          ver="$(linux/build-deb.sh version)"
+          echo "HANISHIKI_DEB_VERSION=$ver" >> "$GITHUB_ENV"
+          {
+            echo "ver=$ver"
+            echo "qt=$(grep -E '^(qt-|qxlsx)' linux/parts.txt | sha256sum | cut -c1-20)"
+            echo "rest=$(grep -vE '^(qt-|qxlsx|#|$)' linux/parts.txt | sha256sum | cut -c1-20)"
+          } >> "$GITHUB_OUTPUT"
+          echo "### 우분투판 $ver" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 빌드에 쓰는 우분투 꾸러미
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends $(linux/build-deb.sh apt) 2>&1 | tee linux/out/logs/apt.log | tail -n 3
+
+      # ── 컴파일 먼저 ──
+      - name: Qt 캐시
+        id: qt
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            linux/out/parts/qt-*.7z
+            linux/out/parts/qxlsx.git
+          key: ubuntu-qt-${{ steps.v.outputs.qt }}
+
+      - name: Qt 받기 · 풀기
+        run: linux/build-deb.sh fetch-qt 2>&1 | tee linux/out/logs/fetch-qt.log
+
+      - name: Qt 캐시에 넣기
+        if: steps.qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            linux/out/parts/qt-*.7z
+            linux/out/parts/qxlsx.git
+          key: ubuntu-qt-${{ steps.v.outputs.qt }}
+
+      - name: ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ubuntu-ccache-${{ steps.v.outputs.qt }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ubuntu-ccache-${{ steps.v.outputs.qt }}-
+
+      - name: 컴파일
+        id: compile
+        run: |
+          ccache -M 600M >/dev/null; ccache -z >/dev/null
+          linux/build-deb.sh build 2>&1 | tee linux/out/logs/build.log
+          ccache -s | tee -a linux/out/logs/build.log
+
+      - name: 컴파일 오류 모아 보기
+        if: failure() && steps.compile.outcome == 'failure'
+        run: |
+          {
+            echo '#### 컴파일이 멈춘 곳'
+            echo '```'
+            grep -E '(error|Error|undefined reference|오류)[: ]|^❌' linux/out/logs/build.log | sed "s#$GITHUB_WORKSPACE/##g" | awk '!seen[$0]++' | cut -c1-300 | head -n 120 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          cp linux/out/build/CMakeFiles/CMakeConfigureLog.yaml linux/out/logs/ 2>/dev/null || true
+
+      - name: ccache 에 넣기
+        if: always() && steps.compile.outcome != 'skipped'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ubuntu-ccache-${{ steps.v.outputs.qt }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # ── 큰 부품과 묶기 ──
+      - name: 부품 캐시
+        id: rest
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            linux/out/parts/*-linux64.*
+            linux/out/parts/exiftool.git
+          key: ubuntu-parts-${{ steps.v.outputs.rest }}
+
+      - name: 부품 받기
+        run: linux/build-deb.sh fetch-rest 2>&1 | tee linux/out/logs/fetch-rest.log
+
+      - name: 부품 캐시에 넣기
+        if: steps.rest.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: |
+            linux/out/parts/*-linux64.*
+            linux/out/parts/exiftool.git
+          key: ubuntu-parts-${{ steps.v.outputs.rest }}
+
+      - name: 모으기
+        run: linux/build-deb.sh stage 2>&1 | tee linux/out/logs/stage.log
+
+      - name: .deb 묶기
+        run: |
+          # 가지에 올린 시험 빌드는 가볍게 묶는다(담긴 것은 같다) — 내놓을 것은 손으로 돌린다(workflow_dispatch)
+          DEB_LEVEL=${{ github.event_name == 'push' && 6 || 19 }} linux/build-deb.sh deb 2>&1 | tee linux/out/logs/deb.log
+          {
+            echo '```'
+            cat linux/out/stage/DEBIAN/control
+            (cd linux/out && ls -l hanishiki_*_amd64.deb | awk '{print $5, $9}'; cat hanishiki_*_amd64.deb.sha256)
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: .deb 를 아티팩트로
+        id: deb
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: hanishiki-deb
+          path: |
+            linux/out/hanishiki_*_amd64.deb
+            linux/out/hanishiki_*_amd64.deb.sha256
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+      # 데스크톱이 없는 맨 우분투 컨테이너 — Depends 가 모자라면 여기서 드러난다
+      - name: 맨 우분투에 깔고 · 올리고 · 지우기
+        run: |
+          docker run --rm -v "$PWD/linux:/linux:ro" ubuntu:24.04 \
+            bash /linux/ci-install.sh "/linux/out/$(basename linux/out/hanishiki_*_amd64.deb)" 2>&1 | tee linux/out/logs/install.log
+
+      # 컴파일한 오브젝트로 도는 단위 시험 하나 — 나머지는 아래 test 가 깔린 앱으로 본다
+      - name: 공통 단위 시험(C++)
+        if: ${{ !cancelled() && steps.deb.outcome == 'success' }}
+        env:
+          AKASHI_TEST_DIR: ${{ github.workspace }}/linux/out/logs/unit
+        run: |
+          findmnt -T "$AKASHI_TEST_DIR/.." -o TARGET,SOURCE,FSTYPE,MAJ:MIN || true      # 디스크의 고유 번호를 못 읽으면 여기를 본다
+          ls -l /dev/disk/by-uuid || true
+          linux/out/stage/opt/hanishiki/Resources/python_env/bin/python3 -B mac/chernobyl/akashi/tests/unit_common.py 2>&1 | tee linux/out/logs/unit_common.log
+
+      - name: 기록 챙기기
+        if: always()
+        run: |
+          rm -f linux/out/logs/unit/unit_common/ut_common
+          cp linux/out/shlibs/log linux/out/logs/shlibdeps.log 2>/dev/null || true
+          cp linux/out/python-lock.txt linux/out/logs/ 2>/dev/null || true
+          grep -hE '⚠|❌|✘' linux/out/logs/*.log 2>/dev/null | sort -u | head -n 60 > /tmp/bad || true
+          if [ -s /tmp/bad ]; then { echo '#### 살펴볼 줄'; echo '```'; cat /tmp/bad; echo '```'; } >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: 기록을 아티팩트로
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: logs-build
+          path: linux/out/logs
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ── 깔린 앱을 사용자처럼 — ILLUSION(우분투 24.04.5 · GNOME 46 · Wayland · 2560x1600 의 200 %)을 흉내 낸 세션 ──
+  #   가짜 서버만 쓴다. 계정도 진짜 사이트도 없다(check_x 하나만 로그인 없이 X 의 공개 파일을 읽는다).
+  #   시험이 서른 가지가 넘어 여섯 컴퓨터로 나누어 함께 돌린다: app(켜 보기 · 사진 · 화면 점검) · desktop(마우스 · 한글 · 디스크 · 열쇠고리) + akashi 시험의 네 몫
+  test:
+    name: GNOME 세션 · ${{ matrix.part }}
+    needs: build
+    if: ${{ !cancelled() && needs.build.outputs.deb == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON((inputs.tests || 'all') == 'all' && '["app","desktop","1","2","3","4"]' || (inputs.tests == 'smoke' && '["app","desktop"]' || '["app","pick"]')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      T: /srv/hs-test
+      PY: /opt/hanishiki/Resources/python_env/bin/python3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: hanishiki-deb
+          path: deb
+
+      - name: ILLUSION 흉내
+        run: |
+          sudo mkdir -p "$T/out/logs"
+          git archive HEAD VERSION requirements.txt linux mac/chernobyl scripts | sudo tar -x -C "$T"
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            gnome-shell gnome-session-bin gsettings-ubuntu-schemas dbus-daemon dbus-bin libglib2.0-bin dconf-gsettings-backend dconf-service \
+            xwayland xvfb imagemagick mesa-utils libegl-mesa0 libgl1-mesa-dri adwaita-icon-theme ibus \
+            xdg-desktop-portal xdg-desktop-portal-gnome xdg-desktop-portal-gtk xdg-user-dirs fonts-noto-cjk locales \
+            2>&1 | sudo tee "$T/out/logs/apt.log" | tail -n 3
+          sudo locale-gen ko_KR.UTF-8
+          # 그 시스템처럼 os-release 는 진짜 파일이고 보이는 이름 · 로고만 다르다
+          sed -E 's/^PRETTY_NAME=.*/PRETTY_NAME="ILLUSION"/; /^LOGO=/d' /etc/os-release > os-release.new
+          echo 'LOGO=illusion' >> os-release.new
+          sudo rm -f /etc/os-release
+          sudo install -m 0644 os-release.new /etc/os-release
+          cat /etc/os-release
+          # 데스크톱 우분투의 기본값 — 이름 없는 프로그램의 userns 를 막는다. 우리 AppArmor 프로필이 정말 여는지 보려면 켜져 있어야 한다
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+          # 죽은 프로그램의 흔적은 한곳에
+          sudo mkdir -p "$T/cores"
+          sudo chmod 1777 "$T/cores"
+          sudo sysctl -w "kernel.core_pattern=$T/cores/%e.%p.%s"
+          sudo useradd -m -s /bin/bash -c 'ILLUSION' illusion
+          sudo chown -R illusion:illusion "$T/out"
+          # 시험을 세션 안에서 보통 사용자로 — 고침 꾸러미는 진짜 저장소를 보지 않게 막힌 주소로
+          cat > as-user <<'EOF'
+          #!/bin/bash
+          cd /srv/hs-test && ulimit -c unlimited
+          exec sudo -u illusion -H --preserve-env=GITHUB_ACTIONS env -u XDG_RUNTIME_DIR -u DBUS_SESSION_BUS_ADDRESS \
+            PYTHONDONTWRITEBYTECODE=1 LANG=ko_KR.UTF-8 LC_ALL=ko_KR.UTF-8 HANISHIKI_HOTFIX_BASE=http://127.0.0.1:9 \
+            AKASHI_ISO_ROOT=/srv/hs-test/out/iso AKASHI_TEST_DIR=/srv/hs-test/out/tests "$@"
+          EOF
+          sudo install -m 0755 as-user /usr/local/bin/as-user
+
+      - name: 깔기 — apt-get install ./hanishiki_*.deb
+        id: install
+        run: |
+          sudo cp deb/hanishiki_*_amd64.deb /tmp/
+          sudo apt-get install -y -q /tmp/hanishiki_*_amd64.deb 2>&1 | sudo tee "$T/out/logs/install.log" | tail -n 25
+          dpkg -s hanishiki | grep -E '^(Status|Version)'
+          sudo aa-status > aa.txt || true
+          grep hanishiki aa.txt || { echo '::error::AppArmor 프로필이 올라가지 않았습니다'; exit 1; }
+          desktop-file-validate /usr/share/applications/com.hanishiki.app.desktop || true
+          sudo journalctl -k --no-pager -n 1 -o short-unix | cut -d. -f1 | tr -dc 0-9 > since || true
+          [ -s since ] || date +%s > since
+
+      - name: 켜 보기 · 사진(밝게 · 어둡게)
+        if: matrix.part == 'app'
+        run: |
+          rc=0
+          as-user bash linux/ci-session.sh --size 2560x1600 --scale 2 --every 0 --limit 900 --out "$T/out/app" -- "$PY" -B linux/ci-app.py || rc=$?
+          if [ "$rc" = 90 ]; then
+            echo '::error::GNOME 세션이 뜨지 않았습니다 — X11(Xvfb)에서만 켜 봅니다'
+            as-user bash linux/ci-session.sh --xvfb --size 1440x900 --every 0 --limit 600 --out "$T/out/app-x11" -- "$PY" -B linux/ci-app.py || true
+          fi
+          exit "$rc"
+
+      - name: 그 컴퓨터에 있는 것들 — 한글 입력 · 열쇠고리 · 꽂은 디스크(exFAT · FAT32 · ext4)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part == 'desktop' }}
+        run: |
+          sudo apt-get install -y -q --no-install-recommends ibus-hangul gnome-keyring libsecret-tools exfatprogs dosfstools 2>&1 | tail -n 2
+          sudo modprobe exfat || { sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" 2>&1 | tail -n 1; sudo modprobe exfat; } || true
+          # 파일 앱이 붙이는 자리와 같게 — /media/<사용자> 는 root 의 것이고 사용자는 읽기만 한다
+          own="uid=$(id -u illusion),gid=$(id -g illusion),fmask=0022,dmask=0022"
+          sudo install -d -m 0755 /media/illusion '/media/illusion/My Passport' /media/illusion/FAT /media/illusion/Ext
+          for f in fat ext; do sudo truncate -s 700M "$T/$f.img"; done
+          sudo truncate -s 32G "$T/exfat.img"      # 성긴 파일(쓴 만큼만 자리를 먹는다) — 합치기는 받는 곳에 여유 10GB 를 요구한다
+          sudo mkfs.exfat -q -L Passport "$T/exfat.img"
+          sudo mkfs.vfat -F 32 -n FAT "$T/fat.img" >/dev/null
+          sudo mkfs.ext4 -q -L Ext "$T/ext.img"
+          sudo mount -t exfat -o "loop,$own,iocharset=utf8,errors=remount-ro" "$T/exfat.img" '/media/illusion/My Passport' || echo '::warning::exFAT 디스크를 붙이지 못했습니다'
+          sudo mount -t vfat -o "loop,$own,shortname=mixed,utf8,flush,errors=remount-ro" "$T/fat.img" /media/illusion/FAT || echo '::warning::FAT 디스크를 붙이지 못했습니다'
+          sudo mount -o loop "$T/ext.img" /media/illusion/Ext && sudo chown illusion:illusion /media/illusion/Ext
+          findmnt -R -o TARGET,FSTYPE,OPTIONS | grep /media/illusion || true
+
+      - name: 데스크톱과 맞물리는 것 — 마우스 · 한글 · 두 번 켜기 · 끝내기 · 디스크 · 열쇠고리
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part == 'desktop' }}
+        run: |
+          as-user bash linux/ci-session.sh --size 2560x1600 --scale 2 --every 0 --limit 2700 --out "$T/out/desktop" -- "$PY" -u -B linux/ci-desktop.py
+
+      # 사진 · 장부 · 합치기 · 정리를 exFAT 디스크 위에서 — 확장 속성 · 링크 · 권한이 없고 이름을 바꾸는 법도 다르다
+      - name: 꽂은 디스크(exFAT) 위에서 수집 · 합치기 · 정리
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part == 'desktop' }}
+        run: |
+          findmnt '/media/illusion/My Passport' >/dev/null || { echo '::error::exFAT 디스크가 붙어 있지 않습니다'; exit 1; }
+          rc=0
+          as-user env "AKASHI_SAVE_DIR=/media/illusion/My Passport/시험" bash linux/ci-session.sh --size 2560x1600 --scale 2 --every 0 --limit 2400 --out "$T/out/exfat" --             "$PY" -u -B mac/chernobyl/akashi/tests/run_all.py --only collectors,organize,consolidate,media_coverage,youtube_complete,crawl_record || rc=$?
+          exit "$rc"
+
+      - name: akashi 시험
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part != 'app' && matrix.part != 'desktop' }}
+        env:
+          PICK: ${{ inputs.tests }}
+          PART: ${{ matrix.part }}
+        run: |
+          if [ "$PART" = pick ]; then which=(--only "$PICK"); else which=(--shard "$PART/4"); fi
+          as-user bash linux/ci-session.sh --size 2560x1600 --scale 2 --every 60 --limit 5400 --out "$T/out/akashi" -- \
+            "$PY" -u -B mac/chernobyl/akashi/tests/run_all.py "${which[@]}"
+
+      - name: 화면 점검(모든 탭 · 배치 · 폼 · 대비)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part == 'app' && (inputs.tests || 'all') == 'all' }}
+        run: |
+          as-user bash linux/ci-session.sh --size 2560x1600 --scale 2 --every 60 --limit 3000 --out "$T/out/inspect" -- \
+            "$PY" -B mac/chernobyl/akashi/inspect_all.py
+
+      - name: X 의 규격(로그인 없이)
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && matrix.part == 'app' }}
+        continue-on-error: true
+        run: as-user "$PY" -B mac/chernobyl/akashi/check_x.py 2>&1 | tee check_x.log
+
+      - name: 막힌 것 · 죽은 것
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          sudo journalctl -k --no-pager --since "@$(cat since)" > kernel.log || true
+          bad=0
+          if grep -i 'apparmor="DENIED"' kernel.log | grep -iE 'hanishiki|QtWebEngine' > denied.log; then
+            echo '::error::AppArmor 가 앱을 막았습니다'; sort -u denied.log | head -n 20; bad=1
+          fi
+          # 시험이 일부러 죽이는 것(SIGKILL · SIGTERM)은 여기 남지 않는다 — 남은 것은 스스로 죽은 것이다
+          sudo ls -l "$T/cores" | tee cores.log
+          if sudo find "$T/cores" -type f | grep -iE 'Hanishiki|QtWebEngine|chrome|python|ffmpeg|deno|rclone' > crashed.log; then
+            echo '::error::죽은 프로그램이 있습니다'; cat crashed.log; bad=1
+            sudo apt-get install -y -q --no-install-recommends gdb >/dev/null 2>&1 || true
+            while IFS= read -r c; do
+              exe="$(sudo file "$c" | sed -nE "s/.*execfn: '([^']+)'.*/\1/p")"
+              [ -e "$exe" ] || continue
+              sudo timeout 120 gdb -batch -nx -ex 'thread apply all bt 25' "$exe" "$c" 2>&1 | grep -vE '^(\[New|warning)' | head -n 200
+            done < <(head -n 4 crashed.log) > backtraces.log || true
+          fi
+          exit "$bad"
+
+      - name: 지우기 — 남는 것이 없는가
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          if pgrep -u illusion -af /opt/hanishiki; then echo '::error::세션이 끝난 뒤에도 앱의 프로세스가 남아 있습니다'; bad=1; else bad=0; fi
+          changed="$(dpkg --verify hanishiki || true)"
+          extra="$(comm -13 <(dpkg -L hanishiki | sort) <(sudo find /opt/hanishiki | sort) | head -n 20)"
+          [ -z "$changed$extra" ] || { echo "::error::앱이 도는 사이 /opt/hanishiki 가 바뀌었습니다"; printf '%s\n' "$changed" "$extra"; bad=1; }
+          sudo -u illusion mkdir -p ~illusion/.local/share/Hanishiki
+          sudo -u illusion touch ~illusion/.local/share/Hanishiki/지우지-말-것
+          sudo apt-get purge -y -q hanishiki 2>&1 | tail -n 5
+          left="$(sudo find /opt /usr/bin /usr/share/applications /usr/share/icons /usr/share/doc /etc /var/cache/apparmor /var/lib/dpkg/info -iname '*hanishiki*' || true)"
+          [ -z "$left" ] || { echo '::error::지운 뒤에 남은 파일이 있습니다'; echo "$left"; bad=1; }
+          if sudo aa-status 2>/dev/null | grep hanishiki; then echo '::error::AppArmor 프로필이 커널에 남아 있습니다'; bad=1; fi
+          sudo test -e ~illusion/.local/share/Hanishiki/지우지-말-것 || { echo '::error::사용자의 자료가 지워졌습니다'; bad=1; }
+          exit "$bad"
+
+      - name: 요약
+        if: always()
+        run: |
+          sudo cp ./*.log aa.txt "$T/out/logs/" 2>/dev/null || true
+          sudo rm -rf "$T/out/iso"
+          for d in /media/illusion/*/; do sudo umount -l "$d" 2>/dev/null || true; done
+          sudo chown -R "$USER" "$T/out" 2>/dev/null || true
+          # 아티팩트의 파일 이름에는 : * ? 따위를 쓸 수 없다. 영상 · 그림 재료는 빼고 기록만
+          mkdir -p up
+          (cd "$T/out" && find app app-x11 desktop exfat akashi inspect logs tests -type f \( -name '*.log' -o -name '*.txt' -o -path '*/shots/*.png' \) -size -20M -print0 2>/dev/null \
+            | tar --null -T - -cf - 2>/dev/null) | tar -xf - -C up 2>/dev/null || true
+          find up -depth -name '*[":<>|*?\\]*' -delete 2>/dev/null || true
+          {
+            echo '### 깔린 앱'
+            echo '```'
+            for f in up/app/command.log up/app-x11/command.log up/desktop/command.log; do [ ! -f "$f" ] || cut -c1-240 "$f" | tail -n 60; done
+            echo '```'
+            echo '### akashi'
+            echo '```'
+            for f in up/exfat/command.log up/akashi/command.log; do [ ! -f "$f" ] || sed -n '/시험 *결과/,$p' "$f" | cut -c1-240; done
+            [ ! -f up/inspect/command.log ] || tail -n 25 up/inspect/command.log | cut -c1-240
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 사진과 기록을 아티팩트로
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: logs-test-${{ matrix.part }}
+          path: up
+          if-no-files-found: warn
+          retention-days: 14

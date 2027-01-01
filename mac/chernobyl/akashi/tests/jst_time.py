@@ -37,7 +37,7 @@ OLD_YT_MIDNIGHT = 1767225600     # 2026-01-01 00:00 UTC — 예전 판이 이 �
 def main() -> int:
     check = C.Checks()
     app = C.test_app()
-    ffmpeg = (app / "Contents" / "MacOS" / "ffmpeg") if app else None
+    ffmpeg = (C.paths.programs(app) / 'ffmpeg') if app else None
     if not ffmpeg or not ffmpeg.exists():
         print("번들 ffmpeg 가 없습니다 — 빌드부터")
         return 2
@@ -64,7 +64,7 @@ def main() -> int:
         if not C.iso_start("--env", "TZ=America/New_York"):
             return 2
         home = C.ISO / "home"
-        ov = home / "Library" / "Application Support" / "Hanishiki" / "script_overrides"
+        ov = C.paths.data_dir(home) / "script_overrides"
         ov.mkdir(parents=True, exist_ok=True)
         shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")
         w = World(home)
@@ -179,8 +179,9 @@ def main() -> int:
               [v.name for v in vids])
         if vids:
             st = vids[0].stat()
-            check("유튜브 파일의 수정 · 만든 날짜가 그 순간 그대로", int(st.st_mtime) == POST_EPOCH and int(st.st_birthtime) == POST_EPOCH,
-                  (int(st.st_mtime), int(st.st_birthtime), POST_EPOCH))
+            born = int(getattr(st, "st_birthtime", st.st_mtime))      # 리눅스에는 만든 날짜를 정하는 길이 없다
+            check("유튜브 파일의 수정 · 만든 날짜가 그 순간 그대로", int(st.st_mtime) == POST_EPOCH and born == POST_EPOCH,
+                  (int(st.st_mtime), born, POST_EPOCH))
             # 그냥 다시 돌면 뒤처리를 마친 영상은 건드리지 않는다(예전엔 판마다 EXIF 를 다시 써 파일을 통째로 다시 썼다)
             before = vids[0].stat()
             time.sleep(1.2)

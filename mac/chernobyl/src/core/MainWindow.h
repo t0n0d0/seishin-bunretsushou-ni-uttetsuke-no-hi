@@ -59,6 +59,17 @@ public:
     // Browser window for crawl tab
     void showBrowser(bool show);
 
+#ifdef Q_OS_LINUX
+    // 우분투판 — 끝내기의 세 길.
+    //   quitWithoutAsking: '묻지 말라' 는 표시만 한다(신호 처리기에서도 부를 수 있다 — 원자 변수 하나). 끝내는 일은 부른 쪽이 한다.
+    //   quitNow: 묻지 않고 끝낸다.   askQuit: 하던 일이 있으면 묻고 끝낸다(메뉴의 '끝내기' · Ctrl+Q · 독 메뉴).
+    static void quitWithoutAsking();
+    void quitNow();
+    void askQuit(QWidget *over = nullptr);
+    void stopEverything();      // 메뉴 · 독 메뉴의 '수집 중지'
+    void bringToFront();        // 뒤에 있거나 닫아 둔 본 창을 앞으로
+#endif
+
     // Dock menu (macOS) — 상태 확인용
     QMenu *createDockMenu();
     void updateDockMenu();
@@ -141,5 +152,15 @@ private:
     void stopCaffeinate();
 #elif defined(Q_OS_WIN)
     bool m_sleepAssertionHeld = false;
+#elif defined(Q_OS_LINUX)
+    bool m_awakeHeld = false;
+    bool m_awakeDisplay = false;           // 화면까지 붙들고 있나
+    bool m_awakeFailTold = false;          // 잠 막기 실패는 한 번만 알린다
+    bool m_behind = false;                 // 창을 닫고 뒤에서 일하는 중 — 일이 다 끝나면 앱도 끝난다
+    QString m_pageBg;                      // 화면이 뜨기 전 · 새로 여는 창의 바탕색
+    void quitIfIdleBehind();
+    void addWindowKeys(QWidget *top);      // 메뉴 막대가 없으니 단축키를 창마다 단다
+    void showAppMenu(QWidget *top, const QPoint &at);
+    void watchPage(QWebEngineView *view);  // 화면을 그리는 프로세스가 죽으면 다시 읽는다 — 흰 창으로 남지 않게
 #endif
 };

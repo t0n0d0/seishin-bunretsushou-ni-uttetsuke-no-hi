@@ -45,6 +45,8 @@ public:
     // Download file (streams to disk; m_downloadTimeout = idle timeout, plus a size-scaled overall cap)
     bool downloadFile(const QString &url, const QString &filePath,
                       const QMap<QString, QString> &headers = {});
+    // 마지막 downloadFile 이 왜 실패했나 — 서버의 답(403 · 404 …), 0 = 닿지 못했거나 도중에 끊겼다, -1 = 받은 것을 이 컴퓨터에 쓰지 못했다(디스크 참 · 권한)
+    int lastDownloadStatus() const { return m_lastDownloadStatus; }
 
     // Extended download with metadata (보안 검사용)
     struct DownloadResult {
@@ -84,6 +86,7 @@ private:
     int m_downloadTimeout = 60000;
     int m_rateLimitMs = 0;
     qint64 m_lastRequestTime = 0;
+    int m_lastDownloadStatus = 0;
     const std::atomic<bool> *m_runFlag = nullptr;  // nullptr 이면 폴링 비활성
 
     HttpResponse executeRequest(QNetworkReply *reply);

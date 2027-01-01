@@ -54,12 +54,12 @@
 ★ 왜 시험 칸이 딜레이 숫자 칸인가
   기본은 fanbox-delay(원래 버그가 난 팬박스 탭)와 pixiv-delay. 수집을 돌리지 않으면 아무 데도 쓰이지
   않는 숫자이고, 값은 그 칸의 min·max·step 안에서 고른다. 자격 칸·체크 칸·고르기 칸, 복원 때 앱이 따로
-  다루는 칸(*-real-capture·twitter-progress)은 시험 칸이 될 수 없다 — 자격 칸의 값은 한 글자도 바꾸지
+  다루는 칸(*-real-capture)은 시험 칸이 될 수 없다 — 자격 칸의 값은 한 글자도 바꾸지
   않는다(5번의 '옛 값' 흉내는 화면 안에서만 비우고, 저장되지 않았음을 확인한 뒤 곧바로 되돌린다).
 
 ★ 왜 시작하기 전에 한 번 저장하나
-  앱은 복원(restoreFormData)한 뒤에 스스로 바꾸는 칸이 있다(이어서 수집 twitter-progress 를 끈다 —
-  기준값을 잡은 뒤라 '바뀐 칸' 이 된다). 그대로 두면 4번의 '가만있으면 조용' 이 그 칸 때문에 깨진다.
+  앱이 복원(restoreFormData)한 뒤에 스스로 바꾸는 칸이 있으면(예전엔 이어서 수집 twitter-progress 를 화면이 껐다 —
+  지금은 앱이 켜질 때 백엔드가 한 번 끈다 · tests/two_windows.py) 기준값을 잡은 뒤라 '바뀐 칸' 이 되어 4번의 '가만있으면 조용' 이 깨진다.
   앱이 다음 포커스 잃음에 어차피 할 저장을 먼저 한 번 해 두고, 그 뒤의 저장소를 기준으로 삼는다.
   무엇을 저장했는지는 칸 이름만 알린다.
 
@@ -214,7 +214,7 @@ A.fields.forEach(function (id) {
   if (IDS.indexOf(id) < 0) bad.push(id + ' — 저장하는 칸 목록(_formFieldIds)에 없음');
   else if (!e) bad.push(id + ' — 화면에 없음');
   else if (secret(id)) bad.push(id + ' — 자격 칸은 시험 칸으로 쓰지 않음');
-  else if (/-real-capture$/.test(id) || id === 'twitter-progress') bad.push(id + ' — 복원 때 앱이 따로 다루는 칸');
+  else if (/-real-capture$/.test(id)) bad.push(id + ' — 복원 때 앱이 따로 다루는 칸');
   else if (!(e.tagName === 'TEXTAREA' || (e.tagName === 'INPUT' && /^(number|text|search|url)$/.test(e.type))))
     bad.push(id + ' — 숫자·글 칸만 씀(' + e.tagName.toLowerCase() + (e.type ? '/' + e.type : '') + ')');
   else if (e.disabled || e.readOnly) bad.push(id + ' — 잠긴 칸');

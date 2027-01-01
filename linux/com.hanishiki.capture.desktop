@@ -1,0 +1,10 @@
+[Desktop Entry]
+# 앱이 진짜 페이지를 캡처할 때 여는 Chrome 창의 이름과 아이콘 — 창이 제 이름을 com.hanishiki.capture 로 댄다. 앱 목록에는 나오지 않는다
+Type=Application
+Name=Capture Chrome (ハンイシキ)
+Name[ko]=캡처 Chrome (한이시키)
+Exec=/usr/bin/hanishiki
+Icon=com.hanishiki.app
+Terminal=false
+NoDisplay=true
+StartupWMClass=com.hanishiki.capture

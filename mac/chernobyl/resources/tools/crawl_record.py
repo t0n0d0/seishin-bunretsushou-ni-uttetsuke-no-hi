@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# HANISHIKI-LINUX — 우분투에서도 도는 판(고침 꾸러미로 받은 도우미를 우분투판이 가려 쓰는 표시 · Common.cpp setHotfixTools)
 """끝까지 기록 — 앱형 사이트(트위터 · 미스키 …)를 끝까지 내리며, 페이지가 받은 글 자료(JSON)와 첨부 원본을 남긴다.
 
 앱(経済産業省 크롤 탭 · 실제 Chrome · '끝까지 기록')이 부른다:
@@ -243,6 +244,10 @@ def launch_chrome(chrome: str, profile: str, headful: bool):
             #   필요한데, 홈이 다른 격리 사본에서는 그 열쇠를 찾다 첫 쪽이 끝내 열리지 않았다(실측 — 120초 넘게 멈춤).
             #   넣는 로그인(저장된 계정 · 쿠키 칸)은 판마다 다시 넣고, 창에서 직접 한 로그인은 그 판 동안만 간다.
             '--incognito']
+    if sys.platform == 'linux':
+        # 우분투 — 로그인 키링을 묻지 않는다(잠겨 있으면 '키링 잠금 해제' 창에서 멎는다. 시크릿이라 저장할 비밀도 없다) · Wayland 로 바로
+        #   그린다 · 독(Dock)이 이름과 아이콘을 안다(앱의 RealChromeCrawler::launch 와 같은 셋). 샌드박스는 끄지 않는다.
+        args += ['--password-store=basic', '--ozone-platform-hint=auto', '--class=com.hanishiki.capture']
     if not headful:
         args.append('--headless=new')
     proc = subprocess.Popen(args + ['about:blank'], stdin=subprocess.DEVNULL,
@@ -790,6 +795,9 @@ class Recorder:
             base = urllib.parse.unquote(urllib.parse.urlparse(u).path.rsplit('/', 1)[-1])
             base = re.sub(r'@(jpeg|png|webp)$', lambda m: '.' + ('jpg' if m.group(1) == 'jpeg' else m.group(1)), base)
             base = re.sub(r'[^\w.\-]', '_', base)[-120:] or 'media'
+            if sys.platform == 'linux':
+                # 이름 한 칸은 255 '바이트' 까지다(한글 · 일본어는 한 글자가 3바이트) — 앞에 붙는 해시와 '.part' 자리까지 남긴다
+                base = base.encode('utf-8')[-200:].decode('utf-8', 'ignore')
             if '.' not in base:
                 base += '.jpg' if want[u] == 'image' else '.mp4'
             if used.get(base, ou) != ou:

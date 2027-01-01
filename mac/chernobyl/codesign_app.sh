@@ -10,6 +10,14 @@ if [ -z "$APP" ] || [ ! -d "$APP" ]; then
     exit 1
 fi
 
+# build.sh · build-x86_64.sh 안의 CMake 가 부른 서명이면 건너뛴다 — 바로 뒤에 macdeployqt · 경로 고침 · 이름 바꾸기가 그 서명을 깨고,
+#   마지막에 엄격하게(STRICT_SIGN=1) 다시 하므로 버려지는 일이었다. 게다가 빌드 도중에 'VERIFIED OK' 가 한 번 더 찍혀, 다 된 줄 알고
+#   아직 바뀌고 있는 번들을 띄웠다가 서명 오류로 죽은 적이 있다(2026-12-23). cmake 를 직접 부르면(IDE 등) 예전처럼 서명한다.
+if [ "${HANISHIKI_BUILD_SIGNS_LATER:-0}" = "1" ] && [ "${STRICT_SIGN:-0}" != "1" ]; then
+    echo "[codesign] 여기서는 서명하지 않습니다 — 이 빌드의 마지막에 한 번만 합니다"
+    exit 0
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENTITLEMENTS="${ENTITLEMENTS:-$SCRIPT_DIR/hanishiki.entitlements}"
 
@@ -151,7 +159,13 @@ sign_rt() { codesign "${SIGN_FLAGS[@]}" "${RUNTIME_FLAGS[@]}" "$@"; }
 #     형태라 서브셸에서 돌고, 서브셸에서 올린 변수는 밖으로 나오지 않는다
 #     (그래서 처음엔 늘 0 으로 나왔다). 파일에 적어야 밖에서 셀 수 있다.
 SIGN_FAIL_LOG="$(mktemp -t predormition_sign)"
-trap 'rm -f "$SIGN_FAIL_LOG"' EXIT
+_SL=""; _SIGN_PIDS=""      # 2번의 목록 폴더 · 동시에 서명하는 하위 셸들
+_sign_cleanup() {
+    [ -n "$_SIGN_PIDS" ] && kill $_SIGN_PIDS 2>/dev/null
+    [ -n "$_SL" ] && rm -rf "$_SL"
+    rm -f "$SIGN_FAIL_LOG"
+}
+trap _sign_cleanup EXIT
 try_sign() {
     local out target="${*: -1}" n
     # ★ 시간 도장 서버(timestamp.apple.com)는 수백 번 부르는 동안 한두 번 'not available' 로 답한다 — 앞의 시험 서명은 통과했는데
@@ -193,11 +207,62 @@ find "$APP/Contents/Resources" -maxdepth 1 -name "*.app" -type d 2>/dev/null | w
 done
 
 # 2. 모든 Mach-O 바이너리를 개별 서명(가장 안쪽 먼저)
-find "$APP" -type f -print0 2>/dev/null | while IFS= read -r -d $'\0' f; do
-    if file "$f" 2>/dev/null | grep -q "Mach-O"; then
-        try_sign "$f" || true
+#   ★ 빌드(STRICT_SIGN=1)에서는 넷씩 동시에 한다 — 파일마다 file 을 부르고(8천 번) 250여 번 시간 도장 서버에 다녀오느라 몇 분이 걸렸다.
+#     동시에 하는 것은 홑 파일(dylib · so · 도구)뿐이다: 서로를 봉인하지 않아 순서가 없다. 안쪽 번들(*.framework · *.app …)에 든 파일은
+#     예전처럼 그 뒤에 하나씩, 앱의 주 실행 파일은 여기서 하지 않는다(그 파일의 서명은 번들 전체를 봉인하는 일이라 7 · 8번이 한다).
+#     훑기나 하위 셸이 조금이라도 이상하면 예전 방식으로 처음부터 한다 — 서명하지 않은 파일을 조용히 남기지 않게.
+#     앱의 자동 복구 · 개발자인증 파일(STRICT_SIGN 없음)은 예전 그대로다.
+_bulk=0
+if [ "${STRICT_SIGN:-0}" = "1" ] && _SL="$(mktemp -d -t hanishiki_signlist 2>/dev/null)" && [ -n "$_SL" ]; then
+    _main="Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist" 2>/dev/null)"
+    _odd=0; _nplain=0; _nseen=0
+    : > "$_SL/all"; : > "$_SL/nested"
+    find "$APP" -type f -print0 > "$_SL/files" 2>/dev/null || _odd=1
+    # 한 줄 = 이름 NUL ": 설명". 여러 아키텍처 파일은 뒤에 "이름 (for architecture x): 설명" 줄이 더 오는데 거기엔 NUL 이 없다 —
+    #   bash 는 변수에 NUL 을 담지 못하므로 쓰지 않는 글자(0x02)로 바꿔 줄 단위로 읽는다.
+    xargs -0 -n 300 file -0 < "$_SL/files" 2>/dev/null > "$_SL/scan0" || _odd=1
+    LC_ALL=C tr '\0' '\2' < "$_SL/scan0" > "$_SL/scan" || _odd=1
+    while IFS= read -r why; do
+        case "$why" in *$'\002'*) ;; *) continue ;; esac
+        f="${why%%$'\002'*}"; why="${why#*$'\002'}"
+        [ -f "$f" ] || { _odd=1; break; }
+        _nseen=$((_nseen + 1))
+        case "$why" in *Mach-O*) ;; *) continue ;; esac
+        printf '%s\0' "$f" >> "$_SL/all"
+        case "${f#"$APP"/}" in
+            "$_main") ;;
+            *.app/*|*.framework/*|*.xpc/*|*.appex/*) printf '%s\0' "$f" >> "$_SL/nested" ;;
+            *) printf '%s\0' "$f" >> "$_SL/plain$((_nplain % 4))"; _nplain=$((_nplain + 1)) ;;
+        esac
+    done < "$_SL/scan"
+    [ "$_nseen" = "$(LC_ALL=C tr -dc '\0' < "$_SL/files" | wc -c | tr -d ' ')" ] || _odd=1
+    if [ "$_odd" = "0" ]; then
+        for _k in 0 1 2 3; do
+            [ -s "$_SL/plain$_k" ] || continue
+            ( while IFS= read -r -d '' f; do try_sign "$f" || true; done < "$_SL/plain$_k" ) &
+            _SIGN_PIDS="$_SIGN_PIDS $!"
+        done
+        for _p in $_SIGN_PIDS; do wait "$_p" || _odd=1; done
+        _SIGN_PIDS=""
     fi
-done
+    if [ "$_odd" = "0" ]; then
+        while IFS= read -r -d '' f; do try_sign "$f" || true; done < "$_SL/nested"
+        _bulk=1
+        echo "[codesign] 홑 파일 ${_nplain}개를 넷씩 동시에 · 안쪽 번들의 파일은 하나씩 서명"
+    else
+        echo "[codesign] ⚠ 한꺼번에 서명하지 못했습니다 — 예전처럼 하나씩 처음부터 합니다"
+        : > "$SIGN_FAIL_LOG"
+    fi
+fi
+if [ "$_bulk" != "1" ]; then
+    [ -n "$_SL" ] && : > "$_SL/all"      # 10.6 이 셀 목록을 이 길에서도 새로 만든다
+    find "$APP" -type f -print0 2>/dev/null | while IFS= read -r -d $'\0' f; do
+        if file "$f" 2>/dev/null | grep -q "Mach-O"; then
+            [ -n "$_SL" ] && printf '%s\0' "$f" >> "$_SL/all"
+            try_sign "$f" || true
+        fi
+    done
+fi
 echo "[codesign] All Mach-O binaries signed"
 
 # 3. Qt 프레임워크
@@ -317,6 +382,23 @@ if [ "${STRICT_SIGN:-0}" = "1" ]; then
         exit 1
     fi
     echo "[codesign] Resources 안 번들 모두 검증됨"
+    # 10.6 ★ 실행 파일 하나하나가 정말 '이번에' 서명됐는지 — Homebrew 의 dylib 는 원래 임시 서명(ad-hoc)이 있어, 하나를 빠뜨려도 위의
+    #      두 검증은 통과한다. 시간 도장을 받는 빌드면 도장이 없는 것이 남았는지 센다(하나씩 서명한 길에서도 — 예전엔 거기서 세지 않아,
+    #      도장 서버가 끝내 답하지 않은 파일이 임시 서명인 채 'VERIFIED OK' 가 됐다).
+    case " ${RUNTIME_FLAGS[*]} " in *" --timestamp "*)
+        if [ -n "$_SL" ] && [ -s "$_SL/all" ]; then
+            _nall="$(LC_ALL=C tr -dc '\0' < "$_SL/all" | wc -c | tr -d ' ')"
+            _nts="$(xargs -0 -n 60 codesign -dvv < "$_SL/all" 2>&1 | grep -c '^Timestamp=')"
+            if [ "$_nall" != "$_nts" ]; then
+                echo "[codesign] ❌ 시간 도장이 없는 실행 파일이 있습니다(실행 파일 ${_nall}개 · 도장 ${_nts}개) — 중단. 처음 다섯:"
+                while IFS= read -r -d '' f; do
+                    codesign -dvv "$f" 2>&1 | grep -q '^Timestamp=' || echo "[codesign]    ${f#"$APP"/}"
+                done < "$_SL/all" | head -5
+                exit 1
+            fi
+            echo "[codesign] 실행 파일 ${_nall}개 모두 시간 도장이 있습니다"
+        fi ;;
+    esac
 fi
 echo "[codesign] ✅ VERIFIED OK"
 

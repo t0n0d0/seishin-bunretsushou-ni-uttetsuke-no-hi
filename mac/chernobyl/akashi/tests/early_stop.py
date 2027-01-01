@@ -5,11 +5,12 @@
   B  한 계정을 '트윗' · '답글' 두 줄로 — 서로의 표시를 지우지 않고 둘 다 일찍 멈춤
   C  타임라인 대화 묶음 다섯 아래의 새 리트윗을 놓치지 않음
   D  최대 수에서 끊긴 판 뒤에도 표시가 남고 다음 판이 사이를 메움
-  L  좋아요: 목록 끝(트윗 없는 쪽)에서 표시 · 다음 판 첫 쪽에서 멈춤 · errors 로 끝나면 표시 없음
+  L  좋아요: 목록 끝(트윗 없는 쪽)에서 표시 · 다음 판 첫 쪽에서 멈춤 · errors 로 끝나면 표시 없음, 끊겼다고 적음
   X  엑셀 칸 — 트윗 · 좋아요 · 북마크의 글 주소 · 작성자 · 종류 · 언어 · 미디어, 옛 꼴 엑셀의 빈칸 메우기
   K  캡처를 끈 판이 이미 있는 진짜 캡처를 합성 카드로 덮지 않음 · '안 함' 이면 카드도 만들지 않음 · '미디어만' 이면 글 없는 트윗은 건너뜀
   S  검색 커서가 날 한가운데서 말라도 그 날의 나머지를 놓치지 않음(트윗 · 답글)
   M  일괄 다운로드 창 — 대상 넷을 하나도 건너뛰지 않고 차례로 받음(예전엔 하나 걸러 하나만 받고 '완료' 로 적었다) · 저장 경로가 없으면 멈추지 않고 끝남
+판마다 화면이 받는 끝 상태는 하나다(A · K · L — 새로 받은 것이 없어도 '완료').
 가짜 daemon 은 격리 사본의 script_overrides 에만 넣는다(번들 · 진짜 자료 폴더는 건드리지 않는다).
 계정은 이 시험이 만든 가짜 값이고 수집 설정으로만 넘긴다."""
 import glob, json, os, shutil, subprocess, sys, time
@@ -21,7 +22,7 @@ sys.path.insert(0, str(HERE))
 import _common as C  # noqa: E402
 
 _APP = C.test_app()
-PY = (Path(_APP) if _APP else HERE) / "Contents" / "Resources" / "python_env" / "bin" / "python3"   # 엑셀을 읽는 openpyxl
+PY = C.paths.resources(_APP or HERE) / "python_env" / "bin" / "python3"   # 엑셀을 읽는 openpyxl
 EPOCH = 1288834974657
 HOUR = 3600 * 1000
 NOW = int(time.time() * 1000)
@@ -126,12 +127,34 @@ def marks(user_dir: Path):
     return out
 
 
+# 화면이 받은 상태를 모두 적어 둔다 — platformStats 에는 마지막 것만 남는다.
+#   ★ 예전에는 '전체' 의 하위 판마다 '완료' 가 먼저 떴고, 실패한 판도 맨 끝의 'Done' 에 덮여 '완료' 로 보였다(검토 16회차)
+TAP = """(function(){ if (!window.__akPassed) { const own = window.updateStats; window.__akPassed = [];
+  window.updateStats = function (posts, media, status, platform) { __akPassed.push([platform || '', posts, media, String(status)]); return own.apply(this, arguments); }; }
+  __akPassed.length = 0; return true; })()"""
+ENDS = {"완료": "완료", "Done": "완료", "오류": "오류", "Error": "오류", "중단됨": "중단됨", "중지됨": "중단됨", "Stopped": "중단됨"}
+
+
+def passed(p, key: str) -> list:
+    """TAP 을 건 뒤로 그 판(열쇠)에 온 것 — [글, 미디어, 상태]"""
+    return p.eval("(window.__akPassed || []).filter(x => x[0] === %s).map(x => x.slice(1))" % json.dumps(key), retry=True) or []
+
+
+def ends(seen: list) -> list:
+    """그 가운데 끝 상태 — 판마다 하나여야 한다. 맨 끝의 'Done' 은 판 끝 정리가 덧붙이는 것이라 빼고, '중단됨' 은 누른 때와 정말 끝난 때에 온다"""
+    got = [x[2] for x in seen if x[2] in ENDS]
+    if len(got) > 1 and got[-1] == "Done":
+        got.pop()
+    got = [ENDS[x] for x in got]
+    return got[:1] if set(got) == {"중단됨"} else got
+
+
 def main() -> int:
     check = C.Checks()
     if not C.iso_start():
         return 2
     home = C.ISO / "home"
-    data = home / "Library" / "Application Support" / "Hanishiki"
+    data = C.paths.data_dir(home)
     ov = data / "script_overrides"
     ov.mkdir(parents=True, exist_ok=True)
     shutil.copy(HERE / "fake_x_daemon.py", ov / "twitter_daemon.py")
@@ -166,6 +189,7 @@ def main() -> int:
                 time.sleep(1)
             p.eval("(typeof platformStats!=='undefined') && (platformStats.twitter = {status: 'akashi-wait'}) && true")
             p.eval("(function(){var e=document.getElementById('twitter-log'); if(e) e.innerHTML=''; return true;})()")
+            p.eval(TAP)
             p.eval("backend.startCollection(%s)" % json.dumps(json.dumps(cfg)))
             t0 = time.time()
             while time.time() - t0 < 60 and C.platform_stats(p, "twitter").get("status") == "akashi-wait":
@@ -176,6 +200,7 @@ def main() -> int:
                 time.sleep(1)
             time.sleep(4)   # 끝자락(표시 되돌리기 · 엑셀) — 기록은 모아서 온다
             run.log = p.eval("(document.getElementById('twitter-log')||{}).innerText||''", retry=True) or ""
+            run.ends = ends(passed(p, "twitter"))
         time.sleep(1)
         reqs = w.requests()
         print("   [%s] %s %s · %.0fs · 요청 %d" % (label, kind, (st or {}).get("status"), took or -1, len(reqs)), flush=True)
@@ -187,7 +212,7 @@ def main() -> int:
             out = [r for r in out if ("filter:replies" in r["query"]) == replies]
         return out
 
-    run.log = ""
+    run.log, run.ends = "", []
     xl = udir / "tgt_complete.xlsx"
 
     # ── A. 첫 판(끝까지) → 새 글 뒤 일찍 멈춤 ──
@@ -195,6 +220,7 @@ def main() -> int:
     ids = xlsx_ids(xl)
     want = {t["id"] for t in w.st["own"]} | {x["id"] for x in w.st["timeline_extra"]}
     check("A1 첫 판이 끝났다", (st or {}).get("status") in ("완료", "Done"), st)
+    check("A1 끝 상태는 하나 — '완료'", run.ends == ["완료"], run.ends)
     check("A1 제 글 · 답글 · 리트윗을 다 받았다 %d/%d" % (len(ids & want), len(want)), want <= ids, sorted(want - ids)[:3])
     m = marks(udir)
     check("A1 검색 · 타임라인 표시에 top", int(m.get("tw_tweets_search_m0", {}).get("top", 0)) > 0
@@ -292,6 +318,7 @@ def main() -> int:
     w.save()
     st, reqs = run("likes", label="L3")
     check("L3 errors 로 끝난 목록은 표시를 적지 않는다", not any(k.startswith("tw_likes") for k in marks(udir)), marks(udir).keys())
+    check("L3 끝까지 보지 못했다고 적는다 — 받은 것은 있으니 '완료'", run.ends == ["완료"] and "좋아요: 목록이 중간에 끊겼습니다" in run.log, (run.ends, run.log[-250:]))
 
     w.st["bookmarks"] = [{"id": sf(NOW - 40 * 24 * HOUR + k * HOUR, 3000 + k), "ms": NOW - 40 * 24 * HOUR + k * HOUR, "author": "someone"}
                          for k in range(30)][::-1]
@@ -317,6 +344,7 @@ def main() -> int:
     st, reqs = run("bookmarks", label="K2", stopAfterKnown=0)
     kept = sum(1 for c in cards if c.read_text(encoding="utf-8") == REAL)
     check("K2 끈 판이 다시 돌아도 진짜 캡처 30개가 그대로", kept == 30, kept)
+    check("K2 새로 받은 것이 없는 판도 '완료' 로 끝난다", run.ends == ["완료"], (run.ends, run.log[-200:]))
     # 예전 판이 UTC 이름으로 받아 둔 캡처 — 그 이름을 그대로 쓰고 한 벌 더 만들지 않는다
     (capdir / bk0_new).rename(capdir / bk0_old)
     st, reqs = run("bookmarks", label="K2b", stopAfterKnown=0)

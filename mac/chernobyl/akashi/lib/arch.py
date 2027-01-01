@@ -222,6 +222,8 @@ def exe_archs(app) -> list:
 
 
 def edition(app) -> str:
+    if paths.LINUX:         # 우분투판은 하나뿐이다. 'x86_64' 는 이 공작함에서 '인텔 맥판' 을 뜻하므로 다른 이름으로
+        return "linux"
     a = set(exe_archs(app))
     x, m = bool(a & set(X86_NAMES)), bool(a & set(ARM_NAMES))
     return "universal" if x and m else "x86_64" if x else "arm64" if m else ""

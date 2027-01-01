@@ -1,0 +1,11 @@
+#!/bin/sh
+# ハンイシキ 를 띄운다(/usr/bin/hanishiki). 창 방식만 고르고 받은 인자는 그대로 넘긴다.
+#
+# ★ Wayland 세션이면 Wayland 로 띄우고, 안 되면 X11(XWayland)로 물러선다 — X11 로 뜨면 배율 200% 화면에서 글자가 흐리고
+#   한글 입력창의 자리가 어긋난다. QT_QPA_PLATFORM 을 스스로 정해 둔 사람의 것은 건드리지 않는다.
+if [ -z "${QT_QPA_PLATFORM:-}" ]; then
+    if [ "${XDG_SESSION_TYPE:-}" = wayland ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        export QT_QPA_PLATFORM="wayland;xcb"
+    fi
+fi
+exec /opt/hanishiki/bin/Hanishiki "$@"

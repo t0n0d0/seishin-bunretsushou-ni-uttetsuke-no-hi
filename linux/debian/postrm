@@ -1,0 +1,13 @@
+#!/bin/sh
+# 지운 뒤 — 읽어 둔 프로필의 사본과 앱 목록 · 아이콘 목록을 치운다. 홈 폴더의 자료와 설정(~/.local/share/Hanishiki)은 건드리지 않는다.
+set -e
+
+case "$1" in
+    remove|purge)
+        rm -f /var/cache/apparmor/*/hanishiki
+        if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database -q /usr/share/applications || true; fi
+        if command -v gtk-update-icon-cache >/dev/null 2>&1 && [ -e /usr/share/icons/hicolor/index.theme ]; then
+            gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+        fi ;;
+esac
+exit 0

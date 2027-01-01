@@ -2,7 +2,8 @@
 # -*- coding: utf-8 -*-
 """정기 점검 — 한 줄로 격리 사본을 띄워 화면 점검을 차례로 돌리고, 끄고, 표로 알린다.
 
-    python3 akashi/inspect_all.py                 # 화면 오류 · 배치 · 자동 배치 · 폼 저장
+    python3 akashi/inspect_all.py                 # 화면 오류 · 배치 · 자동 배치 · 폼 저장 · 글자 대비
+    python3 akashi/inspect_all.py --only 배치,대비   # 그것만 — 포트(--port)를 달리해 나눠 돌리면 빠르다
     python3 akashi/inspect_all.py --hotfix        # + 고침 꾸러미 실험실(진짜 서명 열쇠로 서명 · 앱이 받는지)
     python3 akashi/inspect_all.py --doctor        # + 정비 점검(서명·도구·모듈)
     python3 akashi/inspect_all.py -v              # 공구마다 전체 출력
@@ -15,7 +16,7 @@
 
 ★ 순서와 까닭
   1. 격리 사본이 없으면 띄운다(iso.py start — 사용자의 앱·자료와 따로). 이미 떠 있으면 그것을 쓰고 끄지 않는다.
-  2. check_console → check_layout(대상 17명 심어서) → check_adapt → check_forms. 각 공구는 바꾼 것을 되돌린다.
+  2. check_console → check_layout(대상 17명 심어서) → check_adapt → check_forms → check_contrast. 각 공구는 바꾼 것을 되돌린다.
   3. --hotfix 는 마지막에 — 실험실이 고침 주소를 바꿔 사본을 다시 띄우기 때문이다.
   4. 여기서 띄운 사본만 끈다. 한 번에 사본 하나 — 화면 엔진 하나가 수백 MB 를 먹는다.
   5. --intel · --app 은 그 번들을 사본으로(정비 점검도 그 번들을). 고른 번들을 AKASHI_ISO_APP 으로 공구에 넘긴다 —
@@ -52,6 +53,8 @@ def tool(name: str, args, port: int, verbose: bool, timeout: int = 900, app=None
     last = next((l.strip() for l in reversed(lines) if l.strip().startswith(VERDICT)), lines[-1].strip() if lines else "")
     if verbose:
         print("\n".join("    │ " + l for l in lines))
+    elif code != 0:      # 다시 돌리지 않아도 까닭이 보이게 — 문제 줄만(깃허브의 우분투에서는 다시 돌리기가 20분이다)
+        print("\n".join("    │ " + l for l in [l for l in lines if "↳" in l or "✘" in l or "문제" in l][:40] or lines[-15:]))
     return code, last, time.time() - t0
 
 
@@ -68,8 +71,24 @@ def main() -> int:
     ap.add_argument("--hotfix", action="store_true", help="고침 꾸러미 실험실도(진짜 서명 열쇠 · 사본을 다시 띄움)")
     ap.add_argument("--doctor", action="store_true", help="정비 점검(doctor.py)도")
     ap.add_argument("--keep", action="store_true", help="여기서 띄운 사본을 끝나도 켜 둔다")
+    ap.add_argument("--only", default="", help="이 점검만(쉼표로 · 이름의 일부): 화면 오류,배치,자동 배치,폼 저장,글자 대비")
     ap.add_argument("-v", "--verbose", action="store_true", help="공구마다 전체 출력")
     a = ap.parse_args()
+    plan = [("화면 오류", "check_console.py", []),
+            ("배치", "check_layout.py", ["--seed-targets", "17"]),
+            ("자동 배치", "check_adapt.py", []),
+            ("폼 저장", "check_forms.py", []),
+            ("글자 대비", "check_contrast.py", [])]
+    if a.only:
+        # 이름이 똑같은 것이 먼저 — '배치' 가 '자동 배치' 까지 고르지 않게
+        names = [n for n, _, _ in plan]
+        want = [w.strip() for w in a.only.split(",") if w.strip()]
+        pick = [w if w in names else next((n for n in names if w in n), None) for w in want]
+        if not pick or None in pick:
+            print("돌릴 수 없음 — 모르는 점검: %s (있는 것: %s)" % (
+                ", ".join(w for w, p in zip(want, pick) if p is None) or "(없음)", " · ".join(names)))
+            return 2
+        plan = [t for t in plan if t[0] in pick]
     if a.port is None:
         a.port = int(os.environ.get("AKASHI_PORT") or (9354 if a.intel else 9334))   # 9354 = iso.INTEL_PORT
     app = None
@@ -99,10 +118,6 @@ def main() -> int:
             return 2
         print("떠 있는 격리 사본(포트 %d)을 씁니다 — 끄지 않습니다" % a.port)
 
-    plan = [("화면 오류", "check_console.py", []),
-            ("배치", "check_layout.py", ["--seed-targets", "17"]),
-            ("자동 배치", "check_adapt.py", []),
-            ("폼 저장", "check_forms.py", [])]
     if a.doctor:
         plan.append(("정비 점검", "doctor.py", ["--no-installed"] + (["--app", str(app)] if app else [])))
     if a.hotfix:

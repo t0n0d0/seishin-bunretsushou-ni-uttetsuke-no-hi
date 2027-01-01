@@ -1,0 +1,8 @@
+#!/bin/sh
+# 지우기 전 — 커널에 올려 둔 AppArmor 프로필을 내린다(파일은 dpkg 가 지운다). 판을 올릴 때는 그대로 둔다(postinst 가 새로 읽는다).
+set -e
+
+if [ "$1" = remove ] && command -v aa-enabled >/dev/null 2>&1 && aa-enabled --quiet 2>/dev/null; then
+    if [ -e /etc/apparmor.d/hanishiki ]; then apparmor_parser -R /etc/apparmor.d/hanishiki 2>/dev/null || true; fi
+fi
+exit 0

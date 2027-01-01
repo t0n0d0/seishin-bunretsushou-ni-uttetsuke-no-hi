@@ -14,18 +14,23 @@
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import importlib.util
 import json
 import os
 import shutil
 import sys
+import time
 import unicodedata
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CHERNOBYL = HERE.parent.parent
-BUNDLED_PY = CHERNOBYL / 'build' / 'ハンイシキ.app' / 'Contents' / 'Resources' / 'python_env' / 'bin' / 'python3'
+sys.path.insert(0, str(HERE))
+import _common as C  # noqa: E402  (아래 BUNDLED_PY 가 쓴다)
+
+BUNDLED_PY = C.paths.resources(CHERNOBYL / 'build' / 'ハンイシキ.app' if not C.paths.LINUX else C.test_app() or CHERNOBYL) / 'python_env' / 'bin' / 'python3'
 try:
     import openpyxl
     from openpyxl.styles import Font, PatternFill
@@ -36,15 +41,17 @@ except ImportError:
         os.execv(str(BUNDLED_PY), [str(BUNDLED_PY), '-B', str(Path(__file__).resolve())])
     XL = False
 
-sys.path.insert(0, str(HERE))
-import _common as C  # noqa: E402
-
 TOOLS = CHERNOBYL / 'resources' / 'tools'
 sys.path.insert(0, str(TOOLS))   # 앱처럼 — consolidate 가 옆의 organize 를 불러 쓴다
 spec = importlib.util.spec_from_file_location('consolidate_tool', str(TOOLS / 'consolidate.py'))
 cons = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cons)
 org = cons.org
+
+def trash_in(d: Path) -> Path:
+    """시험용 휴지통 — 우분투의 휴지통은 files(파일)와 info(원래 자리를 적은 쪽지)가 한 벌이라, 그 모양이어야 도우미가 받아들인다"""
+    return Path(d) / 'Trash' / 'files' if cons.LINUX else Path(d) / 'trash'
+
 
 EVENTS: list = []
 cons.emit = org.emit = lambda ev, **kw: EVENTS.append(dict(kw, ev=ev))   # 줄마다 JSON 을 stdout 에 쓰는 대신 모은다
@@ -180,7 +187,7 @@ def regressions(check, work: Path) -> None:
     """검토(2026-12-11)의 여덟 가지 — 고친 뒤 다시 생기지 않는지."""
     R = work / 'regr'
     shutil.rmtree(R, ignore_errors=True)
-    rtrash = R / 'trash'
+    rtrash = trash_in(R)
     cons.trash_dir_for = lambda p: str(rtrash)
 
     def trashed():
@@ -467,7 +474,7 @@ def regressions2(check, work: Path) -> None:
     """검토 2회차(2026-12-11)의 도우미 쪽 — 깨진 장부 · 항목/값 시트 · 실행의 'same' · 같은 이름의 칸."""
     R = work / 'regr2'
     shutil.rmtree(R, ignore_errors=True)
-    rtrash = R / 'trash'
+    rtrash = trash_in(R)
     cons.trash_dir_for = lambda p: str(rtrash)
 
     def trashed():
@@ -725,7 +732,7 @@ def regressions3(check, work: Path) -> None:
     """검토 3회차(2026-12-12)의 도우미 쪽 — 걸음 표시 · 되돌리기 멈춤 · 크기를 모자라게 적은 장부."""
     R = work / 'regr3'
     shutil.rmtree(R, ignore_errors=True)
-    rtrash = R / 'trash'
+    rtrash = trash_in(R)
     cons.trash_dir_for = lambda p: str(rtrash)
     mark_v = json.dumps({'v': 1, 'full': '2026-12-10T00:00:00', 'at': '2026-12-10T00:00:00'}).encode()
 
@@ -951,34 +958,73 @@ def _strip_park(target: Path) -> None:
         Path(jp).write_text('\n'.join(lines) + '\n', encoding='utf-8')
 
 
-def _case_insensitive_dir(R: Path):
-    """대소문자를 가리지 않는 폴더 — 이 디스크가 그렇지 않으면 작은 APFS 디스크 이미지를 시험 폴더에 만들어 붙인다(맥 기본 디스크와 같은 꼴).
-    (경로 | None, 떼기)."""
-    R.mkdir(parents=True, exist_ok=True)
-    probe = R / 'CaseProbe'
-    probe.mkdir(exist_ok=True)
-    here = (R / 'caseprobe').exists()
-    probe.rmdir()
-    if here:
-        return R / 'ci_here', lambda: None
-    img, mnt = R / 'ci.sparseimage', R / 'ci_mnt'
-    import subprocess
-    try:
-        subprocess.run(['hdiutil', 'create', '-quiet', '-size', '32m', '-fs', 'APFS', '-volname', 'akashi_ci', '-type', 'SPARSE', str(img)],
-                       check=True, timeout=60, capture_output=True)
-        mnt.mkdir(exist_ok=True)
-        subprocess.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-noverify', '-mountpoint', str(mnt), str(img)],
-                       check=True, timeout=60, capture_output=True)
-    except (OSError, subprocess.SubprocessError):
-        return None, lambda: None
+def _mac_tmp(name: str) -> Path:
+    """맥 디스크의 임시 폴더 — 외장 디스크에 둔 디스크 이미지는 붙지 않는다(macOS 가 권한을 주지 않는다). 다 쓰면 지운다."""
+    import tempfile
+    return Path(os.path.realpath(tempfile.mkdtemp(prefix='akashi_uc_%s_' % name)))
 
-    def detach():
-        subprocess.run(['hdiutil', 'detach', '-quiet', '-force', str(mnt)], timeout=60, capture_output=True)
+
+class _Image:
+    """작은 디스크 이미지를 맥의 임시 폴더에 만들어 붙인다 — 진짜 다른 디스크. 만들지 못하면 mnt 가 None. close() 가 떼고 지운다."""
+
+    def __init__(self, name: str, fs: str = 'APFS'):
+        import subprocess
+        self.sp, self.tmp = subprocess, _mac_tmp(name)
+        self.img, self.mnt = self.tmp / (name + '.sparseimage'), self.tmp / name
         try:
-            img.unlink()
-        except OSError:
-            pass
-    return mnt, detach
+            self.sp.run(['hdiutil', 'create', '-quiet', '-size', '48m', '-fs', fs, '-volname', 'akashi_' + name, '-type', 'SPARSE', str(self.img)],
+                        check=True, timeout=60, capture_output=True)
+            self.mnt.mkdir(exist_ok=True)
+            self.attach()
+        except (OSError, self.sp.SubprocessError):
+            self.close()
+            self.mnt = None
+
+    def attach(self) -> None:
+        self.sp.run(['hdiutil', 'attach', '-quiet', '-nobrowse', '-noverify', '-mountpoint', str(self.mnt), str(self.img)],
+                    check=True, timeout=60, capture_output=True)
+
+    def detach(self) -> None:
+        self.sp.run(['hdiutil', 'detach', '-quiet', '-force', str(self.mnt)], timeout=60, capture_output=True)
+
+    def close(self) -> None:
+        if self.mnt and os.path.ismount(self.mnt):
+            self.detach()
+        if not (self.mnt and os.path.ismount(self.mnt)):
+            shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+def _case_insensitive_dir(R: Path):
+    """대소문자를 가리지 않는 폴더 — 이 디스크가 그렇지 않으면 맥 디스크의 임시 폴더(맥 기본은 가리지 않는다), 그것도 가리면 작은 APFS
+    디스크 이미지. (경로 | None, 치우기). ★ 그 폴더의 휴지통은 그 안의 trash 로 — 휴지통은 같은 디스크여야 한다."""
+    def ci(d: Path) -> bool:
+        d.mkdir(parents=True, exist_ok=True)
+        probe = d / 'CaseProbe'
+        probe.mkdir(exist_ok=True)
+        try:
+            return (d / 'caseprobe').exists()
+        finally:
+            probe.rmdir()
+    if ci(R):
+        return R / 'ci_here', lambda: None
+    here = cons.trash_dir_for
+    tmp = _mac_tmp('ci')
+    vol = None
+    if not ci(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+        vol = _Image('ci')
+        if vol.mnt is None:
+            return None, lambda: None
+        tmp = vol.mnt
+    cons.trash_dir_for = lambda p: str(trash_in(tmp)) if str(p).startswith(str(tmp)) else here(p)
+
+    def clean():
+        cons.trash_dir_for = here
+        if vol:
+            vol.close()
+        else:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return tmp, clean
 
 
 def _case_checks(check, base: Path) -> None:
@@ -1022,7 +1068,7 @@ def regressions4(check, work: Path) -> None:
     """검토 4회차(2026-12-12)의 도우미 쪽 — 놓은 뒤 죽어도 걸음 표시가 남지 않음 · 탭 기본 경로(나란히 쌓인 수집 뿌리)."""
     R = work / 'regr4'
     shutil.rmtree(R, ignore_errors=True)
-    rtrash = R / 'trash'
+    rtrash = trash_in(R)
     cons.trash_dir_for = lambda p: str(rtrash)
     mark_v = json.dumps({'v': 1, 'full': '2026-12-10T00:00:00', 'at': '2026-12-10T00:00:00'}).encode()
     MARK = '.hanishiki_walk_tw_tweets_m0.json'
@@ -1298,7 +1344,7 @@ def regressions5(check, work: Path) -> None:
     """검토 5회차(2026-12-17)의 도우미 쪽 — 같은 장부의 합치기 사슬 · 이어 하기의 '끝남' 판정 · 큰/작은 글자만 다른 이름."""
     R = work / 'regr5'
     shutil.rmtree(R, ignore_errors=True)
-    cons.trash_dir_for = lambda p: str(R / 'trash')
+    cons.trash_dir_for = lambda p: str(trash_in(R))
     kinds = [('json', '.hanishiki_media_retry_al.json')] + ([('xlsx', 'al_complete.xlsx')] if XL else [])
 
     def put(p: Path, kind: str, ids: list) -> None:
@@ -1407,7 +1453,7 @@ def regressions6(check, work: Path) -> None:
     걸은 받은 곳만 알림 · 이어 하기의 did."""
     R = work / 'regr6'
     shutil.rmtree(R, ignore_errors=True)
-    trash = R / 'trash'
+    trash = trash_in(R)
     cons.trash_dir_for = lambda p: str(trash)
     kinds = [('json', '.hanishiki_media_retry_al.json')] + ([('xlsx', 'al_complete.xlsx')] if XL else [])
 
@@ -1591,7 +1637,7 @@ def regressions7(check, work: Path) -> None:
     import fcntl
     R = work / 'regr7'
     shutil.rmtree(R, ignore_errors=True)
-    trash = R / 'trash'
+    trash = trash_in(R)
     cons.trash_dir_for = lambda p: str(trash)
 
     def run_killed(T, sources, mode='move'):
@@ -1841,7 +1887,6 @@ def regressions7(check, work: Path) -> None:
     shutil.rmtree(R, ignore_errors=True)
 
 
-JSC = '/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc'
 UI_PRELUDE = r"""
 var window = globalThis;
 var LOGS = [], PUSHED = [], CONFIRMS = [], ORG_SAVED = { n: 0 };
@@ -2085,11 +2130,13 @@ def regressions8(check, work: Path) -> None:
             ws.append(row)
         wb.save(p)
     N = 20000
+    t0 = time.process_time()
     perf_ledger(P / 't.xlsx', range(10 ** 6 + N, 10 ** 6, -1))
+    pace = max(1.0, (time.process_time() - t0) / 2.6)   # 한도는 이 장부를 쓰는 데 2.6초 걸리는 맥의 것 — 느린 컴퓨터(시험 서버)에서는 그만큼 늘린다
     perf_ledger(P / 's_add.xlsx', [10 ** 6 + N + 5, 10 ** 6 + 7])
     perf_ledger(P / 's_none.xlsx', [10 ** 6 + 9, 10 ** 6 + 7])
     (P / 'child.py').write_text(PERF_CHILD)
-    for kind, tmax, mmax in (('add', 9.0, 260), ('none', 4.0, 200)):
+    for kind, tmax, mmax in (('add', 9.0 * pace, 260), ('none', 4.0 * pace, 200)):
         r = subprocess.run([sys.executable, '-B', str(P / 'child.py'), str(TOOLS), str(P), kind], capture_output=True, text=True, timeout=300)
         line = next((x for x in r.stdout.splitlines() if x.startswith('RESULT')), '')
         f = line.split()
@@ -2102,6 +2149,8 @@ def regressions8(check, work: Path) -> None:
 
 def _t_xattrs(path) -> dict:
     """시험의 확장 속성 읽기 — 고칠 대상(organize.xattrs)과 따로(ctypes · 시스템의 출처 · 격리 표시는 뺀다)."""
+    if C.paths.LINUX:
+        return {k: os.getxattr(str(path), k, follow_symlinks=False) for k in os.listxattr(str(path), follow_symlinks=False)}
     import ctypes
     c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
     c.listxattr.restype = c.getxattr.restype = ctypes.c_ssize_t
@@ -2126,6 +2175,8 @@ def _t_xattrs(path) -> dict:
 
 
 def _t_setx(path, name: str, value: bytes) -> None:
+    if C.paths.LINUX:
+        return os.setxattr(str(path), name, value, follow_symlinks=False)
     import ctypes
     c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
     c.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
@@ -2139,7 +2190,7 @@ def regressions9(check, work: Path) -> None:
     잘렸다 · 6 미리 살피는 중의 멈춤이 판 숫자처럼 · 7 끝난 판을 이어 하기 하면 그 판의 진짜 상태를 알려 준다."""
     R = work / 'regr9'
     shutil.rmtree(R, ignore_errors=True)
-    trash = R / 'trash'
+    trash = trash_in(R)
     cons.trash_dir_for = lambda p: str(trash)
     xa, sx = _t_xattrs, _t_setx
 
@@ -2356,7 +2407,7 @@ def regressions10(check, work: Path) -> None:
     import zipfile
     R = work / 'regr10'
     shutil.rmtree(R, ignore_errors=True)
-    trash = R / 'trash'
+    trash = trash_in(R)
     cons.trash_dir_for = lambda p: str(trash)
     xa, sx = _t_xattrs, _t_setx
 
@@ -2626,7 +2677,7 @@ def regressions11(check, work: Path) -> None:
 
     # ── 4. 못 옮긴 캡쳐의 옆 기록 — 합치기가 고쳐 적으면 cons_run(앱은 이 표시가 있을 때만 없는 주인 폴더를 다시 만들지 않는다).
     #   되돌리면 예전 값(앞 판이 단 표시 포함)으로
-    trash = R / 'trash'
+    trash = trash_in(R)
     cons.trash_dir_for = lambda p: str(trash)
     X = R / 'staged'
     A, T, T2, CAP = X / 'A', X / 'T', X / 'T2', X / 'cap'
@@ -2654,7 +2705,7 @@ def regressions12(check, work: Path) -> None:
     섞임이 되고 '(2)' 도 없고, 옮기기면 받은 곳 것은 휴지통으로). 이제 수집기 장부의 자리 · 이름만 합치고 나머지는 보통 파일."""
     R = work / 'regr12'
     shutil.rmtree(R, ignore_errors=True)
-    rtrash = R / 'trash'
+    rtrash = trash_in(R)
     cons.trash_dir_for = lambda p: str(rtrash)
     # is_ledger — 실제 수집기의 저장 자리(그 플랫폼 폴더 아래의 폴더 · 이름)
     # (트위터 profiles/…/<대상>_profile.xlsx 는 13회차부터 '그때의 명단' — 보통 파일. regressions13 의 13-1)
@@ -2794,7 +2845,7 @@ def regressions13(check, work: Path) -> None:
     있는 장부는 다시 쓰지 않고 옆에 둔다."""
     R = work / 'regr13'
     shutil.rmtree(R, ignore_errors=True)
-    rtrash = R / 'trash'
+    rtrash = trash_in(R)
     cons.trash_dir_for = lambda p: str(rtrash)
     # 13-1 is_ledger — 트위터의 그때의 명단(팔로워 · 팔로잉 · 좋아요한/리트윗한 사람 · 날짜별 프로필)은 장부가 아니다
     no = [('twitter', ['alice'], 'alice_followers.xlsx'), ('twitter', ['alice'], 'alice_following.xlsx'),
@@ -2946,12 +2997,1468 @@ def regressions13(check, work: Path) -> None:
     check('13-4 _Rebuild.save 도 버려질 부분이 있으면 MergeRefused(쓰지 않음)', refused and not (X / 'direct.xlsx').exists(), refused)
 
 
+class _Far:
+    """모을 곳이 다른 디스크인 것처럼 — 이름 바꾸기 · clonefile 이 안 되고 st_dev 가 다르다(빈 공간은 넉넉한 것으로)."""
+
+    class Vfs:
+        f_bavail, f_frsize = 1 << 30, 4096
+
+    def __enter__(self):
+        def exdev(_s, _d):
+            raise OSError(errno.EXDEV, 'cross-device')
+        self.s = (cons._move_rename, org._lib, cons._dev, os.statvfs)
+        cons._move_rename, org._lib, cons._dev, os.statvfs = exdev, (lambda: None), (lambda p: -1), (lambda p: _Far.Vfs())
+        return self
+
+    def __exit__(self, *_a):
+        cons._move_rename, org._lib, cons._dev, os.statvfs = self.s
+
+
+def _cut_journal(jp, pred) -> None:
+    """기록을 pred(줄) 인 첫 줄까지만 남긴다 — 그 뒤는 디스크가 빠지며 잃은 것."""
+    keep = []
+    for ln in Path(jp).read_text(encoding='utf-8').splitlines():
+        keep.append(ln)
+        if pred(json.loads(ln)):
+            break
+    Path(jp).write_text('\n'.join(keep) + '\n', encoding='utf-8')
+
+
+def regressions15(check, work: Path) -> None:
+    """검토 15회차(2026-12-23)의 도우미 쪽 — 0 숨은 장부의 목록 안 항목 · 1 디스크가 거절한 쓰기(fsync) · 2 모을 곳의 케이블이 빠짐 ·
+    3 번호가 붙은 그때의 명단 · 4 읽지 못한 폴더 · 5 받은 곳 디스크가 빠진 채 되돌리기 · 6 끊긴 되돌리기 · 7 반쪽 기록 줄 · 8 파인더로 잠근
+    파일 · 9 ~/Downloads 와 그 안의 YouTube · 10 같은 옮기기를 한 번 더 · 11 세 곳의 장부 · 12 폴더 속성 · 13 읽기 전용 받은 곳의 휴지통."""
+    import fcntl
+    import stat
+    R = work / 'regr15'
+    shutil.rmtree(R, ignore_errors=True)
+    rtrash = trash_in(R)
+    cons.trash_dir_for = lambda p: str(rtrash)
+
+    def trashed():
+        return sorted(os.listdir(rtrash)) if rtrash.exists() else []
+
+    def killed(cmd, sources, T, mode='move', **kw):
+        EVENTS.clear()
+        try:
+            cons.handle(dict(cmd=cmd, target=str(T), mode=mode, sources=[{'path': str(p), 'label': lab} for p, lab in sources], **kw))
+        except KeyboardInterrupt:
+            return True
+        return False
+
+    # ── 0. 대화 대기 목록 {"ids": […]} — 같은 키의 목록은 항목마다 합친다
+    PEND = '.hanishiki_conv_pending_alice_complete.json'
+    for mode in ('move', 'copy'):
+        X = R / ('pend_' + mode)
+        A, T = X / 'A', X / 'T'
+        sp = mk(A / 'twitter' / 'alice' / PEND, json.dumps({'ids': ['11', '21', '12', '13']}).encode())
+        tp = mk(T / 'twitter' / 'alice' / PEND, json.dumps({'ids': ['21', '22']}).encode())
+        a0, t0 = snap(A), snap(T)
+        d, _p = go('run', [(A, 'A')], T, mode=mode)
+        ids = json.loads(tp.read_text())['ids']
+        check('15-0 (%s) 대화 대기 목록 — 받은 곳의 답글 ID 도 모을 곳에(항목마다 · 겹친 것은 한 번)' % mode,
+              d['ok'] and ids == ['21', '22', '11', '12', '13'] and sp.exists() == (mode == 'copy'), (ids, d))
+        d, _p = go('undo', [], T)
+        check('15-0 (%s) 되돌리면 두 곳 모두 처음 그대로' % mode, d['ok'] and snap(A) == a0 and snap(T) == t0, d)
+    X = R / 'pend_mixed'
+    sp = mk(X / 'A' / 'twitter' / 'alice' / PEND, b'{"ids": ["11"]}')
+    tp = mk(X / 'T' / 'twitter' / 'alice' / PEND, b'{"ids": {"21": 1}}')
+    d, _p = go('run', [(X / 'A', 'A')], X / 'T', mode='move')
+    check('15-0 꼴이 다른 목록은 합치지 않고 받은 곳에 둔다', sp.exists() and tp.read_bytes() == b'{"ids": {"21": 1}}' and d['counts']['kept_source'] == 1, d)
+
+    # ── 1. fsync 가 알리는 쓰기 오류 — 받은 곳 것을 휴지통으로 보내지 않는다. '받지 않음' 은 오류가 아니다
+    def fd_path(fd) -> str:
+        return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, b'\0' * 1024).rstrip(b'\0'))
+    real_fsync = os.fsync
+
+    def bad_fsync(code):
+        def f(fd):
+            if os.path.basename(fd_path(fd)).startswith('.cons-'):
+                raise OSError(code, os.strerror(code))
+            return real_fsync(fd)
+        return f
+    for name, code in (('EIO', errno.EIO), ('ENOTSUP', errno.ENOTSUP)):
+        X = R / ('fsync_' + name)
+        A, T = X / 'A', X / 'T'
+        mk(A / 'pixiv' / '1_a' / 'x.jpg', b'X')
+        mk(A / 'youtube' / '.yt_archive.txt', b'youtube aaa\n')
+        mk(T / 'youtube' / '.yt_archive.txt', b'youtube zzz\n')
+        if XL:
+            wb_write(A / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5']])
+            wb_write(T / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+        a0, t0, tr0 = snap(A), snap(T), trashed()
+        os.fsync = bad_fsync(code)
+        try:
+            with _Far():
+                d, _p = go('run', [(A, 'A')], T, mode='move')
+        finally:
+            os.fsync = real_fsync
+        if name == 'EIO':
+            check('15-1 디스크가 쓰지 못했다고 알리면(EIO) — 옮긴 것이 아니다: 받은 곳 그대로 · 휴지통에 없음 · 모을 곳 장부 그대로 · 문제로 센다',
+                  not d['ok'] and snap(A) == a0 and trashed() == tr0 and not temps(T) and not (T / 'pixiv' / '1_a' / 'x.jpg').exists()
+                  and all(snap(T).get(k) == v for k, v in t0.items()) and d['counts']['errors'] >= (3 if XL else 2), (d, sorted(set(snap(T)) ^ set(t0))))
+        else:
+            check('15-1 fsync 를 받지 않는 디스크(ENOTSUP)는 예전처럼 옮긴다', d['ok'] and not files(A) and len(trashed()) == len(tr0) + (3 if XL else 2), (d, files(A)))
+    f = os.open(str(mk(R / 'ro.bin', b'1')), os.O_RDONLY)
+    res = []
+    for code, ro in ((errno.EACCES, True), (errno.EBADF, True), (errno.EACCES, False), (errno.EIO, True)):
+        def g(_fd, code=code):
+            raise OSError(code, os.strerror(code))
+        os.fsync = g
+        try:
+            cons._fsync_fd(f, ro)
+            res.append('ok')
+        except OSError as ex:
+            res.append(ex.errno)
+        finally:
+            os.fsync = real_fsync
+    os.close(f)
+    check('15-1 읽기로만 연 파일에 권한 문제로 답하는 네트워크 디스크는 오류로 치지 않는다(쓰기로 연 것 · EIO 는 오류)',
+          res == ['ok', 'ok', errno.EACCES, errno.EIO], res)
+
+    # ── 2. 모을 곳의 케이블이 빠짐 — 휴지통으로 보내기 전에 모을 곳의 이름과 기록이 디스크에 있다
+    X = R / 'order'
+    A, T = X / 'A', X / 'T'
+    for i in range(70):
+        mk(A / 'instagram' / ('u%d' % (i % 3)) / 'posts' / ('%02d.jpg' % i), b'P%d' % i)
+    if XL:
+        wb_write(A / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5']])
+        wb_write(T / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+    a0, t0 = snap(A), snap(T)
+    order: list = []
+    real = (cons._fsync_dir, cons.Journal.sync, cons.to_trash, org.publish, os.replace)
+
+    def o_dir(p):
+        order.append(('dir', os.path.abspath(p)))
+        return real[0](p)
+
+    def o_sync(self, strict=False):
+        r = real[1](self, strict)
+        order.append(('sync', strict))
+        return r
+
+    def o_trash(path, note=None):
+        order.append(('trash', os.path.basename(path)))
+        return real[2](path, note)
+
+    def o_pub(tmp, dst):
+        r = real[3](tmp, dst)
+        order.append(('pub', os.path.abspath(dst)))
+        return r
+
+    def o_rep(src, dst, *a, **kw):
+        r = real[4](src, dst, *a, **kw)
+        order.append(('pub', os.path.abspath(str(dst))))
+        return r
+    cons._fsync_dir, cons.Journal.sync, cons.to_trash, org.publish, os.replace = o_dir, o_sync, o_trash, o_pub, o_rep
+    try:
+        with _Far():
+            d, _p = go('run', [(A, 'A')], T, mode='move')
+    finally:
+        cons._fsync_dir, cons.Journal.sync, cons.to_trash, org.publish, os.replace = real
+    late = []
+    for i, (kind, name) in enumerate(order):
+        if kind != 'trash':
+            continue
+        k = max((j for j in range(i) if order[j][0] == 'pub' and order[j][1].startswith(str(T)) and os.path.basename(order[j][1]) == name), default=-1)
+        j = next((j for j in range(k + 1, i) if k >= 0 and order[j] == ('dir', os.path.dirname(order[k][1]))), -1)
+        if k < 0 or j < 0 or ('sync', True) not in order[j + 1:i]:
+            late.append(name)
+    n = sum(1 for x in order if x[0] == 'trash')
+    check('15-2 다른 디스크로 옮기기 — 파일 · 장부마다 모을 곳의 이름 → 폴더와 기록을 디스크에 내림 → 그 뒤에야 휴지통(%d개)' % n,
+          d['ok'] and n == (71 if XL else 70) and not late, (n, late[:5], d))
+    check('15-2 묶어서 내린다(파일마다 하지 않는다 — NAS 에서 느리다)', sum(1 for x in order if x == ('sync', True)) <= 6, sum(1 for x in order if x == ('sync', True)))
+    d, _p = go('undo', [], T)
+    check('15-2 되돌리면 처음 그대로', d['ok'] and snap(A) == a0 and snap(T) == t0, d)
+    # 폴더를 내리지 못하면(디스크 문제) 받은 곳에 그대로 — 다시 하면 마저
+    X = R / 'flushbad'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'instagram' / 'u' / 'posts' / '1.jpg', b'ONE')
+    a0, tr0 = snap(A), trashed()
+
+    def dir_bad(_p):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+    cons._fsync_dir = dir_bad
+    try:
+        with _Far():
+            d, _p = go('run', [(A, 'A')], T, mode='move')
+    finally:
+        cons._fsync_dir = real[0]
+    check('15-2 모을 곳의 폴더를 내리지 못하면 받은 곳 것을 보내지 않는다 · 문제로 센다', not d['ok'] and snap(A) == a0 and trashed() == tr0, (d, files(A)))
+    with _Far():
+        d, _p = go('run', [(A, 'A')], T, mode='move')
+    check('15-2 다시 하면 마저 옮긴다', d['ok'] and not files(A) and files(T) == ['instagram/u/posts/1.jpg'], (d, files(A), files(T)))
+
+    # 옛 판(내리기 전에 보냄)이 끊긴 자리 — 받은 곳 것은 휴지통에, 모을 곳엔 이름을 달기 전의 확인된 사본만
+    X = R / 'adopt'
+    A, T = X / 'A', X / 'T'
+    src = mk(A / 'instagram' / 'u' / 'posts' / '写真.jpg', b'PHOTO')
+    with _Far():
+        go('run', [(A, 'A')], T, mode='move')
+    jp = cons.journals(str(T))[0]
+    _m, ents = cons.read_journal(jp)
+    e = next(e for e in ents.values() if e.get('op') == 'move' and e.get('tmp'))
+    os.rename(e['dst'], e['tmp'])
+    _cut_journal(jp, lambda r: bool(r.get('tmp')))
+    (A / 'instagram' / 'u' / 'posts').mkdir(parents=True, exist_ok=True)
+    check('15-2 (준비) 받은 곳에도 모을 곳에도 그 이름이 없고 임시 사본만 있다', not src.exists() and not Path(e['dst']).exists() and Path(e['tmp']).exists())
+    d, _p = go('resume', [], T)
+    check('15-2 이어 하기 — 확인된 임시 사본을 지우지 않고 제자리에 둔다', d['ok'] and Path(e['dst']).read_bytes() == b'PHOTO' and not temps(T), (d, files(T)))
+    d, _p = go('undo', [], T)
+    check('15-2 그 판을 되돌리면 받은 곳으로', d['ok'] and src.read_bytes() == b'PHOTO' and not files(T), (d, files(T)))
+    if XL:
+        # 장부 — 받은 곳 장부는 휴지통에, 모을 곳 장부는 합치기 전으로: 말없이 '끝' 이라 하지 않는다
+        X = R / 'lostrows'
+        A, T = X / 'A', X / 'T'
+        sl = wb_write(A / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5'], ['6', 'u6']])
+        tl = wb_write(T / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+        old = tl.read_bytes()
+        with _Far():
+            go('run', [(A, 'A')], T, mode='move')
+        jp = cons.journals(str(T))[0]
+        tl.write_bytes(old)
+        _cut_journal(jp, lambda r: r.get('state') == 'ready')
+        A.mkdir(exist_ok=True)
+        d, _p = go('resume', [], T)
+        check('15-2 이어 하기 — 받은 곳의 장부가 사라졌으면 "끝" 이라 하지 않고 휴지통을 보라고 알린다',
+              not d['ok'] and d['counts']['errors'] == 1 and any('휴지통을 확인' in m and str(sl) in m for m in logs('warning')), (d, logs()))
+
+    # ── 3. 번호가 붙은 그때의 명단 — 이 도구가 붙인 '(2)' · 파인더의 사본도 장부가 아니다
+    snaps = ['alice_followers (2).xlsx', 'alice_following (3).xlsx', 'alice_favoriters_123 (2).xlsx', 'alice_retweeters_9 (from A).xlsx', 'alice_followersのコピー.xlsx']
+    bad = [n for n in snaps if cons.is_ledger('twitter', ['alice'], n)]
+    check('15-3 번호 · 사본 표시가 붙은 그때의 명단도 장부가 아니다', not bad and cons.is_ledger('twitter', ['alice'], 'alice_complete.xlsx'), bad)
+    if XL:
+        X = R / 'snaps'
+        A, T = X / 'A', X / 'T'
+        TF = ['ID', 'Handle', 'Name']
+        tf = wb_write(T / 'twitter' / 'alice' / 'alice_followers (2).xlsx', TF, [['1', 'old-name', 'O']])
+        sf = wb_write(A / 'twitter' / 'alice' / 'alice_followers (2).xlsx', TF, [['1', 'new-name', 'N'], ['2', 'two', 'T']])
+        tb, sb, tr0 = tf.read_bytes(), sf.read_bytes(), trashed()
+        d, _p = go('run', [(A, 'A')], T, mode='move')
+        got = files(T)
+        check('15-3 옮기기 — 두 명단을 섞지 않는다(둘 다 그대로 · 휴지통 없음)', d['ok'] and d['counts']['merged'] == 0 and tf.read_bytes() == tb
+              and len(got) == 2 and any((T / g).read_bytes() == sb for g in got) and trashed() == tr0, (d, got))
+
+    # ── 4. 읽지 못한 폴더 — '끝' 이 아니다. 고친 뒤 이어 하기로 마저
+    X = R / 'unread'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / 'a.jpg', b'A')
+    mk(A / 'twitter' / 'bob' / 'b.jpg', b'B')
+    os.chmod(A / 'twitter' / 'bob', 0)
+    try:
+        d, _p = go('run', [(A, 'A')], T)
+        rid = d.get('runId', '')
+        check('15-4 읽지 못한 폴더가 있으면 — 끝이 아니라 멈춘 판(까닭을 알림 · 나머지는 합침)', not d['ok'] and d.get('stopped') and rid
+              and '읽지 못한 폴더 1곳' in d.get('why', '') and files(T) == ['twitter/alice/a.jpg'] and d['counts']['errors'] == 1, (d, files(T)))
+        d, _p = go('resume', [], T, runId=rid)
+        check('15-4 아직 못 읽으면 이어 하기도 멈춘 채로', not d['ok'] and d.get('stopped') and d.get('runId') == rid, d)
+        nj = len(cons.journals(str(T)))
+        d, _p = go('run', [(A, 'A')], T)
+        check('15-4 할 일이 없고 읽지 못한 폴더만 있는 새 판은 빈 판(기록 없음 — 앞 판을 갈아 치우지 않는다)',
+              not d['ok'] and d.get('empty') and not d.get('runId') and '읽지 못한 폴더' in d.get('why', '') and len(cons.journals(str(T))) == nj, d)
+    finally:
+        os.chmod(A / 'twitter' / 'bob', 0o755)
+    d, _p = go('resume', [], T, runId=rid)
+    check('15-4 권한을 고친 뒤 이어 하기 — 마저 끝난다', d['ok'] and files(T) == ['twitter/alice/a.jpg', 'twitter/bob/b.jpg'], (d, files(T)))
+
+    # ── 6. 끊긴 되돌리기 — 이어 하기가 다시 합치지 않는다 · 다시 되돌리면 마저
+    if XL:
+        for mode in ('copy', 'move'):
+            X = R / ('undokill_' + mode)
+            A, T = X / 'A', X / 'T'
+            wb_write(A / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5'], ['6', 'u6']])
+            tl = wb_write(T / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1'], ['2', 'u2']])
+            for i in range(3):
+                mk(A / 'twitter' / 'al' / 'media' / ('m%d.jpg' % i), b'M%d' % i)
+            a0, t0 = snap(A), snap(T)
+            seen = []
+            d = _run_stop_after([(A, 'A')], T, lambda op: (seen.append(op['act']), 'merge' in seen and len(seen) >= 2)[1], mode=mode)
+            rid = d['runId']
+            check('15-6 (%s 준비) 장부를 합친 뒤 멈춘 판' % mode, d.get('stopped') and _ledger_ids(tl) == ['1', '2', '5', '6'], (d, _ledger_ids(tl)))
+
+            def pub_kill(tmp, dst):
+                r = real[3](tmp, dst)
+                if str(dst) == str(tl):
+                    raise KeyboardInterrupt
+                return r
+            org.publish = pub_kill
+            try:
+                k = killed('undo', [], T, mode=mode, runId=rid)
+            finally:
+                org.publish = real[3]
+            d, _p = go('resume', [], T, runId=rid)
+            check('15-6 (%s) 되돌리다 끊긴 판은 이어 하지 않는다(장부는 되돌린 그대로)' % mode,
+                  k and not d['ok'] and '되돌리는 중에 멈췄습니다' in d.get('why', '') and _ledger_ids(tl) == ['1', '2'], (k, d, _ledger_ids(tl)))
+            d, _p = go('undo', [], T, runId=rid)
+            check('15-6 (%s) 다시 되돌리면 마저 — 두 곳 모두 처음 그대로' % mode, d['ok'] and snap(T) == t0 and snap(A) == a0,
+                  (d, sorted(set(snap(T)) ^ set(t0)), sorted(set(snap(A)) ^ set(a0))))
+            d, _p = go('undo', [], T, runId=rid)
+            check("15-6 (%s) 이미 되돌린 판은 그렇다고 알린다(화면이 '되돌림' 으로 맞춘다)" % mode, d['ok'] and d.get('runId') == rid
+                  and '이미 되돌렸습니다' in d.get('why', '') and snap(T) == t0, d)
+        # 옛 앱의 기록('되돌리는 중' 표시 없이 끊김)을 이어 한 판 — 되돌린 합치기는 사슬에서 뺀다
+        X = R / 'undolegacy'
+        A, T = X / 'A', X / 'T'
+        wb_write(A / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5']])
+        tl = wb_write(T / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+        mk(A / 'twitter' / 'al' / 'media' / 'm.jpg', b'M')
+        t0 = snap(T)
+        d = _run_stop_after([(A, 'A')], T, lambda op: op['act'] == 'merge')
+        jp = cons.journals(str(T))[0]
+        _m, ents = cons.read_journal(jp)
+        q = next(s for s, e in ents.items() if e.get('op') == 'merge')
+        shutil.copy2(ents[q]['backup'], tl)
+        with open(jp, 'a', encoding='utf-8') as f:
+            f.write(json.dumps({'seq': q, 'undone': True}) + '\n')
+        d, _p = go('resume', [], T)
+        ids = _ledger_ids(tl)
+        d2, _p = go('undo', [], T)
+        check('15-6 옛 기록 — 되돌린 합치기 뒤에 다시 합친 장부도 원본으로 되돌린다', d['ok'] and ids == ['1', '5'] and d2['ok'] and snap(T) == t0,
+              (d, ids, d2, sorted(set(snap(T)) ^ set(t0))))
+
+    # ── 7. 반쪽 기록 줄 — 한글 · 가나의 한가운데서 끊겨도 읽는다 · 새 기록이 그 줄에 붙지 않는다
+    for where in ('글자 한가운데', "'start' 줄 가운데"):
+        X = R / ('torn_%d' % len(where))
+        A, T = X / 'A', X / 'T'
+        for i in range(1, 4):
+            mk(A / 'instagram' / 'u' / 'posts' / ('写真%d.jpg' % i), b'P%d' % i)
+        a0 = snap(A)
+        uk = _kill_on('copy', 2)
+        try:
+            k = killed('run', [(A, 'A')], T, mode='copy')
+        finally:
+            uk()
+        jp = Path(cons.journals(str(T))[0])
+        raw = jp.read_bytes()
+        last = raw.rstrip(b'\n').rfind(b'\n') + 1
+        cut = raw.rfind('写'.encode()) + 1 if where.startswith('글자') else raw.find(b'"hash"', last) + 3
+        jp.write_bytes(raw[:cut])
+        d, _p = go('resume', [], T)
+        check('15-7 (%s) 이어 하기가 된다 — 모두 모을 곳에' % where, k and d['ok'] and sorted(files(T)) == ['instagram/u/posts/写真%d.jpg' % i for i in (1, 2, 3)], (k, d, files(T)))
+        d, _p = go('undo', [], T)
+        left = files(T)
+        check('15-7 (%s) 되돌리기 — 끊긴 줄의 파일 하나만 남고(그렇다고 알린다) 나머지는 모두 되돌린다' % where,
+              not d.get('failed') and left == ['instagram/u/posts/写真2.jpg'] and d['counts']['conflicts'] == 1
+              and any('끊긴 줄이 1개' in m for m in logs('warning')) and snap(A) == a0, (d, left, logs()))
+    X = R / 'noop_rec'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'instagram' / 'u' / 'posts' / '1.jpg', b'1')
+    go('run', [(A, 'A')], T)
+    jp = cons.journals(str(T))[0]
+    with open(jp, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'seq': 77, 'state': 'done', 'dst': str(T / 'instagram' / 'q.jpg')}) + '\n')
+    d, _p = go('undo', [], T)
+    check('15-7 무엇을 했는지 모르는 끝난 줄은 말없이 넘기지 않는다', d['counts']['conflicts'] == 1 and not d['ok'] and not files(T), d)
+
+    # ── 8. 파인더로 잠근 파일(uchg) — 같은 디스크의 복사도 된다 · 잠긴 임시 파일이 남지 않는다
+    X = R / 'locked'
+    A, T = X / 'A', X / 'T'
+    lk = mk(A / 'twitter' / 'alice' / 'l.jpg', b'LOCKED')
+    mk(A / 'twitter' / 'alice' / 'n.jpg', b'N')
+    os.chflags(lk, stat.UF_IMMUTABLE)
+    try:
+        d, _p = go('run', [(A, 'A')], T)
+        tl8 = T / 'twitter' / 'alice' / 'l.jpg'
+        check('15-8 잠근 파일도 복사된다(사본은 잠기지 않음 · 받은 곳은 잠긴 그대로 · 임시 파일 없음)', d['ok'] and tl8.read_bytes() == b'LOCKED'
+              and not os.lstat(tl8).st_flags & stat.UF_IMMUTABLE and os.lstat(lk).st_flags & stat.UF_IMMUTABLE and not temps(T), (d, temps(T)))
+        d, _p = go('undo', [], T)
+        check('15-8 되돌리면 모을 곳에 아무것도 남지 않는다', d['ok'] and not files(T), (d, files(T)))
+        with _Far():
+            d, _p = go('run', [(A, 'A')], T, mode='move')
+        check('15-8 다른 디스크로 옮기기 — 사본을 두고, 잠겨 휴지통으로 못 보낸 받은 곳 것은 그대로 · 알린다',
+              not d['ok'] and tl8.read_bytes() == b'LOCKED' and lk.exists() and not (A / 'twitter' / 'alice' / 'n.jpg').exists() and not temps(T), (d, files(A), files(T)))
+    finally:
+        os.chflags(lk, 0)
+
+    # ── 10. 같은 옮기기를 한 번 더 — 할 일이 없다(작은 판이 앞의 큰 판을 갈아 치우지 않는다)
+    MARK = '.hanishiki_walk_tw_complete_tweets_m0.json'
+    X = R / 'again'
+    A, T = X / 'A', X / 'T'
+    mk(A / 'twitter' / 'alice' / 'new.jpg', b'NEW')
+    mk(A / 'twitter' / 'alice' / MARK, b'{"top": "A"}')
+    mk(T / 'twitter' / 'alice' / 'old.jpg', b'OLD')
+    mk(T / 'twitter' / 'alice' / MARK, b'{"top": "T"}')
+    Y0, Y1, Y2 = X / 'Y0', X / 'Y1', X / 'Y2'
+    for y, b in ((Y0, b'youtube a\n'), (Y1, b'youtube b\n'), (Y2, b'youtube a\n')):
+        mk(y / 'youtube' / '.yt_archive.txt', b)
+    S = [(A, 'A'), (Y0, 'Y0'), (Y1, 'Y1'), (Y2, 'Y2')]
+    before = [snap(p) for p, _l in S] + [snap(T)]
+    d, _p = go('run', S, T, mode='move')
+    rid = d.get('runId')
+    check('15-10 첫 옮기기가 받은 곳의 걸음 표시 · 세 곳의 yt-dlp 장부까지 모두 치운다', d['ok'] and d['counts']['kept_source'] == 0 and not any(files(p) for p, _l in S)
+          and (T / 'youtube' / '.yt_archive.txt').read_text().splitlines() == ['youtube a', 'youtube b'], (d, [files(p) for p, _l in S]))
+    d, _p = go('run', S, T, mode='move')
+    check('15-10 한 번 더 — 할 일 없음(기록 없음)', d['ok'] and d.get('empty') and len(cons.journals(str(T))) == 1, d)
+    d, _p = go('undo', [], T, runId=rid)
+    check('15-10 되돌리면 모두 처음 그대로', d['ok'] and [snap(p) for p, _l in S] + [snap(T)] == before, d)
+
+    # ── 11. 세 곳의 장부 — 미리 볼 때 같던 장부가 먼저 합친 것 때문에 달라져도 '(2)' 를 만들지 않는다
+    if XL:
+        X = R / 'three'
+        S0, S1, T = X / 'S0', X / 'S1', X / 'T'
+        one = wb_write(S1 / 'twitter' / 'alice' / 'alice_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1'], ['2', 'u2']])
+        (T / 'twitter' / 'alice').mkdir(parents=True)
+        shutil.copy2(one, T / 'twitter' / 'alice' / 'alice_complete.xlsx')
+        wb_write(S0 / 'twitter' / 'alice' / 'alice_complete.xlsx', ['id', 'tweet_url'], [['3', 'u3'], ['4', 'u4']])
+        before = [snap(S0), snap(S1), snap(T)]
+        d, _p = go('run', [(S0, 'S0'), (S1, 'S1')], T, mode='move')
+        check('15-11 세 곳의 장부 — 하나로(사본 없음)', d['ok'] and files(T) == ['twitter/alice/alice_complete.xlsx']
+              and _ledger_ids(T / 'twitter' / 'alice' / 'alice_complete.xlsx') == ['1', '2', '3', '4'] and not files(S0) and not files(S1), (d, files(T)))
+        d, _p = go('undo', [], T)
+        check('15-11 되돌리면 처음 그대로', d['ok'] and [snap(S0), snap(S1), snap(T)] == before, d)
+
+    # ── 12. 폴더 속성 — 지운 바로 뒤 · 단 바로 뒤에 끊겨도 되돌리기가 돌려놓는다
+    PU = 'com.hanishiki.profile_url'
+    for step in ('rmdir', 'xattr'):
+        X = R / ('dirmeta_' + step)
+        A, T = X / 'A', X / 'T'
+        mk(A / 'twitter' / 'alice' / 'a.jpg', b'A')
+        _t_setx(A / 'twitter' / 'alice', PU, b'https://p/alice')
+        (T / 'twitter' / 'alice').mkdir(parents=True)
+        real_rm, real_sx = os.rmdir, org.set_xattr
+
+        def rm_kill(p, *a, **kw):
+            real_rm(p, *a, **kw)
+            if os.path.basename(str(p)) == 'alice':
+                raise KeyboardInterrupt
+
+        def sx_kill(p, n, v):
+            real_sx(p, n, v)
+            if n == PU:
+                raise KeyboardInterrupt
+        if step == 'rmdir':
+            os.rmdir = rm_kill
+        else:
+            org.set_xattr = sx_kill
+        try:
+            k = killed('run', [(A, 'A')], T)
+        finally:
+            os.rmdir, org.set_xattr = real_rm, real_sx
+        d, _p = go('undo', [], T)
+        check('15-12 (%s 직후 끊김) 되돌리면 받은 곳 폴더의 프로필 주소가 그대로 · 모을 곳 폴더엔 남지 않음' % step,
+              k and d['ok'] and _t_xattrs(A / 'twitter' / 'alice').get(PU) == b'https://p/alice' and PU not in _t_xattrs(T / 'twitter' / 'alice')
+              and (A / 'twitter' / 'alice' / 'a.jpg').exists(), (k, d, _t_xattrs(A / 'twitter' / 'alice'), _t_xattrs(T / 'twitter' / 'alice')))
+
+    # ── 13. 이름 바꾸기를 못 하는 디스크(하드 링크로) · 받은 곳 폴더가 읽기 전용 — 끝없이 링크를 만들지 않는다
+    X = R / 'rofolder'
+    A, T = X / 'A', X / 'T'
+    p1 = mk(A / 'twitter' / 'alice' / '1.jpg', b'ONE')
+    mk(T / 'twitter' / 'alice' / '1.jpg', b'ONE')
+    tr0 = trashed()
+    os.chmod(p1.parent, 0o555)
+    n_pub = []
+
+    def o_count(tmp, dst):
+        n_pub.append(dst)
+        if len(n_pub) > 20:
+            raise KeyboardInterrupt
+        return real[3](tmp, dst)
+    org.publish = o_count
+    try:
+        with _Far():
+            k = killed('run', [(A, 'A')], T)
+    finally:
+        org.publish = real[3]
+        os.chmod(p1.parent, 0o755)
+    d = next((e for e in EVENTS if e['ev'] == 'done'), {})
+    check('15-13 휴지통으로 못 보내는 받은 곳 — 한 번 해 보고 그대로 둔다(휴지통에 링크를 남기지 않는다)', not k and p1.exists() and os.lstat(p1).st_nlink == 1
+          and trashed() == tr0 and d.get('counts', {}).get('kept_source') == 1, (k, len(n_pub), trashed(), d))
+
+    # ── 9. ~/Downloads 와 그 안의 YouTube(유튜브 탭의 저장 뿌리) — 대소문자를 가리지 않는 디스크에서 두 순서 모두
+    base, detach = _case_insensitive_dir(R / 'ci15')
+    if base is None:
+        print('  ⚠ 디스크 이미지를 만들지 못해 15-9(대소문자 무시 디스크)를 건너뜁니다', flush=True)
+    else:
+        try:
+            for first in ('Downloads', 'YouTube'):
+                D, T = base / ('d_' + first) / 'Downloads', base / ('d_' + first) / 'T'
+                mk(D / 'twitter' / 'alice' / 'a.jpg', b'TW')
+                mk(D / 'YouTube' / 'youtube' / 'Chan' / 'v.mp4', b'YT')
+                S = [(D, 'D'), (D / 'YouTube', 'Y')]
+                if first == 'YouTube':
+                    S.reverse()
+                d, _p = go('run', S, T, mode='move')
+                check('15-9 (%s 먼저) 옮긴 뒤에도 유튜브 탭의 저장 폴더는 남는다' % first, d['ok'] and (D / 'YouTube').is_dir()
+                      and files(T) == ['twitter/alice/a.jpg', 'youtube/Chan/v.mp4'], (d, files(T), os.listdir(D)))
+                d, plan = go('plan', S, T)
+                check('15-9 (%s 먼저) 같은 목록으로 다시 보아도 막히지 않는다' % first, d['ok'] and plan['totals']['files'] == 0, d)
+                mk(D / 'YouTube' / 'youtube' / 'Chan' / 'w.mp4', b'YT2')
+                real_rm = os.rmdir
+
+                def rm_kill9(p, *a, **kw):
+                    real_rm(p, *a, **kw)
+                    if os.path.basename(str(p)) == 'youtube':
+                        raise KeyboardInterrupt
+                os.rmdir = rm_kill9
+                try:
+                    k = killed('run', S, T)
+                finally:
+                    os.rmdir = real_rm
+                d, _p = go('resume', [], T)
+                check('15-9 (%s 먼저) 빈 폴더를 지운 뒤 끊겨도 이어 하기가 된다' % first, k and d['ok'] and (D / 'YouTube').is_dir(), (k, d))
+        finally:
+            detach()
+
+    # ── 5 · 14. 진짜 다른 디스크(디스크 이미지) — 옮기기 · 되돌리기, 그 디스크가 빠진 채 되돌리기
+    vol = _Image('vol15')
+    if vol.mnt is None:
+        print('  ⚠ 디스크 이미지를 만들지 못해 15-5 · 15-14(진짜 다른 디스크)를 건너뜁니다', flush=True)
+        return
+    vtrash = vol.mnt / '.tr'
+    cons.trash_dir_for = lambda p: str(vtrash if str(p).startswith(str(vol.mnt)) else rtrash)
+    try:
+        for mode in ('copy', 'move'):
+            A, T = vol.mnt / ('S_' + mode), R / ('T5_' + mode)
+            mk(A / 'instagram' / 'u' / 'posts' / '1.jpg', b'ONE')
+            mk(A / 'instagram' / 'u' / 'posts' / '2.jpg', b'TWO')
+            mk(T / 'instagram' / 'u' / 'posts' / '0.jpg', b'ZERO')
+            if XL:
+                wb_write(A / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['5', 'u5']])
+                wb_write(T / 'twitter' / 'al' / 'al_complete.xlsx', ['id', 'tweet_url'], [['1', 'u1']])
+            a0, t0 = snap(A), snap(T)
+            d, _p = go('run', [(A, 'A')], T, mode=mode)
+            t1 = snap(T)
+            check('15-14 진짜 다른 디스크 — %s' % ('복사' if mode == 'copy' else '옮기기(그 디스크의 휴지통으로)'), d['ok'] and d['counts']['copied'] == 2 and d['counts']['cloned'] == 0
+                  and (snap(A) == a0 if mode == 'copy' else not files(A) and len(os.listdir(vtrash)) == (3 if XL else 2)), d)
+            vol.detach()
+            d, _p = go('undo', [], T)
+            check('15-5 (%s) 받은 곳 디스크가 빠져 있으면 되돌리지 않고 알린다 — 모을 곳 그대로 · 빈 자리에 폴더를 만들지 않음' % mode,
+                  not d['ok'] and d.get('refused') and org.NOT_ATTACHED in d.get('why', '') and snap(T) == t1 and not os.listdir(vol.mnt), (d, os.listdir(vol.mnt)))
+            vol.attach()
+            d, _p = go('undo', [], T)
+            check('15-5 (%s) 다시 연결하면 되돌린다 — 두 곳 모두 처음 그대로' % mode, d['ok'] and snap(A) == a0 and snap(T) == t0,
+                  (d, sorted(set(snap(A)) ^ set(a0)), sorted(set(snap(T)) ^ set(t0))))
+        # 디스크는 있는데 받은 곳 폴더만 지웠다 — 막지 않는다(되돌리기가 다시 만든다)
+        A, T = vol.mnt / 'S_gone', R / 'T5_gone'
+        mk(A / 'instagram' / 'u' / 'posts' / '1.jpg', b'ONE')
+        a0 = snap(A)
+        go('run', [(A, 'A')], T, mode='move')
+        shutil.rmtree(A)
+        d, _p = go('undo', [], T)
+        check('15-5 받은 곳 폴더만 지운 것은 빠진 디스크가 아니다 — 되돌린다', d['ok'] and snap(A) == a0, (d, files(A)))
+    finally:
+        cons.trash_dir_for = lambda p: str(rtrash)
+        vol.close()
+
+
+class _Quick:
+    """도우미의 죽음을 자리마다 보는 시험 — 전원이 아니라 kill 이니 디스크에 내리기(fsync)와 마운트 살피기(stat 을 따로 띄움)를 건너뛴다(빠르게)."""
+
+    def __enter__(self):
+        self.s = {n: getattr(cons, n) for n in ('_fsync', '_fsync_fd', '_fsync_dir', '_drain')}
+        self.p = org._probe_alive
+        for n in self.s:
+            setattr(cons, n, lambda *_a, **_k: None)
+        org._probe_alive = lambda mp, timeout=8.0: os.path.exists(mp)
+        return self
+
+    def __exit__(self, *_a):
+        for n, f in self.s.items():
+            setattr(cons, n, f)
+        org._probe_alive = self.p
+
+
+def _forked(fn, arm) -> int:
+    """fn() 을 갈라 낸 프로세스에서 — arm() 이 심은 자리에서 kill -9 처럼 바로 끝난다(9). 끝까지 갔으면 0, 뜻밖에 터지면 3."""
+    pid = os.fork()
+    if pid == 0:
+        rc = 3
+        try:
+            arm()
+            fn()
+            rc = 0
+        finally:
+            os._exit(rc)
+    return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+
+
+def _clone_tree(a: Path, b: Path) -> None:
+    """폴더 통째로 같은 디스크에 — APFS 는 클론(한 번의 부름), 아니면 복사."""
+    import ctypes
+    if ctypes.CDLL(None, use_errno=True).clonefile(os.fsencode(a), os.fsencode(b), 0) != 0:
+        shutil.copytree(a, b, symlinks=True)
+
+
+def _wipe(d: Path) -> None:
+    """지운다 — 읽기 전용으로 만든 폴더가 있어도."""
+    for dirpath, _dn, _fn in os.walk(d):
+        os.chmod(dirpath, 0o755)
+    shutil.rmtree(d, ignore_errors=True)
+
+
+class _UndoLog:
+    """되돌리기의 일지 — hit(몇 번째)인 '되돌림' 을 적은 바로 뒤에 fn() 을 한다(죽기 · 디스크 빼기). instead — 적는 대신(적지 못함)."""
+
+    def __init__(self, f, hit, fn, instead=False):
+        self.f, self.hit, self.fn, self.instead, self.n = f, hit, fn, instead, 0
+
+    def __getattr__(self, k):
+        return getattr(self.f, k)
+
+    def write(self, s):
+        self.n += '"undone": true' in s
+        now = '"undone": true' in s and self.hit(self.n)
+        if not (now and self.instead):
+            self.f.write(s)
+        if now:
+            self.f.flush()
+            self.fn()
+
+
+def _on_undone(n, fn, instead=False):
+    """되돌리기가 n 번째(또는 n(몇 번째)인) 일을 되돌린 바로 뒤에(instead — 그 줄을 적는 대신) fn(). 되돌려 놓는 함수를 돌려준다."""
+    real = cons.open_journal
+    cons.open_journal = lambda p: _UndoLog(real(p), n if callable(n) else lambda k: k == n, fn, instead)
+
+    def off():
+        cons.open_journal = real
+    return off
+
+
+def regressions16(check, work: Path) -> None:
+    """검토 16회차(2026-12-24)의 도우미 쪽 — 17 첫 받은 곳의 장부 · 18 비울 수 없는 받은 곳 · 19 달지 못한 확장 속성 · 20 지워진 클라우드 받은 곳 ·
+    21 되돌리다 멈춘 판, 그리고 그 옆의 같은 잘못(빈 판 · 서로를 가리키는 거절 · 모을 곳의 디스크 · 반만 읽은 기록 · 되돌리는 사이 빠진 디스크)."""
+    import stat
+    R = work / 'regr16'
+    shutil.rmtree(R, ignore_errors=True)
+    R.mkdir(parents=True)
+    rtrash = trash_in(R)
+    cons.trash_dir_for = lambda p: str(rtrash)
+    IMG = ('instagram', 'u', 'posts')
+
+    def raw(cmd, sources, T, **kw):
+        return dict(cmd=cmd, target=str(T), sources=[{'path': str(p), 'label': p.name} for p in sources], **kw)
+
+    def lines(T) -> list:
+        return [json.loads(x) for x in Path(cons.journals(str(T))[0]).read_text(encoding='utf-8').splitlines()]
+
+    X = R / 'w'
+
+    def far_run(make, keep: Path, old=False) -> tuple:
+        """다른 디스크로 옮기는 판 하나 — 일지의 줄마다 적기 바로 앞 · 바로 뒤의 X(받은 곳 · 모을 곳 · 휴지통)를 통째로 떠 둔다. 도우미가 그 순간
+        죽었으면(앱 종료의 kill) 남았을 바로 그것이다. (끝, 받은 곳들, 처음의 받은 곳들, [(몇째 줄, 앞인가, 뜬 자리)]). 앞 줄 뒤와 같은 것은 뜨지 않는다.
+        old — 줄을 먼저 끝내지 않던 도우미의 차례로(검토 15회차까지의 일지). 첫 합치기부터만 뜬다: 그 앞의 줄은 지금 차례와 같다."""
+        _wipe(X)
+        _wipe(keep)
+        keep.mkdir(parents=True)
+        srcs = make()
+        s0 = [snap(s) for s in srcs]
+        (X / 'T').mkdir()
+        put, out, last, n, on = cons.Journal.put, [], [None], [0], [not old]
+
+        def sig():
+            every = [os.path.join(dp, x) for dp, dn, fn in os.walk(X) for x in dn + fn]
+            return sorted((p, st.st_ino, st.st_size, st.st_mtime_ns) for p in every for st in [os.lstat(p)])
+
+        def shot(before):
+            now = sig()
+            if now != last[0]:
+                at = keep / ('%03d%s' % (n[0], 'a' if before else 'b'))
+                _clone_tree(X, at)
+                out.append((n[0], before, at))
+                last[0] = now
+
+        def put2(self, **rec):
+            n[0] += 1
+            if on[0]:
+                shot(True)
+            put(self, **rec)
+            on[0] = on[0] or rec.get('op') in ('merge', 'union')
+            if on[0]:
+                shot(False)
+        settle_first = getattr(cons.Runner, 'close_copy', None)
+        if old:
+            cons.Runner.close_copy = lambda self, dst: None
+        cons.Journal.put = put2
+        try:
+            with _Far():
+                d, _p = go('run', [(s, s.name) for s in srcs], X / 'T', mode='move')
+        finally:
+            cons.Journal.put = put
+            if settle_first:
+                cons.Runner.close_copy = settle_first
+            elif old:
+                del cons.Runner.close_copy
+        return d, srcs, s0, out
+
+    def back_to(at: Path) -> str:
+        """그 순간으로 — 그 판의 이름을 돌려준다."""
+        _wipe(X)
+        _clone_tree(at, X)
+        return os.path.basename(cons.journals(str(X / 'T'))[0])[:-len('.jsonl')]
+
+    def every_stop(tag, shots, srcs, s0, during=None):
+        """끊긴 자리마다 — 되돌리면(이어 한 뒤 되돌려도) 두 곳 모두 처음 그대로인가."""
+        for resume in (False, True):
+            bad, n = [], 0
+            for line, before, at in shots:
+                if resume and before:
+                    continue
+                rid, n = back_to(at), n + 1
+                if resume:
+                    with _Far():
+                        d, _p = go('resume', [], X / 'T', runId=rid)
+                    bad += [(line, x) for x in (during(d) if during else ())]
+                d, _p = go('undo', [], X / 'T', runId=rid)
+                # 적기 바로 앞에 끊기면 적지 못한 빈 폴더 · 잠금 파일은 남을 수 있다(해롭지 않다)
+                left = files(X / 'T') if before else sorted(snap(X / 'T'))
+                if not d['ok'] or left or [snap(s) for s in srcs] != s0:
+                    bad.append((line, before, d.get('why') or d['ok'], left, [files(s) for s in srcs]))
+            check('%s — 끊긴 뒤 %s되돌리면 두 곳 모두 처음 그대로(일지의 줄마다)' % (tag, '이어 하고 ' if resume else ''), n > 20 and not bad, (n, len(bad), bad[:3]))
+
+    # ── 17. 첫 받은 곳의 장부가 줄에 서 있는 사이 둘째 받은 곳의 장부를 그 위에 합쳤다 — 끊기면 첫 장부를 모을 곳에 남긴 채 '되돌림' 이라고 했다
+    ACCT = [unicodedata.normalize('NFC', 'aliceガ'), unicodedata.normalize('NFD', 'Aliceガ' if cons.case_insensitive(str(R)) else 'aliceガ')]   # 한 계정이다
+    LED = [wb_write(R / 'mk' / ('%d.xlsx' % k), ['id', 'tweet_url'], [[str(k), 'u%d' % k]]).read_bytes() for k in (1, 2)] if XL else []
+
+    def ledgers():
+        """엑셀 장부 둘 · 다시 받을 목록(JSON) 둘 · yt-dlp 목록(줄) 셋."""
+        srcs = [X / 'S1', X / 'S2', X / 'S3']
+        for k, s in enumerate(srcs, 1):
+            mk(s / 'youtube' / '.yt_archive.txt', b'youtube v%d\n' % k)
+            if k < 3:
+                a = ACCT[k - 1]
+                mk(s / 'twitter' / a / ('.hanishiki_media_retry_%s_complete.json' % a), json.dumps({str(k): {'tries': k}}).encode())
+                if XL:
+                    mk(s / 'twitter' / a / (a + '_complete.xlsx'), LED[k - 1])
+        return srcs
+    cons.trash_dir_for = lambda p: str(trash_in(X))
+    with _Quick():
+        for old in (False, True):
+            tag = '16-17 장부 · 숨은 장부' + (' · 예전 차례로 적힌 일지' if old else '')
+            d, srcs, s0, shots = far_run(ledgers, R / 'shots', old)
+            if not old:
+                check('16-17 (준비) 둘째 받은 곳부터는 첫 장부 위에 합친다', d['ok'] and d['counts']['unions'] == 3 and d['counts']['merged'] == len(LED) // 2
+                      and len(files(X / 'T')) == (3 if XL else 2) and not any(files(s) for s in srcs), (d, files(X / 'T')))
+                st, late = {}, []
+                for r in lines(X / 'T'):
+                    if r.get('op') in ('merge', 'union') and r.get('state') == 'start':
+                        late += [r['dst'] for x in st.values() if x.get('dst') == r['dst'] and x['state'] == 'start']
+                    if 'seq' in r:
+                        st.setdefault(r['seq'], {}).update(r)
+                check('16-17 그 자리의 사본을 끝낸 뒤에 합치기 시작한다', not late, late)
+            every_stop(tag, shots, srcs, s0)
+        # 검토 15회차의 이어 하기가 그 사본을 이미 '버림' 으로 적고 끝낸 판 — 되돌리기 · 이어 하기가 되살린다(합치기를 막 끝낸 자리마다)
+        bad, n = [], 0
+        for line, before, at in shots:
+            rid = back_to(at)
+            jp = X / 'T' / cons.WORK_DIR / (rid + '.jsonl')
+            ents = cons.read_journal(str(jp))[1]
+            tail = lines(X / 'T')[-1:]
+            if before or not tail or tail[0].get('state') != 'done' or ents.get(tail[0].get('seq'), {}).get('op') not in ('merge', 'union'):
+                continue
+            n += 1
+            for fin in (True, False):
+                back_to(at)
+                add = []
+                for s, e in ents.items():   # 그때의 규칙 — 지금 그 자리의 지문이 일지와 같으면 '끝남', 아니면 '버림'
+                    if e.get('state') == 'start':
+                        ok = os.path.isfile(e['dst']) and cons.sha256_of(e['dst']) == e['hash']
+                        add.append(dict({'seq': s, 'resumed': True}, **({'state': 'done', 'trash': ''} if ok else {'state': 'void'})))
+                voids = sum(1 for r in add if r['state'] == 'void')
+                add += [{'op': 'run', 'state': 'resume'}] + ([{'op': 'run', 'state': 'done'}] if fin else [])
+                with open(jp, 'a', encoding='utf-8') as f:
+                    f.write(''.join(json.dumps(r) + '\n' for r in add))
+                if not fin:
+                    with _Far():
+                        go('resume', [], X / 'T', runId=rid)
+                d, _p = go('undo', [], X / 'T', runId=rid)
+                if not voids or not d['ok'] or snap(X / 'T') or [snap(s) for s in srcs] != s0:
+                    bad.append((line, fin, voids, d, files(X / 'T')))
+        check('16-17 앞 도우미의 이어 하기가 잘못 버린 사본도 되살려 되돌린다', n >= 3 and not bad, (n, len(bad), bad[:2]))
+
+        # ── 18. 받은 곳을 비울 수 없다(폴더가 읽기 전용) — 끊긴 판을 이어 하면 줄에 서 있던 사본을 모두 잊었다
+        def ro_source():
+            for i in range(1, 6):
+                mk(X / 'S' / Path(*IMG) / ('%d.jpg' % i), b'pic%d' % i)
+            os.chmod(X / 'S' / Path(*IMG), 0o555)
+            return [X / 'S']
+
+        def ro_after(d):
+            if len(files(X / 'T')) != 5 or len(files(X / 'S')) != 5:
+                yield '이어 하기 뒤 모을 곳 %s' % files(X / 'T')
+            if d.get('did') is not True or not d.get('runId'):
+                yield 'did %s · runId %s' % (d.get('did'), d.get('runId'))
+        try:
+            d, srcs, s0, shots = far_run(ro_source, R / 'shots')
+            check('16-18 (준비) 비울 수 없는 받은 곳 — 사본은 모을 곳에 두고 받은 곳 것도 그대로 · 문제로 알린다', not d['ok'] and d['counts']['placed'] == 5
+                  and d['counts']['errors'] >= 5 and len(files(X / 'T')) == 5 and [snap(s) for s in srcs] == s0, d)
+            every_stop('16-18 비울 수 없는 받은 곳', shots, srcs, s0, ro_after)
+        finally:   # 읽기 전용 폴더를 남기면 다음 시험이 그 자리를 지우지 못한다
+            _wipe(X)
+            _wipe(R / 'shots')
+    cons.trash_dir_for = lambda p: str(rtrash)
+
+    # ── 19. 모을 곳의 같은 파일에 확장 속성을 달 수 없다 — 하지 못한 일은 한 일이 아니다
+    EXIF, OWN = 'com.hanishiki.exif', 'com.hanishiki.aaa'
+
+    def no_attr(kind, d: Path):
+        real = org.set_xattr
+        if kind == '잠금':
+            os.chflags(d / 'x.jpg', stat.UF_IMMUTABLE)
+            return lambda: os.chflags(d / 'x.jpg', 0)
+        if kind == '읽기 전용':
+            os.chmod(d / 'x.jpg', 0o444)
+            return lambda: os.chmod(d / 'x.jpg', 0o644)
+
+        def refuse(p, n, v):
+            if n == EXIF:
+                raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP), p)
+            real(p, n, v)
+        org.set_xattr = refuse
+
+        def back():
+            org.set_xattr = real
+        return back
+    for kind in ('잠금', '읽기 전용', '받지 않는 디스크'):
+        X = R / 'xa'
+        shutil.rmtree(X, ignore_errors=True)
+        S, T = X / 'S', X / 'T'
+        for i in range(1, 4):
+            mk(S / Path(*IMG) / ('%d.jpg' % i), b'pic%d' % i)
+        for d in (S, T):
+            mk(d / Path(*IMG) / 'x.jpg', b'same bytes')
+        _t_setx(S / Path(*IMG) / 'x.jpg', EXIF, b'1')
+        s0, t0 = snap(S), snap(T)
+        off = no_attr(kind, T / Path(*IMG))
+        try:
+            d1, _p = go('run', [(S, 'S')], T, mode='move')
+            d2, _p = go('run', [(S, 'S')], T, mode='move')
+        finally:
+            off()
+        n = len(cons.journals(str(T)))
+        d3, _p = go('undo', [], T, runId=d1.get('runId', ''))
+        check('16-19 (%s) 같은 옮기기를 한 번 더 — 빈 판(기록 없음)이라 앞의 큰 판을 되돌릴 수 있다' % kind,
+              d1['counts']['placed'] == 3 and d1['counts']['kept_source'] == 1 and d2.get('empty') and not d2.get('runId') and n == 1
+              and d3['ok'] and snap(S) == s0 and snap(T) == t0, (d1, d2, n, d3))
+    # 둘 중 하나만 달렸다 — 달린 것만 적고, 되돌리면 그것을 뗀다
+    X = R / 'xa_part'
+    S, T = X / 'S', X / 'T'
+    for d in (S, T):
+        mk(d / Path(*IMG) / 'x.jpg', b'same bytes')
+    for a in (OWN, EXIF):
+        _t_setx(S / Path(*IMG) / 'x.jpg', a, b'1')
+    off = no_attr('', T)
+    try:
+        d1, _p = go('run', [(S, 'S')], T, mode='move')
+    finally:
+        off()
+    tx = T / Path(*IMG) / 'x.jpg'
+    e = next((e for e in cons.read_journal(cons.journals(str(T))[0])[1].values() if e.get('op') == 'xattr'), {}) if cons.journals(str(T)) else {}
+    had = sorted(_t_xattrs(tx))
+    d2, _p = go('undo', [], T)
+    check('16-19 하나만 달렸으면 그것만 적는다 · 되돌리면 뗀다', OWN in had and EXIF not in had and e.get('state') == 'done' and list(e.get('names') or {}) == [OWN]
+          and d1.get('runId') and d2['ok'] and OWN not in _t_xattrs(tx), (d1, had, e, d2, sorted(_t_xattrs(tx))))
+
+    # ── 20. Mountain Duck · 클라우드 — 붙어 있는데 받은 곳 폴더만 지운 것은 '빠짐' 이 아니다. 빠지고 빈 폴더만 남은 것은 빠진 것이다
+    real_nm = org._net_mount
+    for kind in ('duck', 'cloud'):
+        X = R / ('net_' + kind)
+        place, T = X / 'mnt' / 'prov', X / 'T'
+        S = place / 'S'
+        org._net_mount = lambda p, place=place, kind=kind: (kind, str(place)) if (str(p) + '/').startswith(str(place) + '/') else real_nm(p)
+        try:
+            mk(place / 'other.txt', b'o')
+            for i in (1, 2):
+                mk(S / Path(*IMG) / ('%d.jpg' % i), b'pic%d' % i)
+            s0 = snap(S)
+            d, _p = go('run', [(S, 'S')], T, mode='move')
+            t1 = snap(T)
+            os.rename(place, X / 'away')
+            d1, _p = go('undo', [], T)
+            place.mkdir()
+            d2, _p = go('undo', [], T)
+            check('16-20 (%s) 빠졌으면(자리가 없음 · 빈 폴더로 남음) 되돌리지 않고 알린다 — 그 자리에 아무것도 만들지 않는다' % kind,
+                  d['ok'] and all(x.get('refused') and org.NOT_ATTACHED in x.get('why', '') for x in (d1, d2))
+                  and snap(T) == t1 and not os.listdir(place), (d, d1, d2))
+            place.rmdir()
+            os.rename(X / 'away', place)
+            shutil.rmtree(S)
+            d3, _p = go('undo', [], T)
+            check('16-20 (%s) 비게 된 받은 곳 폴더를 지웠어도 되돌린다' % kind, d3['ok'] and snap(S) == s0 and not files(T), (d3, files(S), files(T)))
+        finally:
+            org._net_mount = real_nm
+
+    # ── 21. 되돌리다 멈춘 판 — 화면이 '끝난 판' 으로 보지 않게 undoing 을 단다(그 판에만)
+    X = R / 'half'
+
+    def moved(name='S', n=3):
+        shutil.rmtree(X, ignore_errors=True)
+        S, T = X / name, X / 'T'
+        for i in range(1, n + 1):
+            mk(S / Path(*IMG) / ('%d.jpg' % i), b'pic%d' % i)
+        s0 = snap(S)
+        d, _p = go('run', [(S, 'S')], T, mode='move')
+        return S, T, s0, d['runId']
+    S, T, s0, rid = moved()
+    d0, _p = go('resume', [], T, runId=rid)
+    check('16-21 끝난 판의 이어 하기 — undoing 없음', d0.get('finished') and d0.get('did') is True and 'undoing' not in d0, d0)
+    lk = open(T / 'instagram' / cons.LOCK_NAME, 'a')
+    real_away = cons.disk_away
+    try:
+        import fcntl
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        d1, _p = go('undo', [], T, runId=rid)
+        cons.disk_away = lambda p, rec: org.NOT_ATTACHED if str(p) == str(S) else real_away(p, rec)
+        d2, _p = go('undo', [], T, runId=rid)
+        cons.disk_away = real_away
+        check('16-21 시작하기 전의 거절(잠김 · 디스크가 빠짐) — undoing 없음',
+              d1.get('refused') and d2.get('refused') and 'undoing' not in d1 and 'undoing' not in d2, (d1, d2))
+        fcntl.flock(lk, fcntl.LOCK_UN)
+        rc = _forked(lambda: cons.handle(raw('undo', [], T, runId=rid)), lambda: _on_undone(1, lambda: os._exit(9)))
+        d3, _p = go('resume', [], T, runId=rid)
+        check('16-21 되돌리는 중에 앱이 끝난 판의 이어 하기 — finished · undone 아님 · undoing', rc == 9 and d3.get('finished') is True
+              and d3.get('undone') is False and d3.get('undoing') is True and d3.get('runId') == rid, (rc, d3))
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        d4, _p = go('undo', [], T, runId=rid)
+        fcntl.flock(lk, fcntl.LOCK_UN)
+        cons.disk_away = lambda p, rec: org.NOT_ATTACHED if str(p) == str(S) else real_away(p, rec)
+        d5, _p = go('undo', [], T, runId=rid)
+        cons.disk_away = real_away
+        check('16-21 반쯤 되돌린 판의 거절(잠김 · 디스크가 빠짐)에도 undoing 과 그 판의 이름', all(x.get('refused') and x.get('undoing') is True and x.get('runId') == rid
+                                                                                      for x in (d4, d5)), (d4, d5))
+    finally:
+        cons.disk_away = real_away
+        lk.close()
+    d6, _p = go('undo', [], T, runId=rid)
+    d7, _p = go('resume', [], T, runId=rid)
+    d8, _p = go('undo', [], T, runId=rid)
+    check('16-21 마저 되돌리면 undoing 이 없다(되돌리기 · 그 뒤의 이어 하기 · 한 번 더)', d6['ok'] and snap(S) == s0 and not files(T) and d7.get('undone') is True
+          and not any('undoing' in x for x in (d6, d7, d8)), (d6, d7, d8))
+    # 멈춘 되돌리기 · 되돌리다 터진 끝 — 화면이 '되돌림' 으로 적지 않게 partial 도
+    S, T, s0, rid = moved()
+    off = _on_undone(1, lambda: cons.STOP.set())
+    try:
+        d1, _p = go('undo', [], T, runId=rid)
+    finally:
+        off()
+        cons.STOP.clear()
+
+    def boom(code):
+        def f():
+            raise (OSError(code, os.strerror(code)) if code else RuntimeError('boom'))
+        return f
+    res = []
+    real_sweep = cons._sweep_undo_tmps
+    for code in (errno.ENOSPC, 0):
+        cons._sweep_undo_tmps = lambda dirs, code=code: boom(code)()
+        try:
+            res.append(go('undo', [], T, runId=rid)[0])
+        finally:
+            cons._sweep_undo_tmps = real_sweep
+    check('16-21 멈춘 되돌리기 · 되돌리다 터진 끝 — partial · undoing · 그 판의 이름',
+          all(x.get('partial') and x.get('undoing') is True and x.get('runId') == rid and not x['ok']
+                                                                              for x in [d1] + res), (d1, res))
+    d2, _p = go('undo', [], T, runId=rid)
+    check('16-21 그 뒤 마저 되돌린다', d2['ok'] and snap(S) == s0 and not files(T), d2)
+
+    # ── 옆 — 한 일이 빈 폴더 · 잠금 파일뿐인 판은 빈 판이다
+    S, T, s0, rid = moved()
+    B = X / 'B'
+    lk2 = mk(B / 'tumblr' / 'blog' / 'n.jpg', b'NO')
+    os.chmod(lk2, 0)
+    t1 = snap(T)
+    d1, _p = go('run', [(B, 'B')], T, mode='move')
+    os.chmod(lk2, 0o644)
+    d2, _p = go('undo', [], T, runId=rid)
+    check('16-옆 아무것도 놓지 못한 판 — 빈 판(만든 폴더 · 잠금 파일을 치운다) · 앞 판을 되돌릴 수 있다', not d1['ok'] and d1.get('empty') and not d1.get('runId')
+          and d2['ok'] and snap(S) == s0 and not files(T) and all(k in t1 for k in snap(T)), (d1, d2, sorted(set(snap(T)) - set(t1))))
+
+    # ── 옆 — 끝난 판의 일을 맞추지 못했다: '이어 하기를 먼저' 라고 하면 두 단추가 서로를 가리킨다
+    S, T, s0, rid = moved()
+    jp = cons.journals(str(T))[0]
+    seq = max(s for s, e in cons.read_journal(jp)[1].items() if e.get('op') == 'move')
+    with open(jp, 'a', encoding='utf-8') as f:
+        f.write(json.dumps({'seq': seq, 'state': 'start'}) + '\n')
+    bad_one = cons.read_journal(jp)[1][seq]['dst']
+    real_hash = cons.Plan.hash
+
+    def sick(self, path, st=None):
+        if str(path) == bad_one:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return real_hash(self, path, st)
+    cons.Plan.hash = sick
+    try:
+        d1, _p = go('undo', [], T, runId=rid)
+    finally:
+        cons.Plan.hash = real_hash
+    n1 = len(files(T))
+    d2, _p = go('undo', [], T, runId=rid)
+    check('16-옆 끝난 판 — 맞추지 못한 하나만 남기고 되돌린다(이어 하기를 시키지 않는다) · 다시 누르면 그것도',
+          d1.get('partial') and d1.get('undoing') and not d1.get('needResume') and n1 == 1 and d2['ok'] and snap(S) == s0 and not files(T), (d1, n1, d2))
+
+    # ── 옆 — 되돌리는 사이 한 번 읽지 못한 파일은 '바뀐 것' 이 아니다
+    S, T, s0, rid = moved()
+    bad_one = str(T / Path(*IMG) / '2.jpg')
+    cons.Plan.hash = sick
+    try:
+        d1, _p = go('undo', [], T, runId=rid)
+    finally:
+        cons.Plan.hash = real_hash
+    d2, _p = go('undo', [], T, runId=rid)
+    check('16-옆 한 번 읽지 못한 파일 — 되돌림으로 적지 않고 다시 누르면 마저', d1.get('partial') and d1['counts']['conflicts'] == 0 and d2['ok'] and snap(S) == s0
+          and not files(T), (d1, d2, files(T)))
+
+    # ── 옆 — 모을 곳의 디스크가 빠졌다: 기록을 볼 수 없는 것이지 되돌린 판이 아니다
+    S, T, s0, rid = moved()
+    disk = X / 'disk'
+    disk.mkdir()
+    T2 = disk / 'T'
+    for i in range(1, 3):
+        mk(X / 'S2' / Path(*IMG) / ('%d.jpg' % i), b'q%d' % i)
+    s2 = snap(X / 'S2')
+    d, _p = go('run', [(X / 'S2', 'S2')], T2, mode='move')
+    rid = d['runId']
+    os.rename(disk, X / 'unplugged')
+    org._net_mount = lambda p: ('volume', str(disk)) if (str(p) + '/').startswith(str(disk) + '/') else real_nm(p)
+    try:
+        d1, _p = go('resume', [], T2, runId=rid)
+        d2, _p = go('undo', [], T2, runId=rid)
+    finally:
+        org._net_mount = real_nm
+    disk.mkdir()   # 홈 폴더 안에 붙인 디스크 — 빠지면 빈 보통 폴더가 남는다
+    d3, _p = go('resume', [], T2, runId=rid)
+    d4, _p = go('undo', [], T2, runId=rid)
+    mk(disk / '새 폴더' / 'x', b'')   # 정말 지운 것이면 — 알린 대로 폴더를 하나 만들면 풀린다
+    d7, _p = go('resume', [], T2, runId=rid)
+    shutil.rmtree(disk)
+    check('16-옆 모을 곳의 디스크가 빠진 채 이어 하기 · 되돌리기 — 그렇다고 알린다(끝났다 · 되돌렸다 하지 않는다)',
+          not any(x.get('finished') or x.get('undone') or x.get('gone') or x.get('runId') for x in (d1, d3)) and org.NOT_ATTACHED in d1.get('why', '')
+          and all(x.get('refused') for x in (d2, d4)) and org.NOT_ATTACHED in d2.get('why', '') and '비어 있습니다' in d3['why'] and '비어 있습니다' in d4['why'],
+          (d1, d2, d3, d4))
+    os.rename(X / 'unplugged', disk)
+    d5, _p = go('undo', [], T2, runId=rid)
+    check('16-옆 다시 연결하면 되돌린다', d5['ok'] and snap(X / 'S2') == s2 and not files(T2), d5)
+    check('16-옆 그 거절은 알린 대로 하면 풀린다(모을 곳을 정말 지웠을 때)', '새 폴더를 하나' in d3['why'] and d7.get('gone') and d7.get('undone'), (d3, d7))
+    d6, _p = go('resume', [], X / 'T_none', runId=rid)
+    check('16-옆 디스크는 있는데 모을 곳이 없으면 예전처럼 gone', d6.get('gone') and d6.get('undone') and d6.get('did') is False, d6)
+
+    # ── 옆 — 기록을 반만 읽었다(흔들리는 디스크): 읽은 데까지만 되돌리고 '되돌림' 이라 하지 않는다 — 줄마다
+    class Half:
+        def __init__(self, f, n):
+            self.f, self.n = f, n
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.f.close()
+
+        def __iter__(self):
+            for i, ln in enumerate(self.f):
+                if i >= self.n:
+                    raise OSError(errno.EIO, os.strerror(errno.EIO))
+                yield ln
+    bad, n = [], 0
+    with _Quick():
+        while True:
+            n += 1
+            S, T, s0, rid = moved()
+            total = len(lines(T))
+            if n >= total:
+                break
+            cons.open = lambda p, mode='r', *a, n=n, **kw: Half(open(p, mode, *a, **kw), n) if mode == 'rb' and str(p).endswith('.jsonl') \
+                and sys._getframe(1).f_code.co_name == 'read_journal' else open(p, mode, *a, **kw)
+            try:
+                d1, _p = go('undo', [], T, runId=rid)
+            finally:
+                del cons.open
+            left = len(files(T))
+            d2, _p = go('undo', [], T, runId=rid)
+            if d1['ok'] or left != 3 or not d2['ok'] or snap(S) != s0 or files(T):
+                bad.append((n, d1, left, d2, files(T)))
+    check('16-옆 반만 읽은 기록 — 되돌리지 않고 알린다 · 다시 누르면 모두(줄마다)', n > 10 and not bad, (n, bad[:2]))
+
+    # ── 옆 — 되돌리는 사이 받은 곳의 디스크가 빠졌다: 남은 것을 '원본이 없다' 로 두고 끝내지 않는다 — 일마다
+    for mode in ('move', 'copy'):
+        bad, n = [], 0
+        with _Quick():
+            while True:
+                n += 1
+                shutil.rmtree(X, ignore_errors=True)
+                disk, T = X / 'disk', X / 'T'
+                S = disk / 'S'
+                for i in range(1, 4):
+                    mk(S / Path(*IMG) / ('%d.jpg' % i), b'pic%d' % i)
+                cons.trash_dir_for = lambda p, disk=disk: str(disk / 'Trashes') if str(p).startswith(str(disk)) else str(rtrash)
+                s0 = snap(S)
+                with _Far():
+                    d, _p = go('run', [(S, 'S')], T, mode=mode)
+
+                def unplug():
+                    os.rename(disk, X / 'unplugged')
+                    disk.mkdir()   # 빈 마운트 자리
+                out = []
+                off = _on_undone(n, lambda: (unplug(), out.append(1)))
+                cons.disk_away = lambda p, rec: (org.NOT_ATTACHED if (str(p) + '/').startswith(str(disk) + '/') and (X / 'unplugged').exists()
+                                                 else real_away(p, rec))
+                try:
+                    d1, _p = go('undo', [], T, runId=d['runId'])
+                finally:
+                    off()
+                    cons.disk_away = real_away
+                if not out:
+                    break
+                junk = sorted(os.listdir(disk))
+                shutil.rmtree(disk)
+                os.rename(X / 'unplugged', disk)
+                d2, _p = go('undo', [], T, runId=d['runId'])
+                # 마지막 일을 되돌린 뒤에 빠졌으면 다 되돌린 것이다
+                if junk or not (d1['ok'] or d1.get('partial') and d1.get('undoing') and '디스크가 빠졌습니다' in d1.get('why', '')) or not d2['ok'] \
+                        or snap(S) != s0 or files(T):
+                    bad.append((n, junk, d1, d2, files(T), files(S)))
+        cons.trash_dir_for = lambda p: str(rtrash)
+        check('16-옆 되돌리는 사이 받은 곳의 디스크가 빠짐(%s) — 멈추고 알린다 · 연결하면 마저(일마다)' % ('옮기기' if mode == 'move' else '복사'), n > 3 and not bad, (n, bad[:2]))
+
+    # ── 옆 — 받은 곳 것은 휴지통에서 돌아왔는데 모을 곳의 사본은 그 뒤 바뀌었다: 남긴 것을 알린다
+    shutil.rmtree(X, ignore_errors=True)
+    S, T = X / 'S', X / 'T'
+    mk(S / Path(*IMG) / '1.jpg', b'pic1')
+    s0 = snap(S)
+    with _Far():
+        go('run', [(S, 'S')], T, mode='move')
+    mk(T / Path(*IMG) / '1.jpg', b'pic1 + exif')
+    d, _p = go('undo', [], T)
+    check('16-옆 바뀐 사본을 모을 곳에 두었으면 그렇다고 알린다(받은 곳은 제자리로)', not d['ok'] and d['counts']['conflicts'] == 1 and d['counts']['restored'] == 1
+          and [c['path'] for c in d['conflicts']] == [str(T / Path(*IMG) / '1.jpg')] and snap(S) == s0 and files(T) == ['/'.join(IMG) + '/1.jpg'], d)
+
+    # ── 옆 — 네트워크 디스크는 해 놓고 답만 잃을 때가 있다: 오류로 끝났다고 '하지 않은 일' 로 적지 않는다 — 이름을 바꾸는 일마다
+    BLIND, EXISTS, LINK = ' · 바로 뒤에는 볼 수도 없다', " · '이미 있다' 로 답한다", ' · 배타적 이름 바꾸기가 없는 디스크'
+
+    class Lost:
+        """이름 바꾸기(이름 달기 · 바꿔 끼우기 · 빈 폴더 지우기)를 해 놓고 오류로 답한다 — every 번에 한 번, first 번째부터.
+        BLIND — 그 바로 뒤의 한 번은 볼 수도 없다. EXISTS — 이름 달기는 오류가 아니라 '이미 있다' 로 답한다. LINK — 이름 달기의 하드 링크에서."""
+        def __init__(self, every, first, how):
+            self.every, self.first, self.how, self.n, self.hide = every, first, how, 0, False
+
+        def wrap(self, f):
+            def g(*a, **kw):
+                got = f(*a, **kw)
+                self.n += 1
+                if self.n > 400:   # 예전엔 LINK 에서 ' (2)', ' (3)' … 하드 링크를 끝없이 달았다 — 멈춰 세워 실패로 보인다
+                    raise RuntimeError('이름을 끝없이 바꾼다')
+                if self.n % self.every == self.first:
+                    if self.how == EXISTS and f is self.real[0]:
+                        return False
+                    self.hide = self.how == BLIND and f is not self.real[2]
+                    raise OSError(errno.EIO, os.strerror(errno.EIO), str(a[0]))
+                return got
+            return g
+
+        def lstat(self, p, **kw):
+            if self.hide:
+                self.hide = False
+                raise OSError(errno.ENXIO, os.strerror(errno.ENXIO), str(p))
+            return self.real[3](p, **kw)
+
+        def __enter__(self):
+            self.real = (org.publish, os.replace, os.rmdir, os.lstat, os.link, org._lib)
+            if self.how == LINK:
+                org._lib, os.link = (lambda: None), self.wrap(os.link)
+            else:
+                org.publish = self.wrap(org.publish)
+            os.replace, os.rmdir, os.lstat = self.wrap(os.replace), self.wrap(os.rmdir), self.lstat
+            return self
+
+        def __exit__(self, *_a):
+            org.publish, os.replace, os.rmdir, os.lstat, os.link, org._lib = self.real
+
+    def all_kinds():
+        """장부 · 다시 받을 목록 · 같은 파일 · 걸음 표시 · 못 옮긴 캡쳐 — 이름을 바꾸는 일이 갈래마다 있다. (받은 곳들, 지금 모습을 재는 함수)."""
+        srcs, T, cap = ledgers()[:2], X / 'T', X / 'cap' / 'c.jpg'
+        for q in srcs:
+            mk(q / 'twitter' / ACCT[0] / 'media' / '1.jpg', b'one')
+        mk(T / 'twitter' / ACCT[0] / '.hanishiki_walk_x.json', b'{}')
+        mk(cap, b'cap')
+        side = mk(X / 'cap' / ('c.jpg' + cons.SIDE_SUFFIX), json.dumps({'dest': str(srcs[0] / 'twitter' / ACCT[0] / 'media' / 'c.jpg')}).encode())
+        return srcs, lambda: ([snap(q) for q in srcs], snap(T), json.loads(side.read_bytes()), sorted(os.listdir(side.parent)))
+    cap = dict(staged_dirs=[str(X / 'cap')])
+    cons.trash_dir_for = lambda p: str(trash_in(X))   # 통째로 떠 두는 X 안에
+    turns = [(5, k) for k in range(5)] + [(1, 0)]   # 다섯에 하나씩(자리마다 한 번) · 모두
+    ways = (('', turns), (BLIND, turns), (EXISTS, turns[-1:]), (LINK, turns[-1:]))
+    for far in (False, True):
+        disk, where = _Far if far else contextlib.nullcontext, '다른 디스크' if far else '같은 디스크'
+        for how, at in ways:
+            bad, most = {'합치기': [], '되돌리기': []}, {'합치기': 0, '되돌리기': 0}
+            for every, first in at:
+                _wipe(X)
+                srcs, now = all_kinds()
+                was, lost = now(), Lost(every, first, how)
+                with _Quick(), disk():
+                    with lost:
+                        d, _p = go('run', [(q, q.name) for q in srcs], X / 'T', mode='move', **cap)
+                    u, _p = go('undo', [], X / 'T', runId=d.get('runId'), **cap)
+                most['합치기'] = max(most['합치기'], lost.n)
+                if not u['ok'] or now() != was or how != BLIND and not d['ok']:
+                    bad['합치기'].append((every, first, d.get('why') or d['ok'], u.get('why') or u['ok'], files(X / 'T'), [files(q) for q in srcs]))
+            _wipe(X)
+            _wipe(R / 'done')
+            srcs, now = all_kinds()
+            was = now()
+            with _Quick(), disk():
+                go('run', [(q, q.name) for q in srcs], X / 'T', mode='move', **cap)
+                _clone_tree(X, R / 'done')
+                for every, first in at:
+                    rid, lost = back_to(R / 'done'), Lost(every, first, how)
+                    with lost:
+                        u, _p = go('undo', [], X / 'T', runId=rid, **cap)
+                    if how == BLIND and u.get('partial'):
+                        u, _p = go('undo', [], X / 'T', runId=rid, **cap)
+                    most['되돌리기'] = max(most['되돌리기'], lost.n)
+                    if not u['ok'] or now() != was:
+                        bad['되돌리기'].append((every, first, u, files(X / 'T'), [files(q) for q in srcs]))
+            for phase, b in bad.items():
+                check('16-옆 해 놓고 오류로 답한 %s(%s%s) — 되돌리면 처음 그대로(이름을 바꾸는 일마다)' % (phase, where, how),
+                      most[phase] > (10 if how == BLIND else 15) and not b, (most[phase], len(b), b[:2]))   # 볼 수도 없던 장부의 일은 다음 번으로 미뤄 첫 번의 일이 적다
+        # 되돌린 일을 적지 못했다(가득 찬 디스크) — 한 일을 모른 채 같은 자리의 그 앞의 일로 넘어가면, 다음번에 장부를 모을 곳에 다시 두고 성공했다고 했다
+        for old in (False, True):   # old — 앞의 도우미가 이미 그렇게 넘어간 판
+            stuck, full = [], []
+
+            def no_room():
+                full.append(1)
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            for every, first in turns[:5]:
+                rid, ops = back_to(R / 'done'), getattr(cons, '_PUT_OPS', ())
+                off = _on_undone(lambda k: k % every == first, no_room, instead=True)
+                cons._PUT_OPS = () if old else ops
+                try:
+                    with _Quick(), disk():
+                        u1, _p = go('undo', [], X / 'T', runId=rid, **cap)
+                finally:
+                    off()
+                    cons._PUT_OPS = ops
+                with _Quick(), disk():
+                    u, _p = go('undo', [], X / 'T', runId=rid, **cap)
+                if not u1.get('partial') or not u['ok'] or now() != was:
+                    stuck.append((every, first, u1, u, files(X / 'T'), [files(q) for q in srcs]))
+            check('16-옆 되돌린 일을 적지 못함(%s%s) — 다시 누르면 처음 그대로(줄마다)' % (where, ' · 앞 도우미가 남긴 판' if old else ''), len(full) > 15 and not stuck,
+                  (len(full), len(stuck), stuck[:2]))
+    _wipe(X)
+    _wipe(R / 'done')
+    cons.trash_dir_for = lambda p: str(rtrash)
+
+    # ── 옆 — 배타적 이름 바꾸기가 없는 디스크(하드 링크를 달고 옛 이름을 지운다)에서 그 사이 끊겼다: 한 파일의 두 이름 — 마저 옮기거나 거둔다
+    def linked():
+        for q in (X / 'S1', X / 'S2'):
+            mk(q / 'youtube' / '.yt_archive.txt', b'youtube ' + q.name.encode() + b'\n')
+            mk(q / Path(*IMG) / '1.jpg', b'one')
+            mk(q / Path(*IMG) / (q.name + '.jpg'), q.name.encode())
+        mk(X / 'T' / Path(*IMG) / '.hanishiki_walk_x.json', b'{}')
+        return [X / 'S1', X / 'S2']
+
+    def die_at_link(n):
+        real, k = os.link, [0]
+
+        def link(a, b, **kw):
+            real(a, b, **kw)
+            k[0] += 1
+            if k[0] == n:
+                os._exit(9)
+        org._lib, os.link = (lambda: None), link
+    cons.trash_dir_for = lambda p: str(trash_in(X))
+    for tag in ('되돌리기', '이어 하고 되돌리기', '되돌리다 끊긴 뒤 되돌리기'):
+        bad, n, rc = [], 0, 9
+        while rc == 9:
+            n += 1
+            _wipe(X)
+            srcs = linked()
+            was = [snap(q) for q in srcs + [X / 'T']]
+            pairs = [(q, q.name) for q in srcs]
+            with _Quick():
+                if tag.startswith('되돌리다'):
+                    go('run', pairs, X / 'T', mode='move')
+                rc = _forked(lambda: go('undo', [], X / 'T') if tag.startswith('되돌리다') else go('run', pairs, X / 'T', mode='move'), lambda: die_at_link(n))
+                d = {}
+                if tag.startswith('이어') and rc == 9:
+                    d, _p = go('resume', [], X / 'T')
+                    if not d['ok'] or any(files(q) for q in srcs):
+                        bad.append((n, '이어 하기', d, [files(q) for q in srcs]))
+                if rc == 9 or not tag.startswith('되돌리다'):
+                    d, _p = go('undo', [], X / 'T')
+                    if not d['ok'] or [snap(q) for q in srcs + [X / 'T']] != was:
+                        bad.append((n, d, files(X / 'T'), [files(q) for q in srcs]))
+        check('16-옆 하드 링크만 단 채 끊김 — %s: 처음 그대로(링크마다)' % tag, n > 5 and rc == 0 and not bad, (n, rc, len(bad), bad[:2]))
+    # 파일 번호를 지어내는 디스크에서는 다른 파일도 '한 파일의 두 이름' 으로 보일 수 있다 — 내용까지 같을 때만 옛 이름을 지운다
+    real_two, left = getattr(cons, '_two_names', None), None
+    for n in range(1, 30):
+        _wipe(X)
+        pairs = [(q, q.name) for q in linked()]
+        with _Quick():
+            rc = _forked(lambda: go('run', pairs, X / 'T', mode='move'), lambda: die_at_link(n))
+        left = next((e['src'] for e in cons.read_journal(cons.journals(str(X / 'T'))[0])[1].values()
+                     if e.get('state') == 'start' and e.get('how') == 'rename'), None)
+        if left or rc != 9:
+            break
+    os.replace(mk(X / 'new', b'new version'), left)   # 끊긴 사이 수집기가 그 파일을 새로 썼다
+    cons._two_names = lambda a, b: True
+    try:
+        with _Quick():
+            d, _p = go('resume', [], X / 'T')
+    finally:
+        cons._two_names = real_two
+        if real_two is None:
+            del cons._two_names
+    check('16-옆 두 이름처럼 보여도 내용이 다르면 지우지 않는다',
+          d['ok'] and [q for q in X.rglob('*.jpg') if q.is_file() and q.read_bytes() == b'new version'], (left, d, files(X)))
+    # 같은 이름을 두 길로 부른 것은 두 이름이 아니다 — 거두면 하나뿐인 이름이 없어진다
+    one = mk(X / 'S1' / 'd' / 'a.jpg', b'a')
+    os.link(one, X / 'other.jpg')
+    os.symlink(X / 'S1' / 'd', X / 'way')
+    two = getattr(cons, '_two_names', lambda a, b: None)
+    check('16-옆 두 이름 가리기 — 다른 이름만 · 링크된 폴더로 본 같은 이름은 아니다',
+          two(str(one), str(X / 'other.jpg')) is True and two(str(one), str(X / 'way' / 'a.jpg')) is False and two(str(one), str(one)) is False)
+    _wipe(X)
+    cons.trash_dir_for = lambda p: str(rtrash)
+
+    # ── 옆 — 다 쓴 임시 사본만 남기고 끊겼는데 받은 곳에는 그 파일이 없다: 제자리에 두지 못했다고 유일한 사본을 지우거나 잊지 않는다
+    for mode in ('copy', 'move'):
+        S, T = X / 'S', X / 'T'
+        _wipe(X)
+        for i in range(1, 4):
+            mk(S / Path(*IMG) / ('%d.jpg' % i), b'only%d' % i)
+        s0 = snap(S)
+        with _Quick(), _Far():
+            d, _p = go('run', [(S, 'S')], T, mode=mode)
+            rid, one = d['runId'], T / Path(*IMG) / '2.jpg'
+            jp = Path(cons.journals(str(T))[0])
+            seq = next(q for q, e in cons.read_journal(str(jp))[1].items() if e.get('dst') == str(one))
+            tmp = one.with_name('.cons-%s-1-9.part' % rid)   # 이름을 달기 바로 전에 끊긴 판 — 그 뒤 받은 곳의 것이 없어졌다
+            os.rename(one, tmp)
+            for q in list((trash_in(X)).glob('2*.jpg')) + list(rtrash.glob('2*.jpg')) + [S / Path(*IMG) / '2.jpg']:
+                q.unlink(missing_ok=True)
+            recs = [json.loads(ln) for ln in jp.read_text(encoding='utf-8').splitlines()]   # 판의 끝과 그 일의 끝이 적히기 전
+            recs = [q for q in recs if q.get('state') != 'done' or q.get('seq', seq) != seq] + [{'seq': seq, 'state': 'start', 'tmp': str(tmp), 'trash': ''}]
+            jp.write_text(''.join(json.dumps(q) + '\n' for q in recs), encoding='utf-8')
+            real_pub = org.publish
+
+            def no_name(a, b):
+                if '.cons-' in os.path.basename(str(a)):
+                    raise OSError(errno.EACCES, os.strerror(errno.EACCES), str(b))
+                return real_pub(a, b)
+            org.publish = no_name
+            try:
+                d1, _p = go('resume', [], T, runId=rid)
+                said = [m for m in logs('warning') if str(tmp) in m]
+            finally:
+                org.publish = real_pub
+            held = tmp.is_file()
+            d2, _p = go('undo', [], T, runId=rid)
+        there = files(T) + files(S)
+        ok = d2['ok'] and snap(S) == s0 if mode == 'move' else not d2['ok'] and d2['counts']['conflicts'] == 1 and one.read_bytes() == b'only2'
+        check('16-옆 유일한 임시 사본(%s) — 제자리에 두지 못하면 지우지 않고 알린다 · 되돌리기가 마저 맞춘다' % ('복사' if mode == 'copy' else '옮기기'), held and len(said) == 1
+              and not d1['ok'] and ok and not tmp.exists(), (held, said, d1, d2, there))
+    _wipe(X)
+
+    # ── 옆 — 이어 하기: 다 옮긴 뒤 비게 된 받은 곳을 지웠다 / 폴더는 있는데 그 디스크가 아니다
+    shutil.rmtree(X, ignore_errors=True)
+    S, T = X / 'S', X / 'T'
+    for i in range(1, 4):
+        mk(S / Path(*IMG) / ('%d.jpg' % i), b'pic%d' % i)
+    s0 = snap(S)
+    real_put = cons.Journal.put
+
+    def last_line(self, **rec):
+        if rec.get('op') == 'run' and rec.get('state') == 'done':
+            os._exit(9)
+        real_put(self, **rec)
+    rc = _forked(lambda: cons.handle(raw('run', [S], T, mode='move')), lambda: setattr(cons.Journal, 'put', last_line))
+    shutil.rmtree(S)
+    d1, _p = go('resume', [], T)
+    d2, _p = go('undo', [], T)
+    check('16-옆 비게 된 받은 곳을 지운 뒤에도 이어 하기로 끝낸다(그 받은 곳도 옮긴 것으로) · 되돌리면 다시 생긴다',
+          rc == 9 and d1['ok'] and not d1.get('stopped') and d1.get('did') is True and d1.get('sources') == [str(S)] and not d1.get('skipped')
+          and d2['ok'] and snap(S) == s0 and not files(T), (rc, d1, d2))
+    shutil.rmtree(X, ignore_errors=True)
+    S, T, S2 = X / 'mnt' / 'S', X / 'T', X / 'S2'
+    for d, b in ((S, b'pic'), (S2, b'two')):
+        for i in range(1, 4):
+            mk(d / Path(*IMG) / ('%s%d.jpg' % (d.name, i)), b + b'%d' % i)
+    s0 = [snap(S), snap(S2)]
+    mnt, real_ism, real_mof = str(X / 'mnt'), os.path.ismount, cons.mount_of
+    on = [True]
+    os.path.ismount = lambda p: on[0] if str(p) == mnt else real_ism(p)
+    cons.mount_of = lambda p: mnt if on[0] and str(p).startswith(mnt) else real_mof(p)
+    try:
+        uk = _run_stop_after([(S, 'S'), (S2, 'S2')], T, lambda op: str(op.get('src', '')).endswith('S1.jpg'), mode='move')
+        os.rename(mnt, str(X / 'unplugged'))
+        on[0] = False
+        S.mkdir(parents=True)   # 빠진 자리에 같은 이름의 빈 폴더
+        d1, _p = go('resume', [], T)
+        d2, _p = go('undo', [], T)
+        check('16-옆 이어 하기 — 받은 곳 폴더가 있어도 그 디스크가 아니면 걷지 않고(살피지 못함) 적어 둔 디스크를 덮어쓰지 않는다',
+              d1.get('skipped') == [str(S)] and d1.get('sources') == [str(S2)] and d2.get('refused')
+              and org.NOT_ATTACHED in d2.get('why', '') and not files(S), (uk, d1, d2))
+        shutil.rmtree(mnt)
+        os.rename(str(X / 'unplugged'), mnt)
+        on[0] = True
+        d3, _p = go('undo', [], T)
+        check('16-옆 다시 연결하면 되돌린다', d3['ok'] and [snap(S), snap(S2)] == s0 and not files(T), (d3, files(T)))
+    finally:
+        os.path.ismount, cons.mount_of = real_ism, real_mof
+    shutil.rmtree(R, ignore_errors=True)
+
+
+def regressions18(check, work: Path) -> None:
+    """검토 18회차(2027-01-01) — 되돌리다 받은 곳의 장부를 휴지통에서 꺼내지 못했다(잠깐의 오류): 그것을 합친 모을 곳의 장부와 처음 둔 사본도 함께
+    다음으로 미룬다. 예전엔 합친 것만 미루고 처음 사본을 되돌린 것으로 적어, 다시 누르면 첫 받은 곳의 장부가 모을 곳에 남았는데도 다 되돌렸다고 했다."""
+    R = work / 'regr18'
+    shutil.rmtree(R, ignore_errors=True)
+    X = R / 'w'
+    cons.trash_dir_for = lambda p: str(X / 'trash')
+
+    def make(filled: bool) -> list:
+        _wipe(X)
+        out = []
+        for q, n in (('S1', '5'), ('S2', '6'), ('S3', '7')):
+            a = X / q / 'twitter' / 'new'
+            mk(a / '.hanishiki_media_retry_new_complete.json', json.dumps({n: {'tries': 1}}).encode())
+            mk(a / 'media' / (n + '.jpg'), n.encode())
+            mk(X / q / 'youtube' / '.yt_archive.txt', b'youtube ' + q.encode() + b'\n')
+            if XL:
+                wb_write(a / 'new_complete.xlsx', TW_HDR, [[n, 'https://x.com/a/status/' + n, 't' + n, '0', '2025/11/0%s 09:00' % n]])
+            out.append(X / q)
+        if filled:
+            mk(X / 'T' / 'youtube' / '.yt_archive.txt', b'youtube zzz\n')
+        return out
+    for far in (False, True):
+        for filled in (False, True):
+            bad, n, most = [], 0, 0
+            while n < 60:
+                n += 1
+                srcs = make(filled)
+                was = [snap(q) for q in srcs + [X / 'T']]
+                real, k = cons._publish, [0]
+
+                def one_fails(a, b, *r, **kw):
+                    if str(a).startswith(str(X / 'trash') + os.sep):
+                        k[0] += 1
+                        if k[0] == n:
+                            raise OSError(errno.EIO, os.strerror(errno.EIO))
+                    return real(a, b, *r, **kw)
+                with _Quick(), _Far() if far else contextlib.nullcontext():
+                    d, _p = go('run', [(q, q.name) for q in srcs], X / 'T', mode='move')
+                    cons._publish = one_fails
+                    try:
+                        u1, _p = go('undo', [], X / 'T', runId=d.get('runId'))
+                    finally:
+                        cons._publish = real
+                    hit = k[0] >= n
+                    u2, _p = go('undo', [], X / 'T', runId=d.get('runId')) if hit else (u1, None)
+                most = max(most, k[0])
+                now = [snap(q) for q in srcs + [X / 'T']]
+                if not d['ok'] or (hit and not u1.get('partial')) or not u2['ok'] or now != was:
+                    bad.append((n, u1.get('why'), u2.get('why') or u2['ok'], files(X / 'T')))
+                if not hit:
+                    break
+            check('18 되돌리다 휴지통에서 하나를 못 꺼냈다(%s%s) — 다시 누르면 처음 그대로(하나마다)' % ('다른 디스크' if far else '같은 디스크', ' · 모을 곳에 이미 있음' if filled else ''),
+                  n > 3 and not bad, (n, most, len(bad), bad[:2]))
+    _wipe(X)
+
+
 def regressions_ui(check, work: Path) -> None:
     """검토 5회차 5 · 6 · 7 · 8 · 9 — 화면의 합치기 조각(index.html)을 떼어 jsc(맥의 JavaScriptCore)로 돌린다(앱 없이 · 몇 초)."""
     import re
     import subprocess
-    if not os.path.exists(JSC):
-        print('  ⚠ jsc 가 없어 화면 조각 시험을 건너뜁니다', flush=True)
+    if not C.js_shell():
+        check('화면 조각을 돌릴 jsc(우분투는 node)가 있다', False)
         return
     html = (CHERNOBYL / 'resources' / 'html' / 'index.html').read_text(encoding='utf-8')
     a = html.index('        // ── 합치기 — 여러 곳에 나눠 받은 저장 폴더를 한 곳으로')
@@ -2961,7 +4468,7 @@ def regressions_ui(check, work: Path) -> None:
     js = work / 'ut_consolidate_ui.run.js'
     js.write_text(UI_PRELUDE + '\n'.join(consts) + '\n' + html[a:b] + '\n' + body, encoding='utf-8')
     # ★ jsc 는 ASCII 가 아닌 경로를 열지 못한다(디스크 이름이 일본어 · 한글이면) — 그 폴더에서 이름만 넘긴다
-    r = subprocess.run([JSC, js.name], cwd=str(work), capture_output=True, text=True, timeout=60)
+    r = subprocess.run(C.js_shell() + [js.name], cwd=str(work), capture_output=True, text=True, timeout=60)
     out = r.stdout
     n = 0
     for ln in out.splitlines():
@@ -2980,7 +4487,7 @@ def main() -> int:
     work = C.work_dir('unit_consolidate')
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
-    trash = work / 'trash'
+    trash = trash_in(work)
     real_trash = cons.trash_dir_for
     cons.trash_dir_for = lambda p: str(trash)   # 진짜 휴지통 대신
 
@@ -3285,10 +4792,15 @@ def main() -> int:
     regressions11(check, work)
     regressions12(check, work)
     regressions13(check, work)
+    regressions15(check, work)
+    regressions16(check, work)
+    regressions18(check, work)
     regressions_ui(check, work)
 
     cons.trash_dir_for = real_trash
-    check('진짜 휴지통 자리 — 홈 디스크면 ~/.Trash', real_trash(str(Path.home())) == os.path.join(str(Path.home()), '.Trash'))
+    mine = os.path.join(str(Path.home()), '.Trash') if not cons.LINUX else os.path.join(
+        os.environ.get('XDG_DATA_HOME') or os.path.join(str(Path.home()), '.local', 'share'), 'Trash', 'files')
+    check('진짜 휴지통 자리 — 홈 디스크면 내 휴지통', real_trash(str(Path.home())) == mine, (real_trash(str(Path.home())), mine))
     return check.summary()
 
 
